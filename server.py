@@ -31,6 +31,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from food_compositor import compose
 from food_compositor.account_api import check_origin, create_account_router, current_account
@@ -43,6 +44,7 @@ from food_compositor.cancellation import CompositionCancelled, cancellation_scop
 from food_compositor.storage_guard import ensure_space, StorageFull, reserve_bytes
 from food_compositor.conversion_api import ConversionJobs
 from food_compositor.download_folders import NUMBERED_FOLDER, allocate_download_folder
+from food_compositor.upload_plan import build_upload_plan
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIST = ROOT / "web" / "dist"
@@ -89,6 +91,8 @@ MAX_BATCH_UPLOAD_BYTES = int(os.environ.get("MAX_BATCH_UPLOAD_MB", "8192")) * 10
 MAX_BATCH_PRODUCTS = int(os.environ.get("MAX_BATCH_PRODUCTS", "1000"))
 MAX_BATCH_TEMPLATES = int(os.environ.get("MAX_BATCH_TEMPLATES", "1000"))
 MAX_BATCH_OUTPUTS = int(os.environ.get("MAX_BATCH_OUTPUTS", "10000"))
+MAX_UPLOAD_GROUP_FILES = 32
+MAX_UPLOAD_GROUP_BYTES = 8 * 1024 * 1024
 THUMBNAIL_MAX_EDGE = 360
 BATCH_ROOT.mkdir(parents=True, exist_ok=True)
 LOGGER = logging.getLogger(__name__)
@@ -719,9 +723,11 @@ def cancel_batch(batch_id: str, request: Request) -> dict:
         if status["status"] not in {"done", "failed", "cancelled"}:
             (batch_dir / "cancel.requested").touch(exist_ok=True)
             status["status"] = "cancelling"
-            if not (batch_dir / "upload.claimed").exists() and not (batch_dir / "work" / "manifest.json").exists():
+            if not (batch_dir / "upload.claimed").exists() and (not (batch_dir / "work" / "manifest.json").exists() or (batch_dir / "upload.activity").exists()):
                 status["status"] = "cancelled"
                 status["finished_at"] = datetime.now(timezone.utc).isoformat()
+                if (batch_dir / 'upload.activity').exists():
+                    shutil.rmtree(batch_dir / 'work', ignore_errors=True)
             _write_batch_status(batch_dir, status)
     return {"status": status["status"]}
 
@@ -795,7 +801,7 @@ async def create_batch_composition(
         with _batch_locks[hash(batch_id) % len(_batch_locks)]:
             previous = _owned_batch_status(batch_dir, request)
             username = previous.get("username", username)
-            if not previous.get("owner") or previous["status"] != "uploading" or (batch_dir / "cancel.requested").exists():
+            if not previous.get("owner") or previous["status"] != "uploading" or (batch_dir / "cancel.requested").exists() or (batch_dir / 'work' / 'manifest.json').exists():
                 raise HTTPException(status_code=409, detail="任务已取消或已提交，请重新创建任务")
             try:
                 (batch_dir / "upload.claimed").touch(exist_ok=False)
@@ -904,6 +910,187 @@ async def create_batch_composition(
 app.include_router(batch_router)
 
 
+def _progressive_manifest(batch_dir: Path) -> dict:
+    try:
+        manifest = json.loads((batch_dir / 'work' / 'manifest.json').read_text(encoding='utf-8'))
+        if manifest.get('progressive'):
+            return manifest
+    except (OSError, ValueError):
+        pass
+    raise HTTPException(409, '上传计划不存在或任务已结束')
+
+
+def _check_upload_open(batch_dir: Path, request: Request) -> dict:
+    status = _owned_batch_status(batch_dir, request)
+    if status['status'] not in {'uploading', 'processing', 'queued'} or (batch_dir / 'cancel.requested').exists():
+        raise HTTPException(409, '任务已结束或取消，请重新创建任务')
+    return status
+
+
+@app.post('/api/batches/{batch_id}/upload-plan')
+async def create_upload_plan(batch_id: str, request: Request) -> dict:
+    """Declare all inputs before sending bytes so IDs/order and limits stay fixed."""
+    batch_dir = _batch_directory(batch_id)
+    _check_upload_open(batch_dir, request)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > 2 * 1024 * 1024:
+            raise HTTPException(413, '上传计划过大')
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise HTTPException(400, '上传计划格式不正确') from None
+    manifest = build_upload_plan(data, max_products=MAX_BATCH_PRODUCTS, max_templates=MAX_BATCH_TEMPLATES,
+                                 max_outputs=MAX_BATCH_OUTPUTS, max_file_bytes=MAX_UPLOAD_BYTES,
+                                 max_batch_bytes=MAX_BATCH_UPLOAD_BYTES, validate_size=_validate_output_size,
+                                 parse_slot=_parse_manual_slot, product_name=_uploaded_dish_name)
+    try:
+        ensure_space(batch_dir, manifest['upload_bytes'])
+    except StorageFull as exc:
+        raise HTTPException(507, str(exc)) from None
+    with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+        status = _check_upload_open(batch_dir, request)
+        work = batch_dir / 'work'
+        if work.exists() or (batch_dir / 'upload.claimed').exists():
+            raise HTTPException(409, '任务已有上传计划，请勿重复提交')
+        work.mkdir()
+        (batch_dir / 'outputs').mkdir()
+        (batch_dir / 'incoming').mkdir()
+        (work / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+        (batch_dir / 'upload.activity').touch()
+        total = len(manifest['items']) * len(manifest['templates'])
+        status.update(total=total, template_count=len(manifest['templates']), phase='previews', progressive=True)
+        _write_batch_status(batch_dir, status)
+    return {'batch_id': batch_id, 'total': total, 'status_url': f'/api/batches/{batch_id}/status'}
+
+
+@app.put('/api/batches/{batch_id}/files/{kind}/{index}')
+async def upload_batch_file(batch_id: str, kind: str, index: int, request: Request) -> dict:
+    result = await _receive_batch_files(batch_id, kind, [index], request)
+    return {'index': index, 'bytes': result['bytes']}
+
+
+@app.put('/api/batches/{batch_id}/file-groups/{kind}')
+async def upload_batch_group(batch_id: str, kind: str, request: Request, indices: str) -> dict:
+    """Concatenated originals, split by the immutable upload plan, without ZIP/encoding."""
+    if len(indices) > 256 or not re.fullmatch(r'[1-9][0-9]*(,[1-9][0-9]*)*', indices):
+        raise HTTPException(400, '上传文件编号格式不正确')
+    selected = [int(value) for value in indices.split(',')]
+    if len(selected) > MAX_UPLOAD_GROUP_FILES or len(set(selected)) != len(selected):
+        raise HTTPException(400, '分组文件过多或编号重复')
+    return await _receive_batch_files(batch_id, kind, selected, request, grouped=True)
+
+
+async def _receive_batch_files(batch_id: str, kind: str, indices: list[int], request: Request, *, grouped=False) -> dict:
+    """Publish each complete file atomically, including while its group is still uploading."""
+    batch_dir = _batch_directory(batch_id)
+    parts = []
+    handle = None
+    try:
+        with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+            _check_upload_open(batch_dir, request)
+            manifest = _progressive_manifest(batch_dir)
+            entries = manifest.get({'products': 'items', 'templates': 'templates'}.get(kind, ''), [])
+            if any(not 1 <= index <= len(entries) or entries[index - 1]['work'] is None for index in indices):
+                raise HTTPException(404, '上传文件编号不存在')
+            selected = [entries[index - 1] for index in indices]
+            expected = sum(entry['bytes'] for entry in selected)
+            if any(entry['bytes'] > MAX_UPLOAD_BYTES for entry in selected) or (grouped and expected > MAX_UPLOAD_GROUP_BYTES):
+                raise HTTPException(413, '分组上传大小超过限制，请缩小分组')
+            if any((batch_dir / 'work' / entry['work']).exists() for entry in selected):
+                raise HTTPException(409, '该图片已上传，不能覆盖正在合成的素材')
+            ensure_space(batch_dir, expected)
+            for index in indices:
+                claimed = batch_dir / 'incoming' / f'{kind}-{index}.part'
+                try:
+                    claimed.touch(exist_ok=False)
+                except FileExistsError:
+                    raise HTTPException(409, '该图片正在上传，请勿重复提交') from None
+                parts.append(claimed)
+
+        def publish(position):
+            with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+                _check_upload_open(batch_dir, request)
+                destination = batch_dir / 'work' / selected[position]['work']
+                if not destination.parent.is_dir():
+                    raise HTTPException(409, '任务已结束')
+                parts[position].replace(destination)
+                (batch_dir / 'upload.activity').touch()
+
+        position = written = received = 0
+        last_heartbeat = 0.
+        handle = parts[position].open('wb')
+        async for chunk in request.stream():
+            if (batch_dir / 'cancel.requested').exists():
+                raise HTTPException(409, '任务已取消')
+            received += len(chunk)
+            if received > expected:
+                raise HTTPException(413, '上传图片超过计划大小，请重新创建任务')
+            ensure_space(batch_dir, len(chunk))
+            remaining = memoryview(chunk)
+            while remaining:
+                if (batch_dir / 'cancel.requested').exists():
+                    raise HTTPException(409, '任务已取消')
+                length = min(len(remaining), selected[position]['bytes'] - written)
+                handle.write(remaining[:length])
+                written += length
+                remaining = remaining[length:]
+                if written == selected[position]['bytes'] and position < len(selected) - 1:
+                    handle.close()
+                    handle = None
+                    publish(position)
+                    position += 1
+                    written = 0
+                    handle = parts[position].open('wb')
+            if time.monotonic() - last_heartbeat > 10:
+                (batch_dir / 'upload.activity').touch()
+                last_heartbeat = time.monotonic()
+        if received != expected:
+            raise HTTPException(400, '图片上传不完整，请重试')
+        handle.close()
+        handle = None
+        publish(position)
+        return {'indices': indices, 'bytes': received}
+    except StorageFull as exc:
+        raise HTTPException(507, str(exc)) from None
+    except ClientDisconnect:
+        raise HTTPException(400, '上传连接已中断，请重试') from None
+    finally:
+        if handle is not None:
+            handle.close()
+        for part in parts:
+            part.unlink(missing_ok=True)
+
+
+@app.post('/api/batches/{batch_id}/start')
+def start_progressive_batch(batch_id: str, request: Request, background_tasks: BackgroundTasks) -> dict:
+    batch_dir = _batch_directory(batch_id)
+    with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+        status = _check_upload_open(batch_dir, request)
+        manifest = _progressive_manifest(batch_dir)
+        for entry in (manifest['items'][0], manifest['templates'][0]):
+            if entry['work'] and not (batch_dir / 'work' / entry['work']).is_file():
+                raise HTTPException(409, '首张商品图和模板尚未上传完成')
+        if not (batch_dir / 'upload.claimed').exists():
+            (batch_dir / 'upload.claimed').touch()
+            background_tasks.add_task(_run_batch_composition, batch_id, **manifest['settings'])
+    return {'batch_id': batch_id, 'total': status['total'], 'status_url': f'/api/batches/{batch_id}/status'}
+
+
+@app.post('/api/batches/{batch_id}/upload-complete')
+def complete_progressive_upload(batch_id: str, request: Request) -> dict:
+    batch_dir = _batch_directory(batch_id)
+    with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+        _check_upload_open(batch_dir, request)
+        manifest = _progressive_manifest(batch_dir)
+        if any(entry['work'] and not (batch_dir / 'work' / entry['work']).is_file()
+               for entry in manifest['items'] + manifest['templates']):
+            raise HTTPException(409, '还有图片未上传完成')
+        (batch_dir / 'upload.complete').touch()
+    return {'complete': True}
+
+
 def _compose_one(
     item: dict,
     template_path: str,
@@ -937,7 +1124,9 @@ def _compose_one(
         output_path.unlink(missing_ok=True)
         return {"index": index, "cancelled": True}
     except Exception as exc:
-        return {"index": index, **metadata, "error": str(exc)}
+        # Some native/image exceptions (notably MemoryError) have no message.
+        # An empty error must never be mistaken for a successful output.
+        return {"index": index, **metadata, "error": str(exc) or type(exc).__name__}
     return {"index": index, **metadata, "name": output_path.name}
 
 
@@ -974,6 +1163,9 @@ def _run_batch_composition(
     def cancel_check():
         if cancel_marker.exists():
             raise CompositionCancelled('任务已取消')
+        activity = batch_dir / 'upload.activity'
+        if activity.exists() and not (batch_dir / 'upload.complete').exists() and time.time() - activity.stat().st_mtime > 600:
+            raise RuntimeError('图片上传已中断超过 10 分钟，已保留完成的图片，请重新提交')
 
     def publish_preview(result):
         # Keep one immutable copy per template. Account filenames are assigned
@@ -1054,14 +1246,16 @@ def _run_batch_composition(
         workers = worker_count()
         status["workers"] = workers
         last_status_write = 0.0
+        last_published_done = -1
         def flush_status(force=False):
-            nonlocal last_status_write
+            nonlocal last_status_write, last_published_done
             now = time.monotonic()
-            if force or now - last_status_write >= 0.25:
+            if force or (status['done'] != last_published_done and now - last_status_write >= 0.25):
                 status["images"].sort(key=lambda image: int(image["id"]))
                 status["skipped"].sort(key=lambda item: item["index"])
                 _write_batch_status(batch_dir, status)
                 last_status_write = now
+                last_published_done = status['done']
         def entries_for(template_item, products):
             template_index = int(template_item["index"])
             slot = template_item.get("slot")
@@ -1079,30 +1273,40 @@ def _run_batch_composition(
             nonlocal futures
             pending_entries = iter(jobs)
             futures = {}
+            next_job = next(pending_entries, None)
             def submit_next():
+                nonlocal next_job
                 cancel_check()
-                job = next(pending_entries, None)
-                if job is None:
-                    return
-                entry, template_item = job
+                if next_job is None:
+                    return False
+                entry, template_item = next_job
                 template_path = work_dir / str(template_item["work"])
-                ensure_space(output_dir, 300_000 * workers)
                 product_path = work_dir / str(entry["work"]) if entry["work"] is not None else None
+                if manifest.get('progressive') and (not template_path.is_file() or (product_path is not None and not product_path.is_file())):
+                    return False
+                ensure_space(output_dir, 300_000 * workers)
                 future = submit_composition(_compose_one, entry, str(template_path), template_item.get("mode", mode), size,
                                             outline_strength, preserve_logo_pill, quality, str(work_dir), str(output_dir),
                                             estimated_bytes=estimate_memory(product_path, template_path, size), cancel_check=cancel_check)
                 futures[future] = entry
-            for _ in range(workers):
-                submit_next()
-            while futures:
+                next_job = next(pending_entries, None)
+                return True
+            while futures or next_job is not None:
                 cancel_check()
+                while len(futures) < workers and submit_next():
+                    pass
+                if not futures:
+                    # A completed render may have hit the write throttle while
+                    # its next input is still uploading. Publish that progress.
+                    flush_status()
+                    time.sleep(.1)
+                    continue
                 completed, _ = wait(futures, timeout=.1, return_when=FIRST_COMPLETED)
                 if not completed:
                     continue
                 future = next(iter(completed))
                 entry = futures.pop(future)
                 flush_status(force=consume(future, entry))
-                submit_next()
             flush_status(force=True)
 
         # The first product of every template is a real output, not an extra
@@ -1120,6 +1324,15 @@ def _run_batch_composition(
                 status["current_template_mode"] = template_item.get("mode", mode)
                 flush_status(force=True)
                 run_entries(entries_for(template_item, items[1:]))
+        if manifest.get('progressive') and not (batch_dir / 'upload.complete').exists():
+            # run_entries can use fully received inputs before the other files
+            # arrive. Wait only for the final client acknowledgement, so input
+            # cleanup cannot race the last upload response/completion request.
+            status['phase'] = 'waiting_upload'
+            flush_status(force=True)
+            while not (batch_dir / 'upload.complete').exists():
+                cancel_check()
+                time.sleep(.1)
         if not status["images"]:
             status["status"] = "failed"
             reasons = {item["error"] for item in status["skipped"]}
@@ -1148,8 +1361,10 @@ def _run_batch_composition(
         # later templates' completed previews/results and number them in order.
         for index in sorted(awaiting_order):
             publish_result(awaiting_order[index])
-        shutil.rmtree(work_dir, ignore_errors=True)
         with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+            # File PUTs land in incoming/ and only enter work/ under this lock.
+            # No upload can install a new input after final status/cleanup.
+            shutil.rmtree(work_dir, ignore_errors=True)
             if cancel_marker.exists():
                 status.update(status="cancelled", error=None)
             status["images"].sort(key=lambda image: int(image["id"]))

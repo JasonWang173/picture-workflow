@@ -911,14 +911,13 @@ function App() {
       // is real server progress, while keeping the single-result preview.
       const task = new CompositionTask((message) => { if (activeTaskRef.current !== task) return; setError(message); setCancelling(false) })
       activeTaskRef.current = task
-      const payload = await task.begin(body, setSubmissionProgress)
-      setSubmissionProgress(null)
-      setBatchProgress({ done: 0, total: payload.total, status: 'queued' })
+      const payload = await task.beginProgressive(body, setSubmissionProgress)
+      setBatchProgress({ done: 0, total: payload.total, status: 'uploading' })
       let statusFailures = 0
       type StatusPayload = {
         status: string; done: number; total: number; images: BatchImage[]; skipped?: BatchSkipped[]
         current_template_index?: number; template_count?: number; current_template_name?: string
-        previews?: TemplatePreview[]; phase?: 'previews' | 'composing'
+        previews?: TemplatePreview[]; phase?: 'previews' | 'waiting_upload' | 'composing'
         download_url: string; error?: string | null
       }
       for (;;) {
@@ -950,8 +949,8 @@ function App() {
           }
           if (status.status === 'cancelled') {
             setTaskCancelled(true)
-            setError('')
-            setResultNotice(images.length ? `任务已取消，已保留完成的 ${images.length} 张图片，可以重新选择图片合成。` : '任务已取消，可以重新选择图片合成。')
+            setError(task.uploadFailure || '')
+            setResultNotice(images.length ? `任务已停止，已保留完成的 ${images.length} 张图片，可以重新选择图片合成。` : '任务已停止，可以重新选择图片合成。')
             if (!images.length) break
           }
           if (status.status === 'failed' || !images.length) throw new Error(status.error || '没有图片合成成功，请检查模板与商品图')
@@ -971,8 +970,10 @@ function App() {
         await new Promise((resolve) => setTimeout(resolve, 1500))
       }
     } catch (cause) {
+      activeTaskRef.current?.cancel()
       setError(cause instanceof Error ? cause.message : '合成失败，请重试')
     } finally {
+      activeTaskRef.current?.dispose()
       activeTaskRef.current = null
       setCancelling(false)
       setSubmissionProgress(null)
@@ -1175,7 +1176,7 @@ function App() {
           <div className={`preview-stage ${loading && templatePreviews.length ? 'has-live-previews' : ''}`}>
             {loading ? (
               <div className="composition-live-stage">
-                <TemplatePreviewCarousel images={templatePreviews} templateCount={batchProgress?.templateCount || templateAssets.length} playing={batchProgress?.phase === 'composing'} onPreview={image => setLightbox({ url: image.url, name: `模板 ${image.template_index} · ${image.template_name} · 商品 ${image.product_index} · 合成预览` })} />
+                <TemplatePreviewCarousel images={templatePreviews} templateCount={batchProgress?.templateCount || templateAssets.length} onPreview={image => setLightbox({ url: image.url, name: `模板 ${image.template_index} · ${image.template_name} · 商品 ${image.product_index} · 合成预览` })} />
                 <ProcessingProgress submission={submissionProgress} batch={batchProgress} templateOnly={mode === 'template_replace'} cancelling={cancelling || batchProgress?.status === 'cancelling'} onCancel={cancelComposition} />
               </div>
             ) : resultUrl ? (

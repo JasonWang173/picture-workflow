@@ -125,7 +125,7 @@ export function TemplatePreviewCarousel({ images, templateCount, playing = true,
       </div>
       <div className="live-preview-footer">
         <span className="live-preview-status-dot" aria-hidden="true" />
-        <span>{!playing ? '正在优先生成各模板首张成品…' : multiple ? '自动循环预览 · 剩余图片继续合成 · 完成后自动结束' : '首张成品已生成 · 剩余图片继续合成'}</span>
+        <span>{!playing ? '正在优先生成各模板首张成品…' : multiple ? '自动循环预览 · 后台继续上传与合成 · 完成后自动结束' : '首张成品已生成 · 后台继续上传与合成'}</span>
       </div>
     </section>
   )

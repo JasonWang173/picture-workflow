@@ -7,7 +7,7 @@ export type BatchProgress = {
   templateIndex?: number
   templateCount?: number
   templateName?: string
-  phase?: 'previews' | 'composing'
+  phase?: 'previews' | 'waiting_upload' | 'composing'
 }
 
 export function progressStage(submission: SubmissionProgress | null) {
@@ -31,8 +31,8 @@ export function ProcessingProgress({ submission, batch, templateOnly, cancelling
       : batch?.status === 'done' ? '合成完成，正在读取结果'
         : batch?.status === 'queued' ? '任务已创建，等待开始合成'
           : `正在合成 ${batch?.done || 0} / ${batch?.total || 1} 张`
-  const hint = cancelling ? '正在停止处理并释放资源，已完成的图片会保留' : stage === 'uploading' ? '正在发送所选图片，请保持页面打开'
-    : stage === 'preparing' ? '图片已上传，服务器正在保存图片并创建任务'
+  const hint = cancelling ? '正在停止处理并释放资源，已完成的图片会保留' : stage === 'uploading' ? '优先上传首张商品和模板生成预览，其余图片继续上传，请保持页面打开'
+    : stage === 'preparing' ? '图片已上传，正在确认素材，合成会自动继续'
       : batch?.status === 'queued' ? '正在等待可用的处理资源'
         : templateOnly ? '按模板顺序输出空白模板'
           : batch?.phase === 'previews' ? '优先合成每个模板的第一张商品图，完成后自动继续剩余图片'
@@ -50,6 +50,15 @@ export function ProcessingProgress({ submission, batch, templateOnly, cancelling
         <i style={percentage === null ? undefined : { width: `${percentage}%` }} />
       </div>
       {stage === 'uploading' && submission && <span className="upload-byte-count">已发送 {bytes(submission.loaded)}{submission.total === null ? '' : ` / ${bytes(submission.total)}`}</span>}
+      {submission && batch?.status === 'processing' && <>
+        <strong>{batch.phase === 'waiting_upload' ? '图片处理完成，正在确认上传'
+          : batch.phase === 'composing' ? `同时合成图片 · 已处理 ${batch.done} / ${batch.total} 张`
+            : `同时合成首张效果 · 已处理 ${batch.done} / ${batch.templateCount || 1} 个模板`}</strong>
+        <div className="batch-progress-bar" role="progressbar" aria-label="合成进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={batch.total ? Math.floor(batch.done / batch.total * 100) : 0}>
+          <i style={{ width: `${batch.total ? batch.done / batch.total * 100 : 0}%` }} />
+        </div>
+        <span>合成总进度 {batch.done} / {batch.total} 张</span>
+      </>}
       {stage === 'composing' && batch?.phase !== 'previews' && batch?.templateIndex && <span>正在处理第 {batch.templateIndex} / {batch.templateCount} 个模板：{batch.templateName}</span>}
       <span>{hint}</span>
       {onCancel && <button className="toolbar-button cancel-task-button" type="button" disabled={cancelling} onClick={onCancel}>{cancelling ? '正在取消…' : '取消任务'}</button>}

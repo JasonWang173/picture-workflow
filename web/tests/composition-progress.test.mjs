@@ -13,7 +13,7 @@ async function loadSource(filename, jsx = false) {
   if (jsx) output = output.replaceAll('"react/jsx-runtime"', JSON.stringify(pathToFileURL(require.resolve('react/jsx-runtime')).href))
   return import(`data:text/javascript;base64,${Buffer.from(output).toString('base64')}`)
 }
-const { submitComposition, CompositionTask } = await loadSource('compositionRequest.ts')
+const { submitComposition, CompositionTask, uploadCompositionFile, groupCompositionFiles } = await loadSource('compositionRequest.ts')
 const { ProcessingProgress } = await loadSource('ProcessingProgress.tsx', true)
 const { composeBlocker, firstOutputFilename } = await loadSource('compositionGuidance.ts')
 
@@ -191,4 +191,123 @@ test('preview-first phase retains exact total progress and explains automatic co
   assert.match(markup, /优先合成每个模板的第一张/)
   assert.match(markup, /取消任务/)
   assert.doesNotMatch(markup, /正在处理第/)
+})
+
+test('incremental upload returns a pollable task before transferring the remaining images', async (context) => {
+  const requests = []
+  const calls = []
+  class Upload extends FakeRequest {
+    constructor() { super(); requests.push(this) }
+  }
+  context.mock.method(globalThis, 'XMLHttpRequest', Upload)
+  context.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push([url, options])
+    return Response.json({ batch_id: '123456abcdef', status_url: '/api/batches/123456abcdef/status', total: 6 })
+  })
+  const form = new FormData()
+  for (const [i, name] of ['p1.png', 'p2.png', 'p3.png'].entries()) form.append('products', new File([String(i).repeat(4)], name))
+  for (const name of ['t1.png', 't2.png']) form.append('templates', new File(['5678'], name))
+  form.set('mode', 'auto')
+  form.set('template_modes', '["cutout","overlay"]')
+  const progress = []
+  const task = new CompositionTask(() => assert.fail('unexpected cancellation error'))
+  const payload = await task.beginProgressive(form, value => progress.push(value))
+  assert.equal(payload.total, 6)
+  assert.equal(requests.length, 1)
+  assert.match(requests[0].url, /files\/products\/1$/)
+  const plan = JSON.parse(calls.find(([url]) => url.endsWith('upload-plan'))[1].body)
+  assert.deepEqual(plan.templates.map(t => t.mode), ['cutout', 'overlay'])
+  assert.deepEqual(progress.at(-1), { stage: 'uploading', loaded: 0, total: 20 })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  requests[0].onload()
+  await tick()
+  assert.match(requests[1].url, /files\/templates\/1$/)
+  requests[1].onload()
+  await tick()
+  assert.ok(calls.some(([url]) => url.endsWith('/start')))
+  assert.match(requests[2].url, /files\/templates\/2$/)
+  assert.match(requests[3].url, /file-groups\/products\?indices=2,3$/)
+  assert.equal(await requests[3].body.text(), '11112222', 'concatenation preserves original bytes and input order')
+  requests[2].upload.onprogress({ loaded: 2 })
+  requests[3].upload.onprogress({ loaded: 1 })
+  assert.equal(progress.at(-1).loaded, 11)
+  requests[2].onload()
+  assert.ok(!calls.some(([url]) => url.endsWith('/upload-complete')))
+  requests[3].onload()
+  await tick()
+  assert.ok(calls.some(([url]) => url.endsWith('/upload-complete')))
+  assert.equal(progress.at(-1), null)
+  assert.ok(progress.some(p => p?.stage === 'preparing' && p.loaded === 20 && p.total === 20))
+  assert.equal(requests.length, 4, 'remaining small files share a request and each input transfers once')
+  task.dispose()
+})
+
+test('a failed upload aborts both transfer lanes and cancels the server task', async (context) => {
+  const requests = [], calls = []
+  class Upload extends FakeRequest { constructor() { super(); requests.push(this) } }
+  context.mock.method(globalThis, 'XMLHttpRequest', Upload)
+  context.mock.method(globalThis, 'fetch', async url => {
+    calls.push(url)
+    return Response.json({ batch_id: '123456abcdef', status_url: '/api/batches/123456abcdef/status', total: 4 })
+  })
+  const form = new FormData()
+  for (const kind of ['products', 'templates']) for (const name of ['1.png', '2.png', '3.png']) form.append(kind, new File(['abc'], name))
+  const task = new CompositionTask(() => assert.fail('cancel failed'))
+  await task.beginProgressive(form, () => {})
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  requests[0].onload(); await tick()
+  requests[1].onload(); await tick()
+  assert.equal(requests.length, 4)
+  assert.match(requests[3].url, /file-groups/)
+  requests[2].onerror(); await tick()
+  assert.match(task.uploadFailure, /网络中断/)
+  assert.equal(requests[3].aborted, true)
+  assert.ok(calls.some(url => url.endsWith('/cancel')))
+  assert.ok(!calls.some(url => url.endsWith('/upload-complete')))
+  task.dispose()
+})
+
+test('file upload ignores late progress after cancellation', async () => {
+  const controller = new AbortController()
+  const values = []
+  const promise = uploadCompositionFile('/files/products/1', new File(['1234'], 'p.png'), n => values.push(n), controller.signal)
+  const request = FakeRequest.current
+  controller.abort()
+  await assert.rejects(promise, /取消/)
+  request.upload.onprogress({ loaded: 4 })
+  request.onload()
+  assert.deepEqual(values, [])
+})
+
+test('upload and composition progress are both visible while previews are being generated', () => {
+  const html = renderToStaticMarkup(createElement(ProcessingProgress, {
+    submission: { stage: 'uploading', loaded: 40, total: 100 },
+    batch: { status: 'processing', done: 2, total: 30, templateCount: 3, phase: 'previews' }, templateOnly: false,
+  }))
+  assert.match(html, /正在上传图片 40%/)
+  assert.match(html, /同时合成首张效果/)
+  assert.match(html, /合成总进度 2 \/ 30 张/)
+  assert.match(html, /aria-label="图片上传进度"/)
+  assert.match(html, /aria-label="合成进度"/)
+})
+
+test('automatic groups bound request bytes and file counts without changing input references or indices', () => {
+  const small = Array.from({ length: 100 }, (_, i) => new File([String(i)], `${i}.png`))
+  const groups = groupCompositionFiles(small, 1)
+  assert.deepEqual(groups.map(g => g.length), [32, 32, 32, 3])
+  assert.deepEqual(groups.flat().map(item => item.index), Array.from({ length: 99 }, (_, i) => i + 2))
+  assert.ok(groups.flat().every(item => item.file === small[item.index - 1]))
+  const sizes = [4, 4, 1, 9, 1].map((mb, i) => new File([new Uint8Array(mb * 1024 * 1024)], `${i}.png`))
+  assert.deepEqual(groupCompositionFiles(sizes).map(g => g.map(item => item.index)), [[1, 2], [3], [4], [5]])
+  assert.deepEqual(groupCompositionFiles([]), [])
+})
+
+test('remaining compositions show total-image progress while uploads continue', () => {
+  const html = renderToStaticMarkup(createElement(ProcessingProgress, {
+    submission: { stage: 'uploading', loaded: 60, total: 100 },
+    batch: { status: 'processing', done: 12, total: 30, templateCount: 3, phase: 'composing' }, templateOnly: false,
+  }))
+  assert.match(html, /同时合成图片 · 已处理 12 \/ 30 张/)
+  assert.doesNotMatch(html, /已处理 12 \/ 3 个模板/)
+  assert.match(html, /正在上传图片 60%/)
 })
