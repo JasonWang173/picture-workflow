@@ -180,3 +180,15 @@ test('processing view exposes cancellation and prevents duplicate clicks while c
   assert.match(cancelling, /正在取消任务/)
   assert.match(cancelling, /disabled=""/)
 })
+
+test('preview-first phase retains exact total progress and explains automatic continuation', () => {
+  const markup = renderToStaticMarkup(createElement(ProcessingProgress, {
+    submission: null, batch: { done: 3, total: 15, phase: 'previews', templateIndex: 2, templateCount: 3 },
+    templateOnly: false, onCancel: () => {},
+  }))
+  assert.match(markup, /正在合成 3 \/ 15 张/)
+  assert.match(markup, /aria-valuenow="20"/)
+  assert.match(markup, /优先合成每个模板的第一张/)
+  assert.match(markup, /取消任务/)
+  assert.doesNotMatch(markup, /正在处理第/)
+})

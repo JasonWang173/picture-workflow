@@ -1,6 +1,7 @@
 import { ChangeEvent, DragEvent, Fragment, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { CompositionTask, type SubmissionProgress } from './compositionRequest'
 import { ProcessingProgress, type BatchProgress } from './ProcessingProgress'
+import { TemplatePreviewCarousel, type TemplatePreview } from './TemplatePreviewCarousel'
 import { ProductSelection } from './productSelection'
 import { CompositionArchive } from './CompositionArchive'
 import { PhotoConverter } from './PhotoConverter'
@@ -566,6 +567,7 @@ function App() {
   const [resultPage, setResultPage] = useState(0)
   const [batchSkipped, setBatchSkipped] = useState<BatchSkipped[]>([])
   const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null)
+  const [templatePreviews, setTemplatePreviews] = useState<TemplatePreview[]>([])
   const [submissionProgress, setSubmissionProgress] = useState<SubmissionProgress | null>(null)
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
   const [batchDownloadUrl, setBatchDownloadUrl] = useState<string | null>(null)
@@ -683,6 +685,7 @@ function App() {
     setResultNotice('')
     setBatchSkipped([])
     setBatchProgress(null)
+    setTemplatePreviews([])
     setSelectedBatchIds([])
     setBatchDownloadUrl(null)
     setLightbox(null)
@@ -915,6 +918,7 @@ function App() {
       type StatusPayload = {
         status: string; done: number; total: number; images: BatchImage[]; skipped?: BatchSkipped[]
         current_template_index?: number; template_count?: number; current_template_name?: string
+        previews?: TemplatePreview[]; phase?: 'previews' | 'composing'
         download_url: string; error?: string | null
       }
       for (;;) {
@@ -931,7 +935,8 @@ function App() {
         }
         statusFailures = 0
         if (!['uploading', 'queued', 'processing', 'cancelling', 'cancelled', 'done', 'failed'].includes(status.status)) throw new Error('服务器返回的任务状态不正确，请重试')
-        setBatchProgress({ done: status.done, total: status.total, status: status.status, templateIndex: status.current_template_index, templateCount: status.template_count, templateName: status.current_template_name })
+        setBatchProgress({ done: status.done, total: status.total, status: status.status, templateIndex: status.current_template_index, templateCount: status.template_count, templateName: status.current_template_name, phase: status.phase })
+        if (status.previews) setTemplatePreviews(status.previews)
         if (status.status === 'done' || status.status === 'failed' || status.status === 'cancelled') {
           const images = status.images || []
           setResultBatchId(payload.batch_id)
@@ -1167,9 +1172,12 @@ function App() {
             <div><span className="section-label">03 / 预览</span><h2>{loading ? cancelling ? '正在取消任务' : submissionProgress?.stage === 'uploading' ? '正在上传图片' : submissionProgress?.stage === 'preparing' ? '服务器准备任务' : '正在合成' : taskCancelled ? '任务已取消' : resultUrl ? '合成完成' : hasBatch ? '批量合成完成' : '结果会出现在这里'}</h2></div>
             {(resultUrl || hasBatch) && <span className="result-badge"><Icon name="check" size={13} /> READY</span>}
           </div>
-          <div className="preview-stage">
+          <div className={`preview-stage ${loading && templatePreviews.length ? 'has-live-previews' : ''}`}>
             {loading ? (
-              <ProcessingProgress submission={submissionProgress} batch={batchProgress} templateOnly={mode === 'template_replace'} cancelling={cancelling || batchProgress?.status === 'cancelling'} onCancel={cancelComposition} />
+              <div className="composition-live-stage">
+                <TemplatePreviewCarousel images={templatePreviews} templateCount={batchProgress?.templateCount || templateAssets.length} playing={batchProgress?.phase === 'composing'} onPreview={image => setLightbox({ url: image.url, name: `模板 ${image.template_index} · ${image.template_name} · 商品 ${image.product_index} · 合成预览` })} />
+                <ProcessingProgress submission={submissionProgress} batch={batchProgress} templateOnly={mode === 'template_replace'} cancelling={cancelling || batchProgress?.status === 'cancelling'} onCancel={cancelComposition} />
+              </div>
             ) : resultUrl ? (
               <button className="result-preview-button" type="button" onClick={() => setLightbox({ url: resultUrl, name: singleResult?.name || '合成海报.jpg' })} aria-label="点击放大查看合成海报">
                 <img className="result-image" src={resultUrl} alt="合成后的海报" />

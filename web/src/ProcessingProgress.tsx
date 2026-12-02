@@ -7,6 +7,7 @@ export type BatchProgress = {
   templateIndex?: number
   templateCount?: number
   templateName?: string
+  phase?: 'previews' | 'composing'
 }
 
 export function progressStage(submission: SubmissionProgress | null) {
@@ -33,7 +34,9 @@ export function ProcessingProgress({ submission, batch, templateOnly, cancelling
   const hint = cancelling ? '正在停止处理并释放资源，已完成的图片会保留' : stage === 'uploading' ? '正在发送所选图片，请保持页面打开'
     : stage === 'preparing' ? '图片已上传，服务器正在保存图片并创建任务'
       : batch?.status === 'queued' ? '正在等待可用的处理资源'
-        : templateOnly ? '按模板顺序生成空白模板' : '每张模板处理完全部商品后，再开始下一张模板'
+        : templateOnly ? '按模板顺序输出空白模板'
+          : batch?.phase === 'previews' ? '优先合成每个模板的第一张商品图，完成后自动继续剩余图片'
+            : '正在按模板顺序合成剩余商品图，最终结果按模板和商品顺序排列'
   return (
     <div className="batch-progress" role="status">
       <ol className="processing-steps" aria-label="处理阶段">
@@ -47,7 +50,7 @@ export function ProcessingProgress({ submission, batch, templateOnly, cancelling
         <i style={percentage === null ? undefined : { width: `${percentage}%` }} />
       </div>
       {stage === 'uploading' && submission && <span className="upload-byte-count">已发送 {bytes(submission.loaded)}{submission.total === null ? '' : ` / ${bytes(submission.total)}`}</span>}
-      {stage === 'composing' && batch?.templateIndex && <span>正在处理第 {batch.templateIndex} / {batch.templateCount} 个模板：{batch.templateName}</span>}
+      {stage === 'composing' && batch?.phase !== 'previews' && batch?.templateIndex && <span>正在处理第 {batch.templateIndex} / {batch.templateCount} 个模板：{batch.templateName}</span>}
       <span>{hint}</span>
       {onCancel && <button className="toolbar-button cancel-task-button" type="button" disabled={cancelling} onClick={onCancel}>{cancelling ? '正在取消…' : '取消任务'}</button>}
     </div>

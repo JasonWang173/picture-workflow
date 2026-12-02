@@ -968,10 +968,38 @@ def _run_batch_composition(
     orientation_counts: dict[str, int] = {}
     awaiting_order: dict[int, dict] = {}
     next_index = 1
+    status["previews"] = []
+    previewed_templates: set[int] = set()
     cancel_marker = batch_dir / "cancel.requested"
     def cancel_check():
         if cancel_marker.exists():
             raise CompositionCancelled('任务已取消')
+
+    def publish_preview(result):
+        # Keep one immutable copy per template. Account filenames are assigned
+        # later in input order, so a preview must not depend on those renames.
+        if result.get("cancelled") or result.get("error") or result["template_index"] in previewed_templates:
+            return False
+        template_index = result["template_index"]
+        preview_dir = batch_dir / "previews"
+        temporary = preview_dir / f"{template_index}.tmp"
+        try:
+            source = output_dir / result["name"]
+            ensure_space(batch_dir, source.stat().st_size)
+            preview_dir.mkdir(exist_ok=True)
+            shutil.copyfile(source, temporary)
+            temporary.replace(preview_dir / f"{template_index}.jpg")
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            LOGGER.warning("批次 %s 模板 %s 预览暂不可用，合成继续", batch_id, template_index, exc_info=True)
+            return False
+        metadata = {key: result[key] for key in ("template_index", "template_name", "product_index", "product_name")}
+        status["previews"].append({"id": f"{result['index']:09d}", **metadata,
+                                   "url": f"/api/batches/{batch_id}/previews/{template_index}"})
+        status["previews"].sort(key=lambda image: image["template_index"])
+        previewed_templates.add(template_index)
+        return True
+
     def publish_result(result):
         if result.get("cancelled"):
             return
@@ -1004,14 +1032,16 @@ def _run_batch_composition(
             result = {**entry, "error": str(exc) or "处理进程异常"}
         if not result.get("cancelled"):
             status["done"] = int(status.get("done", 0)) + 1
+        preview_added = publish_preview(result)
         if not username:
             publish_result(result)
-            return
+            return preview_added
         # Workers finish out of order. Assign numbers only when prior inputs have settled.
         awaiting_order[entry["index"]] = result
         while next_index in awaiting_order:
             publish_result(awaiting_order.pop(next_index))
             next_index += 1
+        return preview_added
     try:
         cancel_check()
         manifest = json.loads((work_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -1032,41 +1062,37 @@ def _run_batch_composition(
                 status["skipped"].sort(key=lambda item: item["index"])
                 _write_batch_status(batch_dir, status)
                 last_status_write = now
-        # One shared pool bounds CPU/memory across batches and single requests.
-        # Finish all products for one template before starting the next.
-        for template_item in template_items:
-            cancel_check()
+        def entries_for(template_item, products):
             template_index = int(template_item["index"])
-            status["current_template_index"] = template_index
-            status["current_template_name"] = template_item["name"]
-            status["current_template_mode"] = template_item.get("mode", mode)
-            _write_batch_status(batch_dir, status)
-            template_path = work_dir / str(template_item["work"])
             slot = template_item.get("slot")
             manual_slot = tuple(slot) if slot is not None else None
-            entries = []
-            for item in items:
+            for item in products:
                 product_index = int(item["index"])
                 index = (template_index - 1) * len(items) + product_index
                 dish = item.get("name") or item.get("stem") or "美食"
-                entries.append(dict(item, index=index, template_index=template_index, template_name=template_item["name"],
-                                    product_index=product_index, product_name=dish,
-                                    output_name=f"result-{index}.jpg" if username else _composition_filename(created_at, index, dish, sequence_width),
-                                    manual_slot=manual_slot))
-            pending_entries = iter(entries)
+                yield (dict(item, index=index, template_index=template_index, template_name=template_item["name"],
+                            product_index=product_index, product_name=dish,
+                            output_name=f"result-{index}.jpg" if username else _composition_filename(created_at, index, dish, sequence_width),
+                            manual_slot=manual_slot), template_item)
+
+        def run_entries(jobs):
+            nonlocal futures
+            pending_entries = iter(jobs)
             futures = {}
             def submit_next():
                 cancel_check()
-                entry = next(pending_entries, None)
-                if entry is None:
+                job = next(pending_entries, None)
+                if job is None:
                     return
+                entry, template_item = job
+                template_path = work_dir / str(template_item["work"])
                 ensure_space(output_dir, 300_000 * workers)
                 product_path = work_dir / str(entry["work"]) if entry["work"] is not None else None
                 future = submit_composition(_compose_one, entry, str(template_path), template_item.get("mode", mode), size,
                                             outline_strength, preserve_logo_pill, quality, str(work_dir), str(output_dir),
                                             estimated_bytes=estimate_memory(product_path, template_path, size), cancel_check=cancel_check)
                 futures[future] = entry
-            for _ in range(min(workers, len(entries))):
+            for _ in range(workers):
                 submit_next()
             while futures:
                 cancel_check()
@@ -1075,10 +1101,25 @@ def _run_batch_composition(
                     continue
                 future = next(iter(completed))
                 entry = futures.pop(future)
-                consume(future, entry)
-                flush_status()
+                flush_status(force=consume(future, entry))
                 submit_next()
             flush_status(force=True)
+
+        # The first product of every template is a real output, not an extra
+        # render. Use the same bounded pool, then finish remaining products in
+        # template order; IDs and final filenames keep their original order.
+        status["phase"] = "previews"
+        flush_status(force=True)
+        run_entries(job for template_item in template_items for job in entries_for(template_item, items[:1]))
+        if len(items) > 1:
+            status["phase"] = "composing"
+            for template_item in template_items:
+                cancel_check()
+                status["current_template_index"] = int(template_item["index"])
+                status["current_template_name"] = template_item["name"]
+                status["current_template_mode"] = template_item.get("mode", mode)
+                flush_status(force=True)
+                run_entries(entries_for(template_item, items[1:]))
         if not status["images"]:
             status["status"] = "failed"
             reasons = {item["error"] for item in status["skipped"]}
@@ -1103,6 +1144,10 @@ def _run_batch_composition(
             wait(futures)
             for future, entry in futures.items():
                 consume(future, entry)
+        # Cancellation/failure may leave gaps for unstarted products. Preserve
+        # later templates' completed previews/results and number them in order.
+        for index in sorted(awaiting_order):
+            publish_result(awaiting_order[index])
         shutil.rmtree(work_dir, ignore_errors=True)
         with _batch_locks[hash(batch_id) % len(_batch_locks)]:
             if cancel_marker.exists():
@@ -1155,6 +1200,19 @@ def get_batch_status(batch_id: str, request: Request, summary: bool = False) -> 
         hidden.update({'images', 'skipped'})
     return JSONResponse({key: value for key, value in status.items() if key not in hidden},
                         headers={"Cache-Control": "private, no-store"})
+
+
+@app.get("/api/batches/{batch_id}/previews/{template_index}")
+def get_batch_preview(batch_id: str, template_index: int, request: Request) -> Response:
+    batch_dir = _batch_directory(batch_id)
+    status = _owned_batch_status(batch_dir, request)
+    if not any(image["template_index"] == template_index for image in status.get("previews", [])):
+        raise HTTPException(status_code=404, detail="预览尚未生成")
+    path = batch_dir / "previews" / f"{template_index}.jpg"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="预览不存在或已过期")
+    # Unique batch URL + immutable bytes: repeated carousel loops need no IO.
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
 def _download_folder(owner: str, batch_id: str, username: str | None) -> str:

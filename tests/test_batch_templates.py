@@ -114,8 +114,8 @@ class BatchCompositionTest(unittest.TestCase):
             self.assertEqual((status['status'], status['done'], status['total']), ('done', 4, 4))
             self.assertEqual([(x['template_index'], x['product_index']) for x in status['images']], [(1, 1), (1, 2), (2, 1)])
             self.assertEqual([(x['template_index'], x['product_index']) for x in status['skipped']], [(2, 2)])
-            first_second_template = next(i for i, e in enumerate(self.events) if e[0] == 'start' and e[1] == (255, 255, 0))
-            self.assertEqual(sum(e[0] == 'end' and e[1] == (255, 0, 0) for e in self.events[:first_second_template]), 2)
+            first_remaining = next(i for i, e in enumerate(self.events) if e[0] == 'start' and e[2] == (0, 0, 255))
+            self.assertEqual(sum(e[0] == 'end' and e[2] == (0, 255, 0) for e in self.events[:first_remaining]), 2)
             for item in status['images']:
                 image = Image.open(io.BytesIO(self.client.get(item['url']).content))
                 expected_template = (255, 0, 0) if item['template_index'] == 1 else (255, 255, 0)
@@ -348,10 +348,14 @@ class BatchCompositionTest(unittest.TestCase):
             starts = [event for event in self.events if event[0] == 'start' and event[1] == color]
             self.assertEqual({event[2] for event in starts}, set(product_colors))
             self.assertEqual({event[3] for event in starts}, {modes[index]})
+            self.assertEqual(len(starts), 5)  # first outputs are reused, never recomposed
             if index:
-                first_start = next(i for i, event in enumerate(self.events) if event[0] == 'start' and event[1] == color)
+                first_remaining = next(i for i, event in enumerate(self.events)
+                                       if event[0] == 'start' and event[1] == color and event[2] != product_colors[0])
                 self.assertEqual(sum(event[0] == 'end' and event[1] == template_colors[index - 1]
-                                     for event in self.events[:first_start]), 5)
+                                     for event in self.events[:first_remaining]), 5)
+        first_remaining = next(i for i, event in enumerate(self.events) if event[0] == 'start' and event[2] != product_colors[0])
+        self.assertEqual(sum(event[0] == 'end' for event in self.events[:first_remaining]), 3)
         archive = self.client.get(status['download_url'])
         folder = download_filename(archive).removesuffix('.zip')
         with zipfile.ZipFile(io.BytesIO(archive.content)) as zipped:

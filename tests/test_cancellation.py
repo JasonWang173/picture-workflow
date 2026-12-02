@@ -99,10 +99,10 @@ class BatchCancellationTest(unittest.TestCase):
         future.result(timeout=3)
         status=self.client.get(task['status_url']).json()
         self.assertEqual(status['status'],'cancelled')
-        self.assertEqual(status['done'],1)
-        self.assertEqual(len(status['images']),1)
+        self.assertEqual(status['done'],2)
+        self.assertEqual(len(status['images']),2)
         self.assertEqual(status['skipped'],[])
-        self.assertEqual(self.calls,[('template.png','first.png'),('template.png','second.png')])
+        self.assertEqual(self.calls,[('template.png','first.png'),('next-template.png','first.png'),('template.png','second.png')])
         self.assertEqual(self.client.get(status['images'][0]['url']).status_code,200)
         self.assertFalse((directory/'work').exists())
         # A fresh task still uses the same pool successfully.
