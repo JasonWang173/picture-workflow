@@ -34,6 +34,11 @@ def download_filename(response):
 class BatchCompositionTest(unittest.TestCase):
     def setUp(self):
         server.app.middleware_stack = None  # each test starts a fresh request-admission window
+        # Cleanup should exercise the fake OSS store on machines without real
+        # OSS configuration too; all bucket operations below are mocked.
+        environment = patch.dict('os.environ', {'OSS_BUCKET': 'test-bucket'})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.root_patch = patch.object(server, 'BATCH_ROOT', Path(self.directory.name))
         self.executor = ThreadPoolExecutor(max_workers=2)
