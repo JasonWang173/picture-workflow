@@ -212,7 +212,8 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             groups = directory['folders']
             first_ms = int(preceding.timestamp() * 1000)
             self.assertEqual(groups[0]['expiry_offsets_ms'], [first_ms, 3600000, 0, 0])
-            self.assertEqual(datetime.fromisoformat(directory['expires_at']).timestamp(), first_ms / 1000)
+            # Python 3.9 needs an explicit UTC offset for ISO strings ending in Z.
+            self.assertEqual(datetime.fromisoformat(directory['expires_at'].replace('Z', '+00:00')).timestamp(), first_ms / 1000)
             self.assertEqual([g['folder'] for g in groups], [folder, other, morning, '2026-11-24', yesterday])
             self.assertEqual([g.get('username') for g in groups], ['zs', 'zs', 'aa', None, 'zs'])
             self.assertEqual(groups[0]['latest_at'], '2026-11-24T03:00:00.000000+00:00')
