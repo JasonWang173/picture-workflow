@@ -415,6 +415,51 @@ select option { background: #1c1f1c; }
 @keyframes progress-sweep { from { transform: translateX(-110%); } to { transform: translateX(420%); } }
 @media (prefers-reduced-motion: reduce) { .batch-progress-icon, .batch-progress-bar.is-indeterminate i { animation: none; } }
 
+/* Composition-only skin: geometry, actual progress widths and shared tools stay unchanged. */
+.composition-live-stage .batch-progress-bar {
+  position: relative;
+  isolation: isolate;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #171c17, #292e27);
+  box-shadow: inset 0 1px 2px #0008, 0 0 0 1px #a5b19a12;
+  transition: box-shadow .2s ease;
+}
+.composition-live-stage .batch-progress-bar i {
+  position: relative;
+  overflow: hidden;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #d7522c 0%, #f47c43 54%, #f3bd79 100%);
+  box-shadow: inset 0 1px #ffe0b96b, inset 0 -1px #a736232e;
+}
+.composition-live-stage .batch-progress-bar:not(.is-indeterminate) i::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 32%;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent, #fff3dbb3 50%, transparent);
+  will-change: transform, opacity;
+  animation: composition-progress-glint 3s ease-in-out infinite;
+}
+.composition-live-stage .batch-progress-bar:hover {
+  box-shadow: inset 0 1px 2px #0008, 0 0 0 1px #f4aa6b38, 0 0 12px #ed8b4226;
+}
+.composition-live-stage .batch-progress-bar[aria-valuenow="0"] i::after,
+.composition-live-stage .batch-progress-bar[aria-valuenow="100"] i::after { animation: none; opacity: 0; will-change: auto; }
+.composition-live-stage .batch-progress:has(> .cancel-task-button:disabled) .batch-progress-bar i,
+.composition-live-stage .batch-progress:has(> .cancel-task-button:disabled) .batch-progress-bar i::after { animation-play-state: paused; }
+@keyframes composition-progress-glint {
+  0%, 15% { transform: translateX(-110%); opacity: 0; }
+  28% { opacity: .8; }
+  68% { opacity: .8; }
+  85%, 100% { transform: translateX(420%); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composition-live-stage .batch-progress-bar,
+  .composition-live-stage .batch-progress-bar i { transition: none; }
+  .composition-live-stage .batch-progress-bar i::after { animation: none !important; opacity: 0; will-change: auto; }
+}
+
 .preview-panel { min-width: 0; }
 .composition-live-stage { width: 100%; min-width: 0; }
 .preview-stage.has-live-previews { align-items: start; }

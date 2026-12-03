@@ -9,6 +9,7 @@ from threading import Lock
 from starlette.responses import JSONResponse
 from starlette.formparsers import MultiPartException
 from .storage_guard import ensure_space, StorageFull, reserve_bytes
+from .activity import foreground_work
 
 
 class BodyTooLarge(MultiPartException):
@@ -34,6 +35,14 @@ class RequestLimits:
         self.recent = OrderedDict()
 
     async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http' and (scope['method'] in {'POST', 'PUT', 'DELETE'} or scope['path'].endswith('/download')):
+            # ASGI background composition remains inside this scope until it
+            # finishes. This is an observation only, never an admission limit.
+            with foreground_work():
+                return await self._dispatch(scope, receive, send)
+        return await self._dispatch(scope, receive, send)
+
+    async def _dispatch(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         progressive_start = scope['path'].startswith('/api/batches/') and scope['path'].endswith('/start')

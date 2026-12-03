@@ -2,6 +2,7 @@ import { ChangeEvent, DragEvent, Fragment, KeyboardEvent, useEffect, useMemo, us
 import { CompositionTask, type SubmissionProgress } from './compositionRequest'
 import { ProcessingProgress, type BatchProgress } from './ProcessingProgress'
 import { TemplatePreviewCarousel, type TemplatePreview } from './TemplatePreviewCarousel'
+import { IdleHistoryWall } from './IdleHistoryWall'
 import { ProductSelection } from './productSelection'
 import { CompositionArchive } from './CompositionArchive'
 import { PhotoConverter } from './PhotoConverter'
@@ -1173,7 +1174,7 @@ function App() {
             <div><span className="section-label">03 / 预览</span><h2>{loading ? cancelling ? '正在取消任务' : submissionProgress?.stage === 'uploading' ? '正在上传图片' : submissionProgress?.stage === 'preparing' ? '服务器准备任务' : '正在合成' : taskCancelled ? '任务已取消' : resultUrl ? '合成完成' : hasBatch ? '批量合成完成' : '结果会出现在这里'}</h2></div>
             {(resultUrl || hasBatch) && <span className="result-badge"><Icon name="check" size={13} /> READY</span>}
           </div>
-          <div className={`preview-stage ${loading && templatePreviews.length ? 'has-live-previews' : ''}`}>
+          <div className={`preview-stage ${loading && templatePreviews.length ? 'has-live-previews' : ''} ${!loading && !resultUrl && !hasBatch ? 'has-idle-wall' : ''}`}>
             {loading ? (
               <div className="composition-live-stage">
                 <TemplatePreviewCarousel images={templatePreviews} templateCount={batchProgress?.templateCount || templateAssets.length} onPreview={image => setLightbox({ url: image.url, name: `模板 ${image.template_index} · ${image.template_name} · 商品 ${image.product_index} · 合成预览` })} />
@@ -1230,11 +1231,7 @@ function App() {
                 </div>}
               </div>
             ) : (
-              <div className="empty-preview">
-                <div className="empty-frame"><span className="empty-corner corner-tl" /><span className="empty-corner corner-tr" /><span className="empty-corner corner-bl" /><span className="empty-corner corner-br" /><Icon name="image" size={30} /></div>
-                <strong>{taskCancelled ? '任务已取消' : blockedReason || '素材已就绪'}</strong>
-                <span>{taskCancelled ? '可以修改所选图片，然后重新合成' : '开始处理后，可在这里查看进度和成品'}</span>
-              </div>
+              <IdleHistoryWall paused={!!lightbox || accountOpen || archiveOpen || converterOpen || pickerOpen || slotEditorOpen} onPreview={setLightbox} />
             )}
           </div>
           {resultUrl ? (

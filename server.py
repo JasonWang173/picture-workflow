@@ -45,6 +45,8 @@ from food_compositor.storage_guard import ensure_space, StorageFull, reserve_byt
 from food_compositor.conversion_api import ConversionJobs
 from food_compositor.download_folders import NUMBERED_FOLDER, allocate_download_folder
 from food_compositor.upload_plan import build_upload_plan
+from food_compositor.idle_gallery import IdleGallery
+from food_compositor.activity import foreground_busy
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIST = ROOT / "web" / "dist"
@@ -102,15 +104,19 @@ async def lifespan(app):
     _fail_interrupted_batches()
     cleanup = asyncio.create_task(_archive_cleanup_loop())
     conversion_cleanup = asyncio.create_task(conversion_jobs.cleanup_loop())
+    gallery_warmup = asyncio.create_task(_idle_gallery_loop())
     try:
         yield
     finally:
         cleanup.cancel()
         conversion_cleanup.cancel()
+        gallery_warmup.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup
         with suppress(asyncio.CancelledError):
             await conversion_cleanup
+        with suppress(asyncio.CancelledError):
+            await gallery_warmup
         await run_in_threadpool(shutdown_executor)
 
 
@@ -302,6 +308,64 @@ async def _archive_cleanup_loop() -> None:
         except Exception:
             LOGGER.exception("合成空间站定期清理异常")
         await asyncio.sleep(15 * 60)
+
+
+def _idle_gallery_records():
+    try:
+        with _composition_archive() as archive:
+            idle_gallery.source_namespace = archive._cache_key(None)
+            return archive.list(None)
+    except HTTPException as exc:
+        if isinstance(exc.__cause__, CatalogPending):
+            raise exc.__cause__
+        raise
+
+
+def _idle_gallery_image(reference):
+    owner, entry_id = reference.split('~')
+    with _composition_archive() as archive:
+        image = archive.read_image(owner, entry_id, download=True)
+        return image[1] if image else None
+
+
+_gallery_namespace = ':'.join(os.environ.get(k, '') for k in ('OSS_BUCKET', 'OSS_ENDPOINT')) + ':' + ARCHIVE_PREFIX
+idle_gallery = IdleGallery(BATCH_ROOT.parent / 'idle-gallery' / hashlib.sha256(_gallery_namespace.encode()).hexdigest()[:20],
+                           _idle_gallery_records, _idle_gallery_image, namespace=_gallery_namespace, busy=foreground_busy)
+
+
+async def _idle_gallery_loop():
+    while True:
+        if not foreground_busy() and (os.environ.get('OSS_BUCKET') or _OSS_BUCKET is not None):
+            try:
+                await run_in_threadpool(idle_gallery.step)
+            except Exception:
+                LOGGER.warning('历史图片墙预热暂未完成', exc_info=True)
+        await asyncio.sleep(.25)
+
+
+@app.get('/api/idle-gallery')
+def idle_gallery_catalog(offset: int = 0, limit: int = 36, orientation: str | None = None):
+    if offset < 0 or not 1 <= limit <= 60:
+        raise HTTPException(400, '图片页码不正确')
+    if orientation not in {None, 'landscape', 'portrait'}:
+        raise HTTPException(400, '图片版式不正确')
+    # This deliberate public projection exposes only the chosen history day;
+    # archive/account APIs and their authentication rules remain unchanged.
+    return JSONResponse(idle_gallery.catalog(offset, limit, orientation), headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/api/idle-gallery/{token}/{variant}')
+def idle_gallery_file(token: str, variant: str):
+    if variant not in {'preview', 'image'}:
+        raise HTTPException(404, '图片不存在')
+    result, pending = idle_gallery.file(token, variant == 'preview')
+    if not result:
+        raise HTTPException(503 if pending else 404, '图片正在准备' if pending else '图片不存在或已过期',
+                            headers={'Retry-After': '2', 'Cache-Control': 'no-store'})
+    path, record = result
+    seconds = max(0, min(300, int(record['expires'] - time.time())))
+    return FileResponse(path, media_type='image/jpeg', headers={'Cache-Control': f'public, max-age={seconds}',
+                                                              'X-Content-Type-Options': 'nosniff'})
 
 
 def _validated_template_id(template_id: str) -> str:
@@ -1710,7 +1774,7 @@ def _archived_image_response(name: str, content: bytes, *, download: bool) -> Re
 def get_archived_image(entry_id: str, request: Request, download: bool = False) -> Response:
     with _composition_archive() as archive:
         owner, entry_id = _archive_location(request, entry_id, archive)
-        image = archive.read_image(owner, entry_id, download=download)
+        image = archive.read_image(owner, entry_id, download=download, mark_exported=download)
     if image is None:
         raise HTTPException(status_code=404, detail="合成图片不存在或已过期")
     return _archived_image_response(*image, download=download)

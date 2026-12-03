@@ -79,6 +79,13 @@ class CompositionArchive:
         relative = f"{owner}/{entry_id}"
         _catalogs.update(self._cache_key(None), relative, {**record, "id": relative} if record else None,
                          snapshot=self.snapshot)
+        # The public showcase has its own bounded local cache. It must stop
+        # exposing an image immediately when that record leaves history.
+        from .idle_gallery import archive_changed
+        try:
+            archive_changed(self._cache_key(None), f'{owner}~{entry_id}', record)
+        except OSError:
+            LOGGER.warning('历史图片墙缓存更新暂未写入', exc_info=True)
 
     def save(self, owner: str, entry_id: str, image: dict, path, section: str, *, download_folder: str | None = None) -> dict:
         key = self._key(owner, entry_id)
@@ -87,11 +94,14 @@ class CompositionArchive:
             previous = self._read(key)
             if previous and datetime.fromisoformat(previous["expires_at"]) > now:
                 folder_added = bool(download_folder and not previous.get("download_folder"))
+                export_added = section == 'history' and previous.get('exported') is not True
+                if export_added:
+                    previous['exported'] = True
                 if folder_added:
                     previous["download_folder"] = download_folder
                 if previous["section"] == section:
                     # Retrying a download neither duplicates it nor extends retention.
-                    if folder_added:
+                    if folder_added or export_added:
                         self._write(key, previous)
                     return previous
                 if section == "trash":
@@ -107,6 +117,7 @@ class CompositionArchive:
                 "product_name": image["product_name"],
                 "template_name": image["template_name"],
                 "section": section,
+                "exported": section == 'history',
                 "saved_at": now.isoformat(),
                 "downloaded_at": now.isoformat() if section == "history" else None,
                 "trashed_at": now.isoformat() if section == "trash" else None,
@@ -188,7 +199,7 @@ class CompositionArchive:
                 self._write(key, record)
             return record
 
-    def read_image(self, owner: str, entry_id: str, *, download: bool):
+    def read_image(self, owner: str, entry_id: str, *, download: bool, mark_exported: bool = False):
         key = self._key(owner, entry_id)
         with _locks[hash(key) % len(_locks)]:
             record = self.get(owner, entry_id)
@@ -199,11 +210,19 @@ class CompositionArchive:
             except self.sdk.exceptions.NoSuchKey:
                 return None
             try:
-                return record["name"], result.read()
+                content = result.read()
             finally:
                 close = getattr(result, "close", None)
                 if close:
                     close()
+            # Only an authorized user download opts in. The public wall's
+            # background reader also uses download=True and must remain read-only.
+            # Preserve the original retention deadline and established names.
+            if download and mark_exported and record.get("exported") is False:
+                now = datetime.now(timezone.utc).isoformat()
+                record = {**record, "exported": True, "downloaded_at": now, "updated_at": now}
+                self._write(key, record)
+            return record["name"], content
 
     def purge_expired(self) -> None:
         now = datetime.now(timezone.utc)
