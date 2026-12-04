@@ -1,7 +1,8 @@
 import type { ArchiveFolder } from './archiveQueries'
 
-export type Directory = { folders: ArchiveFolder[]; expires_at?: string | null }
-const prefix = 'composition-archive:directory:v1:'
+export type Directory = { folders: ArchiveFolder[]; expires_at?: string | null; version?: string }
+// Never reuse the old browser/account-scoped snapshot as the public directory.
+const prefix = 'composition-archive:directory:public:v2:'
 
 // Keep the remaining folder counts searchable even when only part of a batch has expired.
 export function currentDirectory(data: Directory, now = Date.now()): Directory | undefined {
@@ -22,12 +23,12 @@ export function currentDirectory(data: Directory, now = Date.now()): Directory |
     nextExpiry = Math.min(nextExpiry, expiry)
     folders.push(expired ? { ...folder, count: offsets.length - expired, expiry_offsets_ms: [expiry, ...offsets.slice(expired + 1)] } : folder)
   }
-  return { folders, expires_at: Number.isFinite(nextExpiry) ? new Date(nextExpiry).toISOString() : null }
+  return { folders, expires_at: Number.isFinite(nextExpiry) ? new Date(nextExpiry).toISOString() : null, ...(data.version ? { version: data.version } : {}) }
 }
 
 function directoryKey(params: URLSearchParams) {
   const section = params.get('section')
-  if (params.get('view') === 'batch_folders' && params.get('scope') === 'team' && params.get('viewer')
+  if (params.get('view') === 'batch_folders' && params.get('scope') === 'team'
       && (section === 'history' || section === 'trash')) return prefix + section
 }
 
@@ -36,7 +37,7 @@ export function readDirectory(params: URLSearchParams): { data: Directory; check
   if (!key) return
   try {
     const saved = JSON.parse(localStorage.getItem(key) || 'null')
-    if (saved?.viewer === params.get('viewer') && Array.isArray(saved.data?.folders)
+    if (saved?.scope === 'team' && Array.isArray(saved.data?.folders)
         && (saved.until === undefined || saved.until > Date.now())) {
       const data = currentDirectory(saved.data)
       if (data) {
@@ -53,7 +54,7 @@ export function saveDirectory(params: URLSearchParams, data: Directory) {
   const key = directoryKey(params)
   if (!key) return
   try {
-    localStorage.setItem(key, JSON.stringify({ viewer: params.get('viewer'), checkedAt: Date.now(), data }))
+    localStorage.setItem(key, JSON.stringify({ scope: 'team', checkedAt: Date.now(), data }))
   } catch { /* The in-memory directory still works if storage is full or disabled. */ }
 }
 

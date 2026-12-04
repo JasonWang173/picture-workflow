@@ -9,7 +9,7 @@ import { PhotoConverter } from './PhotoConverter'
 import { AccountControls, type Account } from './AccountControls'
 import { composeBlocker, firstOutputFilename } from './compositionGuidance'
 import { dayIdentity } from './compositionArchiveFolders'
-import { clearArchiveQueries, warmArchiveHistory } from './archiveQueries'
+import { startArchiveSync, warmArchiveHistory } from './archiveQueries'
 import { checkArchiveResponse, updateArchiveRecords, type ArchiveEntry } from './compositionArchiveStore'
 
 type Mode = 'auto' | 'overlay' | 'cutout' | 'template_replace'
@@ -573,6 +573,7 @@ function App() {
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([])
   const [batchDownloadUrl, setBatchDownloadUrl] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  useEffect(() => { if (!loading) return startArchiveSync() }, [loading])
   const [cancelling, setCancelling] = useState(false)
   const [taskCancelled, setTaskCancelled] = useState(false)
   const activeTaskRef = useRef<CompositionTask | null>(null)
@@ -581,15 +582,9 @@ function App() {
   const [lastSize, setLastSize] = useState<string | null>(null)
   const [demoAvailable, setDemoAvailable] = useState(false)
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null)
-  const previousArchiveUser = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (previousArchiveUser.current !== account?.username) {
-      clearArchiveQueries(!!previousArchiveUser.current)
-      if (account?.username) void warmArchiveHistory(account.username)
-    }
-    previousArchiveUser.current = account?.username
-    setLightbox(image => image?.url.startsWith('/api/composition-archive/') ? null : image)
-  }, [account?.username])
+    void warmArchiveHistory()
+  }, [])
   const [templates, setTemplates] = useState<TemplateRecord[]>([])
   const [libraryLoading, setLibraryLoading] = useState(true)
   const [libraryBusy, setLibraryBusy] = useState(false)
@@ -1283,7 +1278,7 @@ function App() {
         />
       )}
       {converterOpen && <PhotoConverter onClose={() => setConverterOpen(false)} />}
-      {archiveOpen && <CompositionArchive key={account?.username || ''} username={account?.username} onSignIn={() => setAccountOpen(true)} onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}
+      {archiveOpen && <CompositionArchive onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}
       {lightbox && (
         <div className={`lightbox ${pickerOpen || archiveOpen ? 'is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
           <div className="lightbox-panel">

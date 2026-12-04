@@ -1,6 +1,6 @@
 export type GalleryOrientation = 'landscape' | 'portrait'
 export type GalleryImage = { id: string; name: string; url: string; thumb_url: string; expires_at: number; width?: number | null; height?: number | null; orientation?: GalleryOrientation | null }
-export type GalleryPage = { day: string | null; today: string; version: string; total: number; next_offset: number | null; refresh_at: string; items: GalleryImage[]; orientations?: { landscape: number; portrait: number; unknown: number } }
+export type GalleryPage = { day: string | null; today: string; version: string; sync_version?: string; total: number; source_total?: number; template_total?: number; next_offset: number | null; refresh_at: string; items: GalleryImage[]; orientations?: { landscape: number; portrait: number; unknown: number } }
 export type GalleryTile = GalleryImage & { src: string; key: number; width: number; height: number }
 export const GALLERY_BATCH_MS = 24000
 export function galleryOrientations(page: GalleryPage): GalleryOrientation[] {
@@ -69,6 +69,14 @@ export async function fetchGallery(signal: AbortSignal, offset = 0, orientation?
     try { localStorage.setItem(CACHE_KEY, JSON.stringify(page)) } catch { /* Storage may be disabled. */ }
   }
   return page
+}
+
+export async function refreshGallery(previous: GalleryPage | null, signal: AbortSignal): Promise<GalleryPage> {
+  const latest = await requestContent<{ version: string; refresh_at: string }>('/api/idle-gallery/version', signal, response => response.json(), 8000)
+  if (typeof latest.version !== 'string' || !/^[a-f0-9]{16}$/.test(latest.version)) throw new Error('Invalid gallery version')
+  if (previous?.sync_version === latest.version && Date.parse(previous.refresh_at) > Date.now()
+      && previous.items.every(item => item.expires_at > Date.now())) return previous
+  return fetchGallery(signal)
 }
 
 export function galleryReminder(page: Pick<GalleryPage, 'day' | 'today'>) {

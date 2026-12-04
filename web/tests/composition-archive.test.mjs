@@ -53,3 +53,14 @@ test('reopening uses the list cache and an in-flight refresh preserves newer cha
   resolveRead(Response.json({ items: [] }))
   await afterExpiry
 })
+
+test('same legacy image IDs from different devices remain distinct in shared updates', async (context) => {
+  const now = Date.now()
+  const one = { id: 'same-id', archive_key: 'owner-one~same-id', section: 'history', saved_at: new Date(now).toISOString(), expires_at: new Date(now + 60000).toISOString() }
+  const two = { ...one, archive_key: 'owner-two~same-id' }
+  context.mock.method(globalThis, 'fetch', async () => Response.json({ items: [one, two] }))
+  await readCompositionArchive(true)
+  assert.equal(getArchiveSnapshot().items.length, 2)
+  updateArchiveRecords([{ ...one, section: 'trash' }])
+  assert.deepEqual(getArchiveSnapshot().items.map(item => [item.archive_key, item.section]), [[one.archive_key, 'trash'], [two.archive_key, 'history']])
+})

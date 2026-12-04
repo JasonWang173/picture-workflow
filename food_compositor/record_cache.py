@@ -6,6 +6,8 @@ import logging
 import sqlite3
 import threading
 import time
+from datetime import datetime
+from uuid import uuid4
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,6 +26,27 @@ class RecordCache:
         self.lock = threading.Lock()
         self.entries = OrderedDict()
 
+    @staticmethod
+    def _expiry(record):
+        try:
+            return datetime.fromisoformat(record['expires_at']).timestamp()
+        except (KeyError, TypeError, ValueError):
+            return float('inf')
+
+    def _next_expiry(self, records):
+        now = time.time()
+        return min((expiry for item in records.values() if (expiry := self._expiry(item)) > now), default=float('inf'))
+
+    def version(self, key):
+        """Inspect memory only: never start an OSS read or copy the directory."""
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry['records'] is None:
+                return None
+            if entry['expires'] <= time.time():
+                entry.update(version=uuid4().hex, expires=self._next_expiry(entry['records']))
+            return entry['version']
+
     def get(self, key, loader, *, force=False, disk: Path | None = None, snapshot=None, timeout=12):
         with self.lock:
             entry = self.entries.get(key)
@@ -33,7 +56,8 @@ class RecordCache:
                     if removable is None:
                         raise RuntimeError("目录任务繁忙，请稍后重试")
                     del self.entries[removable]
-                entry = {"records": None, "versions": {}, "at": 0, "retry": 0, "pending": None, "changes": {}}
+                entry = {"records": None, "versions": {}, "at": 0, "retry": 0, "pending": None, "changes": {},
+                         "version": uuid4().hex, "expires": float('inf')}
                 if snapshot is not None:
                     try:
                         saved = snapshot.load()
@@ -52,6 +76,8 @@ class RecordCache:
                     except (OSError, ValueError, KeyError, TypeError):
                         pass
                 self.entries[key] = entry
+                if entry['records'] is not None:
+                    entry['expires'] = self._next_expiry(entry['records'])
             self.entries.move_to_end(key)
             age = time.monotonic() - entry["at"]
             usable = entry["records"] is not None and age < self.max_stale
@@ -93,6 +119,8 @@ class RecordCache:
                     except (OSError, sqlite3.Error):
                         entry["disk_error"] = True
                         LOGGER.warning("空间站本地目录保存失败", exc_info=True)
+                if merged != entry['records']:
+                    entry.update(version=uuid4().hex, expires=self._next_expiry(merged))
                 entry.update(records=merged, versions=versions, at=time.monotonic(), error=False)
                 if disk is not None:
                     try:
@@ -133,6 +161,10 @@ class RecordCache:
                 entry["changes"][record_id] = item
             if entry["records"] is not None:
                 records = entry["records"]
+                if records.get(record_id) != item:
+                    entry['version'] = uuid4().hex
+                    if item is not None:
+                        entry['expires'] = min(entry['expires'], self._expiry(item))
                 if item is None:
                     records.pop(record_id, None)
                 else:

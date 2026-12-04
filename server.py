@@ -46,6 +46,7 @@ from food_compositor.conversion_api import ConversionJobs
 from food_compositor.download_folders import NUMBERED_FOLDER, allocate_download_folder
 from food_compositor.upload_plan import build_upload_plan
 from food_compositor.idle_gallery import IdleGallery
+from food_compositor.gallery_metadata import GallerySources
 from food_compositor.activity import foreground_busy
 
 ROOT = Path(__file__).resolve().parent
@@ -314,7 +315,7 @@ def _idle_gallery_records():
     try:
         with _composition_archive() as archive:
             idle_gallery.source_namespace = archive._cache_key(None)
-            return archive.list(None)
+            return gallery_sources.enrich(archive.list(None))
     except HTTPException as exc:
         if isinstance(exc.__cause__, CatalogPending):
             raise exc.__cause__
@@ -328,9 +329,16 @@ def _idle_gallery_image(reference):
         return image[1] if image else None
 
 
+def _idle_gallery_dimensions(owner, entry_id):
+    with _composition_archive() as archive:
+        return archive.read_dimensions(owner, entry_id)
+
+
+gallery_sources = GallerySources(BATCH_ROOT, _idle_gallery_dimensions)
 _gallery_namespace = ':'.join(os.environ.get(k, '') for k in ('OSS_BUCKET', 'OSS_ENDPOINT')) + ':' + ARCHIVE_PREFIX
 idle_gallery = IdleGallery(BATCH_ROOT.parent / 'idle-gallery' / hashlib.sha256(_gallery_namespace.encode()).hexdigest()[:20],
-                           _idle_gallery_records, _idle_gallery_image, namespace=_gallery_namespace, busy=foreground_busy)
+                           _idle_gallery_records, _idle_gallery_image, namespace=_gallery_namespace, busy=foreground_busy,
+                           read_dimensions=gallery_sources.dimensions)
 
 
 async def _idle_gallery_loop():
@@ -352,6 +360,11 @@ def idle_gallery_catalog(offset: int = 0, limit: int = 36, orientation: str | No
     # This deliberate public projection exposes only the chosen history day;
     # archive/account APIs and their authentication rules remain unchanged.
     return JSONResponse(idle_gallery.catalog(offset, limit, orientation), headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/api/idle-gallery/version')
+def idle_gallery_version():
+    return JSONResponse(idle_gallery.version(), headers={'Cache-Control': 'no-store'})
 
 
 @app.get('/api/idle-gallery/{token}/{variant}')
@@ -1169,7 +1182,8 @@ def _compose_one(
     """Compose a single batch item; runs in a worker process."""
     index = int(item["index"])
     output_path = Path(output_dir) / item["output_name"]
-    metadata = {key: item[key] for key in ("template_index", "template_name", "product_index", "product_name")}
+    metadata = {key: item[key] for key in ("template_index", "template_name", "product_index", "product_name",
+                                         "template_fingerprint", "product_fingerprint") if key in item}
     try:
         with cancellation_scope(Path(work_dir).parent / "cancel.requested"):
             ensure_space(output_path.parent, 300_000)
@@ -1223,6 +1237,7 @@ def _run_batch_composition(
     next_index = 1
     status["previews"] = []
     previewed_templates: set[int] = set()
+    source_fingerprints = {}
     cancel_marker = batch_dir / "cancel.requested"
     def cancel_check():
         if cancel_marker.exists():
@@ -1249,7 +1264,8 @@ def _run_batch_composition(
             temporary.unlink(missing_ok=True)
             LOGGER.warning("批次 %s 模板 %s 预览暂不可用，合成继续", batch_id, template_index, exc_info=True)
             return False
-        metadata = {key: result[key] for key in ("template_index", "template_name", "product_index", "product_name")}
+        metadata = {key: result[key] for key in ("template_index", "template_name", "product_index", "product_name",
+                                               "template_fingerprint", "product_fingerprint") if key in result}
         status["previews"].append({"id": f"{result['index']:09d}", **metadata,
                                    "url": f"/api/batches/{batch_id}/previews/{template_index}"})
         status["previews"].sort(key=lambda image: image["template_index"])
@@ -1259,7 +1275,8 @@ def _run_batch_composition(
     def publish_result(result):
         if result.get("cancelled"):
             return
-        metadata = {key: result[key] for key in ("template_index", "template_name", "product_index", "product_name")}
+        metadata = {key: result[key] for key in ("template_index", "template_name", "product_index", "product_name",
+                                               "template_fingerprint", "product_fingerprint") if key in result}
         if username and not result.get("error"):
             original = output_dir / result["name"]
             try:
@@ -1348,6 +1365,21 @@ def _run_batch_composition(
                 product_path = work_dir / str(entry["work"]) if entry["work"] is not None else None
                 if manifest.get('progressive') and (not template_path.is_file() or (product_path is not None and not product_path.is_file())):
                     return False
+                # Inputs are immutable after their atomic upload. Hash each one
+                # once per task, then reuse it across all template/product pairs.
+                # This identifies renamed copies across devices without using
+                # filenames, and never decodes or modifies the source pixels.
+                for key, path in (('template_fingerprint', template_path), ('product_fingerprint', product_path)):
+                    if path is None:
+                        continue
+                    if path not in source_fingerprints:
+                        digest = hashlib.sha256()
+                        with path.open('rb') as source:
+                            while chunk := source.read(1024 * 1024):
+                                cancel_check()
+                                digest.update(chunk)
+                        source_fingerprints[path] = digest.hexdigest()
+                    entry[key] = source_fingerprints[path]
                 ensure_space(output_dir, 300_000 * workers)
                 future = submit_composition(_compose_one, entry, str(template_path), template_item.get("mode", mode), size,
                                             outline_strength, preserve_logo_pill, quality, str(work_dir), str(output_dir),
@@ -1640,6 +1672,13 @@ def _archive_folder_name(record: dict) -> str:
     return history_day(record)
 
 
+@app.get('/api/composition-archive/version')
+def composition_archive_version():
+    with _composition_archive() as archive:
+        version = archive.version()
+    return JSONResponse({'version': version}, headers={'Cache-Control': 'no-store'})
+
+
 @app.get("/api/composition-archive")
 def list_composition_archive(request: Request, response: Response, view: str = "all", section: str = "history",
                              day: str | None = None, cursor: str | None = None, limit: int = 20, refresh: bool = False,
@@ -1658,13 +1697,18 @@ def list_composition_archive(request: Request, response: Response, view: str = "
         raise HTTPException(status_code=400, detail="空间范围无效")
     if order is not None and (order != "recent" or view != "page" or section != "history"):
         raise HTTPException(status_code=400, detail="记录排序方式无效")
-    shared = scope != "browser" and current_account(account_store, request) is not None
-    if scope == "team" and not shared:
-        raise HTTPException(status_code=401, detail="请重新登录后查看共享记录")
+    # The archive is one shared workspace across guest/account devices. Keep
+    # the explicit browser scope only for compatibility with older clients.
+    shared = scope != "browser"
     owner = None if shared else _workspace_owner(request, response)
     response.headers["Cache-Control"] = "private, no-store"
     with _composition_archive() as archive:
+        # Capture before reading. A concurrent change can only cause one extra
+        # refresh; stale results must never be labeled with a newer version.
+        version = archive.version()
         records = archive.list(owner, refresh=refresh)
+    if version:
+        response.headers['X-Archive-Version'] = version
     if view == "all":
         return {"items": records}  # compatibility for existing clients
     if view == "batch_folders":
@@ -1752,9 +1796,9 @@ def _archive_location(request: Request, reference: str, archive: CompositionArch
     if not RECORD_ID.fullmatch(entry_id):
         raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
     if separator:
-        if OWNER_ID.fullmatch(source) and current_account(account_store, request):
+        if OWNER_ID.fullmatch(source):
             return source, entry_id
-    elif current_account(account_store, request):
+    else:
         matches = [item for item in archive.list(None) if item["id"] == entry_id]
         if len(matches) == 1:
             return matches[0]["archive_key"].split("~")[0], entry_id
@@ -1787,7 +1831,7 @@ def restore_archived_image(entry_id: str, request: Request) -> dict:
         record = archive.restore(owner, entry_id)
         if record is None:
             raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
-    return {"status": "restored", "item": record}
+    return {"status": "restored", "item": {**record, "archive_key": f"{owner}~{entry_id}"}}
 
 
 @app.delete("/api/composition-archive/{entry_id}")
@@ -1797,7 +1841,7 @@ def trash_archived_image(entry_id: str, request: Request) -> dict:
         record = archive.trash(owner, entry_id)
         if record is None:
             raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
-    return {"status": "trashed", "item": record}
+    return {"status": "trashed", "item": {**record, "archive_key": f"{owner}~{entry_id}"}}
 
 
 @app.get("/api/batches/{batch_id}/{filename}")

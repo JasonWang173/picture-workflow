@@ -1,6 +1,7 @@
 import { type CSSProperties, type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { advanceGalleryTiles, rotateGalleryTiles, cachedGallery, fetchGallery, GalleryFeed, galleryLayout, galleryPhotoSize, galleryReminder, galleryOrientations, GALLERY_BATCH_MS, type GalleryOrientation, type GalleryPage, type GalleryTile, type GalleryImage } from './idleGallery'
+import { advanceGalleryTiles, rotateGalleryTiles, cachedGallery, refreshGallery, GalleryFeed, galleryLayout, galleryPhotoSize, galleryReminder, galleryOrientations, GALLERY_BATCH_MS, type GalleryOrientation, type GalleryPage, type GalleryTile, type GalleryImage } from './idleGallery'
+import { startVisiblePolling, SYNC_INTERVAL_MS } from './visiblePolling'
 
 function WallColumn({ feed, index, slots, active, loading, orientation, onReady, onPreview }: { feed: GalleryFeed; index: number; slots: number; active: boolean; loading: boolean; orientation: GalleryOrientation; onReady: (index: number, ready: boolean) => void; onPreview: (image: GalleryImage) => void }) {
   const down = index % 2 === 1
@@ -214,6 +215,8 @@ export function IdleHistoryWall({ paused = false, onPreview }: { paused?: boolea
   const viewport = useRef<HTMLDivElement>(null)
   const pointerFrame = useRef(0)
   const [page, setPage] = useState(cachedGallery)
+  const latestPage = useRef(page)
+  latestPage.current = page
   const [visible, setVisible] = useState(!document.hidden)
   const [intersecting, setIntersecting] = useState(true)
   const [size, setSize] = useState({ width: 880, height: 700 })
@@ -249,23 +252,17 @@ export function IdleHistoryWall({ paused = false, onPreview }: { paused?: boolea
   }
   useEffect(() => {
     if (!active) return
-    const abort = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    async function refresh() {
-      let delay = 5000
-      try {
-        const latest = await fetchGallery(abort.signal)
-        setPage(previous => previous?.version === latest.version && previous.today === latest.today && JSON.stringify(previous.orientations) === JSON.stringify(latest.orientations) ? previous : latest)
-        delay = Math.max(1000, Math.min(latest.total && !latest.orientations?.unknown ? 60000 : 5000, Date.parse(latest.refresh_at) - Date.now()))
-      } catch { /* Valid local metadata can remain on screen during an outage. */ }
-      if (!abort.signal.aborted) timer = setTimeout(refresh, delay)
-    }
-    void refresh()
-    return () => { abort.abort(); clearTimeout(timer) }
+    return startVisiblePolling(async signal => {
+      const latest = await refreshGallery(latestPage.current, signal)
+      signal.throwIfAborted()
+      latestPage.current = latest
+      setPage(latest)
+      return Math.min(SYNC_INTERVAL_MS, Date.parse(latest.refresh_at) - Date.now())
+    })
   }, [active])
 
   return <section className="idle-history-wall" ref={root} aria-label="最近已导出的合成作品" aria-live="off">
-    <header className="history-wall-heading"><div><span>THE DAILY REWIND</span><h3>灵感回放，浮光掠影。</h3>{page && galleryOrientations(page).length > 0 && <p className="history-wall-batch-label"><i className={orientation} aria-hidden="true" />{orientation === 'landscape' ? '横版作品' : '竖版作品'}<b>·</b>分组回放</p>}</div><small><i aria-hidden="true" />{page?.day || '作品回顾'}{page?.total ? ` · ${page.total} 张` : ''}</small></header>
+    <header className="history-wall-heading"><div><span>THE DAILY REWIND</span><h3>灵感回放，浮光掠影。</h3>{page && galleryOrientations(page).length > 0 && <p className="history-wall-batch-label"><i className={orientation} aria-hidden="true" />{orientation === 'landscape' ? '横版作品' : '竖版作品'}<b>·</b>分组回放</p>}</div><small><i aria-hidden="true" />{page?.day || '作品回顾'}{page?.total ? page.template_total ? ` · ${page.template_total} 个模板 · ${page.total} 张代表图` : ` · ${page.total} 张` : ''}</small></header>
     <div className="history-wall-viewport" ref={viewport} onPointerMove={drift}
       onPointerLeave={() => { drift(); setPointerInteracting(false) }}
       onPointerOver={event => { if (event.pointerType !== 'touch') setPointerInteracting(!!(event.target as HTMLElement).closest('.history-wall-tile')) }}

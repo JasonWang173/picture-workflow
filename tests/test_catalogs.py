@@ -42,6 +42,48 @@ class FakeStorage:
 
 
 class CatalogCacheTest(unittest.TestCase):
+    def test_lightweight_version_changes_only_for_content_or_expiry(self):
+        cache = RecordCache()
+        with patch('food_compositor.record_cache.time.time', return_value=1000) as clock:
+            item = {'id': 'a', 'expires_at': datetime.fromtimestamp(1010, timezone.utc).isoformat(), 'name': 'first'}
+            self.assertIsNone(cache.version('shared'))
+            cache.get('shared', lambda *_: ([item], {'a': 'etag'}))
+            first = cache.version('shared')
+            for _ in range(100):
+                self.assertEqual(cache.version('shared'), first)
+            cache.get('shared', lambda *_: ([item], {'a': 'different-etag'}), force=True)
+            self.assertEqual(cache.version('shared'), first)
+            cache.update('shared', 'a', item.copy())
+            self.assertEqual(cache.version('shared'), first)
+            cache.update('shared', 'a', {**item, 'name': 'changed'})
+            second = cache.version('shared')
+            self.assertNotEqual(second, first)
+            clock.return_value = 1011
+            expired = cache.version('shared')
+            self.assertNotEqual(expired, second)
+            self.assertEqual(cache.version('shared'), expired)
+            cache.update('shared', 'a', None)
+            self.assertNotEqual(cache.version('shared'), expired)
+
+    def test_public_version_endpoint_does_not_fetch_oss_or_build_a_directory(self):
+        storage = FakeStorage()
+        cache = RecordCache()
+        archive = CompositionArchive(storage.bucket, storage.sdk, server.ARCHIVE_PREFIX)
+        cache.get(archive._cache_key(None), lambda *_: ([], {}))
+        client = TestClient(server.app)
+        self.addCleanup(client.close)
+        with patch('food_compositor.composition_archive._catalogs', cache), \
+                patch.object(server, '_oss_bucket', return_value=storage.bucket), \
+                patch.object(server, '_oss_sdk', return_value=storage.sdk), \
+                patch.object(CompositionArchive, 'list', side_effect=AssertionError('version must not list')), \
+                patch.object(storage.bucket, 'get_object', side_effect=AssertionError('no OSS')):
+            # Use no cookies; version information follows the public archive policy.
+            response = client.get('/api/composition-archive/version')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(response.json(), {'version': archive.version()})
+            self.assertLess(len(response.content), 100)
+
     def test_refresh_downloads_only_changed_metadata(self):
         storage = FakeStorage()
         prefix = 'records/'
@@ -159,7 +201,7 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             finish.set()
         self.assertEqual(cache.get('cold', slow)[0], [{'id': 'one'}])
 
-    def test_catalog_build_tells_client_to_retry_but_denied_team_access_does_not(self):
+    def test_catalog_build_tells_public_and_legacy_browser_clients_to_retry(self):
         storage = FakeStorage()
         client = TestClient(server.app)
         self.addCleanup(client.close)
@@ -168,10 +210,10 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             pending = client.get('/api/composition-archive?view=batch_folders&scope=browser')
             self.assertEqual(pending.status_code, 503)
             self.assertEqual(pending.headers['retry-after'], '5')
-            denied = client.get('/api/composition-archive?view=batch_folders&scope=team')
-            self.assertEqual(denied.status_code, 401)
-            self.assertNotIn('retry-after', denied.headers)
-            listing.assert_called_once()
+            shared = client.get('/api/composition-archive?view=batch_folders&scope=team')
+            self.assertEqual(shared.status_code, 503)
+            self.assertEqual(shared.headers['retry-after'], '5')
+            self.assertEqual(listing.call_count, 2)
 
     def test_history_orders_existing_batches_and_pages_by_beijing_day_and_entry_time(self):
         storage = FakeStorage()
@@ -276,4 +318,52 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             self.assertEqual(client.get('/api/composition-archive', params={'view': 'page', 'section': 'trash', 'cursor': first['next_cursor']}).status_code, 400)
             self.assertEqual(client.get('/api/composition-archive', params={'view': 'page', 'cursor': '!'}).status_code, 400)
             self.assertEqual(client.get('/api/composition-archive?view=folders').json()['folders'][0]['count'], 4)
-            self.assertEqual(TestClient(server.app).get('/api/composition-archive?view=folders').json()['folders'], [])
+            with TestClient(server.app) as other:
+                self.assertEqual(other.get('/api/composition-archive?view=folders').json()['folders'], [{'day': day, 'count': 4}])
+                self.assertEqual(other.get('/api/composition-archive?view=folders&scope=browser').json()['folders'], [])
+
+    def test_public_devices_share_history_pages_images_and_mutations_without_merging_equal_ids(self):
+        storage = FakeStorage()
+        now = datetime.now(timezone.utc)
+        entry_id = 'a' * 12 + '-000000001'
+        owners = ['b' * 64, 'c' * 64]
+        for i, owner in enumerate(owners):
+            record = {'id': entry_id, 'saved_at': now.isoformat(), 'section': 'history',
+                      'expires_at': (now + timedelta(days=7)).isoformat(), 'name': f'{i}.jpg',
+                      'product_name': 'product', 'template_name': 'template', 'exported': True}
+            storage.put(f'{server.ARCHIVE_PREFIX}{owner}/{entry_id}.json', json.dumps(record))
+            storage.put(f'{server.ARCHIVE_PREFIX}{owner}/{entry_id}.jpg', f'image-{i}')
+        storage.put(f'{server.ARCHIVE_PREFIX}{owners[0]}/aaaaaaaaaaaa-000000002.json', json.dumps({
+            **record, 'id': 'aaaaaaaaaaaa-000000002', 'expires_at': (now-timedelta(seconds=1)).isoformat()}))
+        desktop = TestClient(server.app, base_url='https://workbench.test')
+        mobile = TestClient(server.app, base_url='https://workbench.test')
+        self.addCleanup(desktop.close)
+        self.addCleanup(mobile.close)
+        desktop.cookies.set(server.WORKSPACE_COOKIE, '1' * 64)
+        mobile.cookies.set(server.WORKSPACE_COOKIE, '2' * 64)
+        endpoint = '/api/composition-archive'
+        with patch.object(server, '_oss_bucket', return_value=storage.bucket), patch.object(server, '_oss_sdk', return_value=storage.sdk):
+            first = desktop.get(endpoint, params={'view': 'page', 'scope': 'team', 'limit': 1}).json()
+            second = mobile.get(endpoint, params={'view': 'page', 'scope': 'team', 'limit': 1, 'cursor': first['next_cursor']}).json()
+            self.assertEqual(first['total'], 2)
+            refs = {r['archive_key'] for r in first['items'] + second['items']}
+            self.assertEqual(refs, {f'{owner}~{entry_id}' for owner in owners})
+            self.assertIsNone(second['next_cursor'])
+            self.assertEqual(mobile.get(endpoint).json(), desktop.get(endpoint).json())
+            self.assertEqual(mobile.get(endpoint + '/' + entry_id + '/image').status_code, 404)  # Ambiguous legacy ID.
+            ref = f'{owners[0]}~{entry_id}'
+            image = endpoint + '/' + ref + '/image'
+            self.assertEqual(mobile.get(image).content, b'image-0')
+            self.assertEqual(mobile.get(image, params={'download': True}).content, b'image-0')
+            self.assertEqual(mobile.delete(endpoint + '/' + ref, headers={'origin': 'https://elsewhere.test'}).status_code, 403)
+            moved = mobile.delete(endpoint + '/' + ref)
+            self.assertEqual(moved.status_code, 200)
+            self.assertEqual(moved.json()['item']['archive_key'], ref)
+            trash = desktop.get(endpoint, params={'view': 'page', 'section': 'trash'}).json()
+            self.assertEqual([r['archive_key'] for r in trash['items']], [ref])
+            self.assertEqual(mobile.get(image, params={'download': True}).status_code, 404)
+            restored = desktop.post(endpoint + '/' + ref + '/restore')
+            self.assertEqual(restored.status_code, 200)
+            self.assertEqual(restored.json()['item']['archive_key'], ref)
+            self.assertEqual(mobile.get(endpoint, params={'view': 'page'}).json()['total'], 2)
+            self.assertEqual(desktop.get(endpoint + '/' + owners[0] + '~aaaaaaaaaaaa-000000002/image').status_code, 404)

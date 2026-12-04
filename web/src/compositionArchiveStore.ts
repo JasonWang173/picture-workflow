@@ -63,10 +63,11 @@ export async function checkArchiveResponse(response: Response, fallback: string)
 }
 
 export function updateArchiveRecords(items: ArchiveEntry[]) {
-  const merged = new Map(snapshot.items.map((item) => [item.id, item]))
+  const merged = new Map(snapshot.items.map((item) => [item.archive_key || item.id, item]))
   for (const item of items) {
-    merged.set(item.id, item)
-    if (pending) updatesDuringRead.set(item.id, item)
+    const key = item.archive_key || item.id
+    merged.set(key, item)
+    if (pending) updatesDuringRead.set(key, item)
   }
   publish({ items: currentEntries(merged.values()) })
   invalidateArchiveQueries()
@@ -83,7 +84,7 @@ export function readCompositionArchive(force = false) {
     .then(async (response) => {
       await checkArchiveResponse(response, '空间站读取失败，请重试')
       const { items } = await response.json() as { items: ArchiveEntry[] }
-      const merged = new Map(items.map((item) => [item.id, item]))
+      const merged = new Map(items.map((item) => [item.archive_key || item.id, item]))
       updatesDuringRead.forEach((item, id) => merged.set(id, item))
       lastRead = Date.now()
       publish({ items: currentEntries(merged.values()), loaded: true })

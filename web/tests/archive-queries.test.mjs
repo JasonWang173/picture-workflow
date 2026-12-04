@@ -67,6 +67,39 @@ test('changing sessions or losing access clears the cached team folder', async (
 
 const newSession = name => import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}#${name}`)
 
+test('independent devices revalidate cached public records after another device exports or deletes', async (context) => {
+  const storage = mockStorage(context)
+  let clock = Date.now()
+  context.mock.method(Date, 'now', () => clock)
+  let folders = []
+  context.mock.method(globalThis, 'fetch', async url => {
+    assert.match(url, /scope=team/)
+    assert.doesNotMatch(url, /viewer=/)
+    return Response.json({ folders })
+  })
+  const devices = []
+  for (const name of ['desktop-zs', 'desktop-wl', 'phone-zs', 'anonymous']) {
+    storage.clear() // Each device has its own initially empty persistent cache.
+    const app = await newSession(`sync-${name}`)
+    const key = app.folderQueryKey('history', name === 'anonymous' ? undefined : name)
+    await app.readArchiveQuery(key)
+    devices.push({ app, key })
+  }
+  folders = [{ username: 'zs', day: '2026-12-04', count: 8 }, { username: 'wl', day: '2026-12-04', count: 8 }]
+  clock += 60001
+  for (const { app, key } of devices) {
+    await app.readArchiveQuery(key)
+    assert.deepEqual(app.getArchiveQuerySnapshot(key).data.folders, folders)
+  }
+  folders = [{ username: 'zs', day: '2026-12-04', count: 7 }, { username: 'wl', day: '2026-12-04', count: 8 }]
+  clock += 60001
+  for (const { app, key } of devices) {
+    await app.readArchiveQuery(key)
+    assert.deepEqual(app.getArchiveQuerySnapshot(key).data.folders, folders)
+    app.clearArchiveQueries()
+  }
+})
+
 function mockStorage(context) {
   const entries = new Map()
   const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
@@ -82,16 +115,127 @@ function mockStorage(context) {
   return entries
 }
 
-test('reload shows the confirmed account directory while offline, isolates other viewers and honors legacy expiry', async (context) => {
+test('lightweight polling skips unchanged lists, refreshes visible changes, and invalidates closed pages', async context => {
+  mockStorage(context)
+  const app = await newSession('lightweight-sync')
+  let version = 'a'.repeat(32)
+  let count = 1
+  const requests = []
+  context.mock.method(globalThis, 'fetch', async url => {
+    requests.push(url)
+    if (url === '/api/composition-archive/version') return Response.json({ version })
+    return Response.json({ folders: [{ day: '2026-12-04', count }] }, { headers: { 'X-Archive-Version': version } })
+  })
+  const key = app.folderQueryKey('history')
+  const closedKey = app.folderQueryKey('trash')
+  await app.readArchiveQuery(key)
+  await app.readArchiveQuery(closedKey)
+  const stop = app.subscribeArchiveQuery(key, () => {})
+  const signal = new AbortController().signal
+  for (let index = 0; index < 6; index++) await app.checkArchiveVersion(signal)
+  assert.equal(requests.filter(url => !url.endsWith('/version')).length, 2)
+  version = 'b'.repeat(32)
+  count = 2
+  await app.checkArchiveVersion(signal)
+  assert.equal(requests.filter(url => !url.endsWith('/version')).length, 3)
+  assert.equal(app.getArchiveQuerySnapshot(key).data.folders[0].count, 2)
+  assert.equal(app.getArchiveQuerySnapshot(closedKey).data.folders[0].count, 1)
+  await app.readArchiveQuery(closedKey)
+  assert.equal(app.getArchiveQuerySnapshot(closedKey).data.folders[0].count, 2)
+  stop()
+  app.clearArchiveQueries()
+})
+
+test('pausing version-triggered refresh keeps cached data and retries after resuming', async context => {
+  mockStorage(context)
+  const app = await newSession('cancel-background-sync')
+  const key = app.folderQueryKey('history')
+  let version = 'a'.repeat(32), block = false
+  let started
+  const waiting = new Promise(resolve => { started = resolve })
+  context.mock.method(globalThis, 'fetch', (url, { signal }) => {
+    if (url.endsWith('/version')) return Promise.resolve(Response.json({ version }))
+    if (block) return new Promise((resolve, reject) => {
+      started()
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    return Promise.resolve(Response.json({ folders: [{ day: '2026-12-04', count: version.startsWith('a') ? 1 : 2 }] }, { headers: { 'X-Archive-Version': version } }))
+  })
+  await app.readArchiveQuery(key)
+  const stop = app.subscribeArchiveQuery(key, () => {})
+  version = 'b'.repeat(32)
+  block = true
+  const abort = new AbortController()
+  const pending = app.checkArchiveVersion(abort.signal)
+  await waiting
+  abort.abort()
+  await pending
+  assert.equal(app.getArchiveQuerySnapshot(key).data.folders[0].count, 1)
+  assert.equal(app.getArchiveQuerySnapshot(key).error, '')
+  block = false
+  await app.checkArchiveVersion(new AbortController().signal)
+  assert.equal(app.getArchiveQuerySnapshot(key).data.folders[0].count, 2)
+  stop()
+  app.clearArchiveQueries()
+})
+
+test('cross-device sync preserves expanded pages and never labels mixed-version pagination as current', async context => {
+  mockStorage(context)
+  const app = await newSession('expanded-pages-sync')
+  const key = 'view=page&section=history&scope=team'
+  let version = 'a'.repeat(32)
+  let items = Array.from({ length: 140 }, (_, index) => ({ id: `image-${index}` }))
+  const urls = []
+  context.mock.method(globalThis, 'fetch', async url => {
+    urls.push(url)
+    if (url.endsWith('/version')) return Response.json({ version })
+    const params = new URL(url, 'https://workbench.test').searchParams
+    const start = Number(params.get('cursor') || 0), limit = Number(params.get('limit') || 20)
+    return Response.json({ items: items.slice(start, start + limit), total: items.length,
+      next_cursor: start + limit < items.length ? String(start + limit) : null }, { headers: { 'X-Archive-Version': version } })
+  })
+  await app.readArchiveQuery(key)
+  version = 'b'.repeat(32)
+  items = items.slice(1) // Another device deletes an earlier-page record during pagination.
+  await app.readArchiveQuery(key, false, true)
+  assert.equal(app.getArchiveQuerySnapshot(key).data.version, undefined)
+  const stop = app.subscribeArchiveQuery(key, () => {})
+  const signal = new AbortController().signal
+  await app.checkArchiveVersion(signal)
+  assert.equal(app.getArchiveQuerySnapshot(key).data.items.some(item => item.id === 'image-0'), false)
+  while (app.getArchiveQuerySnapshot(key).data.next_cursor) await app.readArchiveQuery(key, false, true)
+  assert.equal(app.getArchiveQuerySnapshot(key).data.items.length, 139)
+  version = 'c'.repeat(32)
+  items = items.slice(1)
+  const before = urls.length
+  await app.checkArchiveVersion(signal)
+  const refreshed = app.getArchiveQuerySnapshot(key).data
+  assert.equal(refreshed.items.length, 138)
+  assert.equal(refreshed.items[0].id, 'image-2')
+  assert.equal(refreshed.next_cursor, null)
+  assert.equal(refreshed.version, version)
+  assert.equal(urls.length - before, 3) // One version query plus two bounded pages.
+  await app.checkArchiveVersion(signal)
+  assert.equal(urls.length - before, 4)
+  stop()
+  app.clearArchiveQueries()
+})
+
+test('public directory survives reload for all viewers, ignores old scoped caches and honors expiry', async (context) => {
   const entries = mockStorage(context)
   let respond
   const fetch = context.mock.method(globalThis, 'fetch', () => new Promise(resolve => { respond = resolve }))
-  const key = 'view=batch_folders&section=history&scope=team&viewer=wzj'
+  const key = 'view=batch_folders&section=history&scope=team'
   const folders = [{ folder:'2026-11-25-wzj（1）', day:'2026-11-25', count:2 }]
   const now = Date.now()
   let clock = now
   context.mock.method(Date, 'now', () => clock)
   const initial = await newSession('first')
+  entries.set('composition-archive:directory:v1:history', JSON.stringify({ viewer: 'wzj', checkedAt: now, data: { folders: [{ folder: 'old-private-folder' }] } }))
+  assert.equal(initial.getArchiveQuerySnapshot(key).loaded, false)
+  assert.equal(initial.folderQueryKey('history'), key)
+  assert.equal(initial.folderQueryKey('history', 'wzj'), key)
+  assert.equal(initial.folderQueryKey('history', 'zs'), key)
   const first = initial.readArchiveQuery(key)
   respond(Response.json({ folders, expires_at: new Date(now + 120000).toISOString() }))
   await first
@@ -103,19 +247,18 @@ test('reload shows the confirmed account directory while offline, isolates other
   respond(new Response(null, { status: 503 }))
   await read
   assert.deepEqual(reopened.getArchiveQuerySnapshot(key).data.folders, folders)
-  for (const otherKey of [key.replace('wzj', 'zs'), 'view=batch_folders&section=history&scope=browser']) {
-    const other = reopened.readArchiveQuery(otherKey)
-    assert.equal(reopened.getArchiveQuerySnapshot(otherKey).loaded, false)
-    respond(new Response(null, { status: 503 }))
-    await other
-  }
+  const otherKey = 'view=batch_folders&section=history&scope=browser'
+  const other = reopened.readArchiveQuery(otherKey)
+  assert.equal(reopened.getArchiveQuerySnapshot(otherKey).loaded, false)
+  respond(new Response(null, { status: 503 }))
+  await other
   clock += 65000
   const later = await newSession('expired')
   const expired = later.readArchiveQuery(key)
   assert.equal(later.getArchiveQuerySnapshot(key).loaded, false)
   respond(new Response(null, { status: 401 }))
   await expired
-  assert.equal(entries.size, 0)
+  assert.equal(entries.has('composition-archive:directory:public:v2:history'), false)
 })
 
 test('prefetch shares one request with opening and a fresh workbench reload needs no directory request', async (context) => {
@@ -124,14 +267,14 @@ test('prefetch shares one request with opening and a fresh workbench reload need
   const fetch = context.mock.method(globalThis, 'fetch', () => new Promise(resolve => { respond = resolve }))
   const app = await newSession('prefetch')
   const key = app.folderQueryKey('history', 'wzj')
-  const warm = app.warmArchiveHistory('wzj')
+  const warm = app.warmArchiveHistory()
   assert.equal(app.readArchiveQuery(key), warm)
   const first = Date.now() + 3600000
   const folders = [{ username: 'zs', day: '2026-11-24', count: 1, expiry_offsets_ms: [first] }]
   respond(Response.json({ folders, expires_at: new Date(first).toISOString() }))
   await warm
   const next = await newSession('fresh')
-  await next.warmArchiveHistory('wzj')
+  await next.warmArchiveHistory()
   await next.readArchiveQuery(key)
   assert.deepEqual(next.getArchiveQuerySnapshot(key).data.folders, folders)
   assert.equal(fetch.mock.callCount(), 1)
@@ -166,7 +309,7 @@ test('next-day offline search prunes individual expirations, retaining other use
   await first
   clock += day + 100
   const next = await newSession('next-day')
-  const pending = next.warmArchiveHistory('wzj')
+  const pending = next.warmArchiveHistory()
   assert.equal(next.readArchiveQuery(key), pending)
   const counts = app => app.getArchiveQuerySnapshot(key).data.folders.map(f => [f.username, f.count])
   assert.deepEqual(counts(next), [['zs', 2], ['wzj', 1]])

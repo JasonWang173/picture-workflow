@@ -63,6 +63,7 @@ class BatchCompositionTest(unittest.TestCase):
                 raise oss_rest.OssError("test outage")
             self.archive_objects[key] = data.encode() if isinstance(data, str) else data
         bucket = SimpleNamespace(
+            bucket_name=f'test-{Path(self.directory.name).name}',  # Do not reuse a freed object's id as another test's catalog namespace.
             get_object=get_object, put_object=put_object,
             put_object_from_file=lambda key, path: put_object(key, Path(path).read_bytes()),
             delete_object=lambda key: self.archive_objects.pop(key, None),
@@ -324,7 +325,9 @@ class BatchCompositionTest(unittest.TestCase):
             group, = folders['folders']
             self.assertEqual((group['folder'], group['day'], group['count']), ('2026-11-23（1）', '2026-11-23', 1))
         trash_query = {'view': 'page', 'section': 'trash', 'folder': '2026-11-23（1）'}
-        self.assertEqual(self.client.get(endpoint, params=trash_query).json()['items'], [trashed])
+        shared_trashed, = self.client.get(endpoint, params=trash_query).json()['items']
+        self.assertEqual({k: v for k, v in shared_trashed.items() if k != 'archive_key'}, trashed)
+        self.assertTrue(shared_trashed['archive_key'].endswith('~' + trashed['id']))
 
         restored = self.client.post(f"{endpoint}/{trashed['id']}/restore").json()['item']
         self.assertEqual((restored['download_folder'], restored['name']), (trashed['download_folder'], trashed['name']))
@@ -373,6 +376,82 @@ class BatchCompositionTest(unittest.TestCase):
             response = self.client.post('/api/compose-batch', files=files,
                                         data={'mode': 'auto', 'template_modes': value})
             self.assertEqual(response.status_code, 400)
+
+    def test_exports_from_separate_devices_share_archive_and_gallery_for_accounts_and_guests(self):
+        from datetime import timedelta
+        from food_compositor.idle_gallery import IdleGallery
+
+        devices = [TestClient(server.app, base_url='https://workbench.test') for _ in range(4)]
+        for device in devices:
+            self.addCleanup(device.close)
+        first, second, same_account, guest = devices
+        wall_now = datetime.now(timezone.utc) + timedelta(days=1)
+        with patch.object(server.account_store, 'path', Path(self.directory.name) / 'shared-accounts.sqlite3'):
+            password = 'device sync test password'
+            for device, username in ((first, 'zs'), (second, 'wl')):
+                response = device.post('/api/auth/register', json={'username': username, 'password': password})
+                self.assertEqual(response.status_code, 201, response.text)
+            self.assertEqual(same_account.post('/api/auth/login', json={'username': 'zs', 'password': password}).status_code, 200)
+            self.assertIsNone(guest.get('/api/auth/session').json()['account'])
+            with server._composition_archive() as archive:
+                gallery = IdleGallery(Path(self.directory.name) / 'wall-sync', lambda: archive.list(None),
+                                      lambda ref: archive.read_image(*ref.split('~'), download=True)[1],
+                                      namespace='device-sync-test', now=lambda: wall_now)
+                gallery.source_namespace = archive._cache_key(None)
+                with patch.object(server, 'idle_gallery', gallery):
+                    gallery.step()
+                    endpoint = '/api/composition-archive'
+                    def shared_state():
+                        pages = [device.get(endpoint, params={'view': 'page', 'limit': 100}).json() for device in devices]
+                        walls = [device.get('/api/idle-gallery', params={'limit': 60}).json() for device in devices]
+                        self.assertTrue(all(page == pages[0] for page in pages))
+                        self.assertTrue(all(wall == walls[0] for wall in walls))
+                        return pages[0], walls[0]
+
+                    self.assertEqual(shared_state()[0]['total'], 0)
+                    for index, device in enumerate((first, second)):
+                        colors = ('red', 'teal') if index == 0 else ('purple', 'orange')
+                        files = [('templates', (f'template-{i}.png', picture(color), 'image/png')) for i, color in enumerate(colors)]
+                        files += [('products', (f'product-{i}.png', picture(color), 'image/png'))
+                                  for i, color in enumerate(('white', 'black', 'silver', 'pink'))]
+                        response = device.post('/api/compose-batch', files=files, data={'mode': 'overlay', 'size': '16x8'})
+                        self.assertEqual(response.status_code, 200, response.text)
+                        status = device.get(response.json()['status_url']).json()
+                        self.assertEqual((status['status'], status['done']), ('done', 8))
+                        # Composing alone never publishes results to history or the wall.
+                        self.assertEqual(shared_state()[0]['total'], index * 8)
+                        self.assertEqual(shared_state()[1]['source_total'], index * 8)
+                        exported = device.get(status['download_url'])
+                        self.assertEqual(exported.status_code, 200, exported.text if not exported.is_success else '')
+                        page, wall = shared_state()
+                        self.assertEqual((page['total'], wall['source_total']), ((index + 1) * 8,) * 2)
+                        self.assertEqual(wall['template_total'], (index + 1) * 2)
+                        self.assertEqual(wall['total'], (index + 1) * 6)
+
+                    page, wall = shared_state()
+                    self.assertEqual(len({item['archive_key'].split('~')[0] for item in page['items']}), 2)
+                    representative = gallery.records[wall['items'][0]['id']]
+                    reference = representative['reference']
+                    image_url = f'{endpoint}/{reference}/image'
+                    image = guest.get(image_url, params={'download': True})
+                    self.assertEqual(image.status_code, 200)
+                    with Image.open(io.BytesIO(image.content)) as downloaded:
+                        self.assertEqual(downloaded.size, (16, 8))
+                    self.assertEqual(guest.delete(f'{endpoint}/{reference}').status_code, 200)
+                    after_delete, changed_wall = shared_state()
+                    self.assertEqual((after_delete['total'], changed_wall['source_total']), (15, 15))
+                    self.assertNotEqual(changed_wall['version'], wall['version'])
+                    self.assertNotIn(representative['id'], [item['id'] for item in changed_wall['items']])
+                    for device in devices:
+                        trash = device.get(endpoint, params={'view': 'page', 'section': 'trash'}).json()
+                        self.assertEqual([item['archive_key'] for item in trash['items']], [reference])
+                    self.assertEqual(same_account.post(f'{endpoint}/{reference}/restore').status_code, 200)
+                    self.assertEqual(shared_state()[1]['version'], wall['version'])
+                    # Every device selects the same latest historical day when yesterday is empty.
+                    wall_now += timedelta(days=1)
+                    fallback = shared_state()[1]
+                    self.assertEqual(fallback['day'], wall['day'])
+                    self.assertNotEqual(fallback['today'], wall['today'])
 
     def test_thousand_products_pass_parser_summary_and_json_selected_download(self):
         data = picture((2, 3, 4))
@@ -474,8 +553,8 @@ class BatchCompositionTest(unittest.TestCase):
             self.assertEqual(alice.post(ref + '/restore').status_code, 200)
             self.assertEqual(bob.get(ref + '/image?download=true').status_code, 200)
             self.assertEqual(bob.get(active_batch).status_code, 404)
-            self.assertEqual(self.client.get(archive, params={'scope': 'team'}).status_code, 401)
-            self.assertEqual(self.client.get(ref + '/image').status_code, 404)
+            self.assertEqual(self.client.get(archive, params={'scope': 'team'}).status_code, 200)
+            self.assertEqual(self.client.get(ref + '/image').content, original.content)
             template = alice.post('/api/templates', files={'template': ('shared.png', picture('red'), 'image/png')}).json()
             self.assertIn(template['id'], [t['id'] for t in bob.get('/api/templates').json()['templates']])
             self.assertEqual(bob.get(template['url']).content, picture('red'))
@@ -491,7 +570,8 @@ class BatchCompositionTest(unittest.TestCase):
                 contents = bob.get(archive, params={'view': 'page', 'folder': row['folder'], 'batch': row['batch']}).json()
                 self.assertEqual([item['id'][:12] for item in contents['items']], [row['batch']])
             bob.post('/api/auth/logout', json={})
-            self.assertEqual(bob.delete(ref).status_code, 404)
+            self.assertEqual(bob.delete(ref).status_code, 200)
+            self.assertEqual(self.client.post(ref + '/restore').status_code, 200)
 
     def test_archive_tracks_selected_downloads_and_recovers_deleted_results(self):
         files = [('templates', ('one.png', picture('red'), 'image/png')),
@@ -530,8 +610,8 @@ class BatchCompositionTest(unittest.TestCase):
         entry = next(item for item in self.client.get(endpoint).json()['items'] if item['section'] == 'trash')
         archived_image = f"{endpoint}/{entry['id']}/image"
         other = TestClient(server.app)
-        self.assertEqual(other.get(endpoint).json()['items'], [])
-        self.assertEqual(other.get(archived_image).status_code, 404)
+        self.assertEqual(other.get(endpoint).json()['items'], self.client.get(endpoint).json()['items'])
+        self.assertEqual(other.get(archived_image).content, preview)
         self.assertEqual(other.get(batch['status_url']).status_code, 404)
         other.close()
         restoration = self.client.post(f"{endpoint}/{entry['id']}/restore")

@@ -4,9 +4,34 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'rolldown'
 const result = await build({ input: fileURLToPath(new URL('../src/idleGallery.ts', import.meta.url)), write: false, platform: 'node', output: { format: 'esm' } })
 const code = result.output.find(x => x.type === 'chunk').code
-const { validGalleryPage, galleryReminder, advanceGalleryTiles, rotateGalleryTiles, GalleryFeed, galleryLayout, galleryPhotoSize, galleryOrientations } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
+const { validGalleryPage, galleryReminder, advanceGalleryTiles, rotateGalleryTiles, GalleryFeed, galleryLayout, galleryPhotoSize, galleryOrientations, refreshGallery } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
 const item = index => { const id = index.toString(16).padStart(32, '0'); return { id, name: `image-${index}`, expires_at: Date.now()+600000, url: `/api/idle-gallery/${id}/image`, thumb_url: `/api/idle-gallery/${id}/preview` } }
 const page = (items, next_offset = null) => ({ items, total: 1000, next_offset, version: 'v1', day: '2026-12-02', today: '2026-12-03', refresh_at: '2099-12-04T00:00:00+08:00' })
+
+test('unchanged wall versions preserve the same page; changed and midnight versions fetch only metadata', async context => {
+  const previous = { ...page([item(1)]), sync_version: 'a'.repeat(16) }
+  let version = previous.sync_version
+  const fetch = context.mock.method(globalThis, 'fetch', async url => {
+    if (url === '/api/idle-gallery/version') return Response.json({ version, refresh_at: previous.refresh_at })
+    assert.equal(url, '/api/idle-gallery?offset=0&limit=36')
+    return Response.json({ ...page([item(2)]), sync_version: version })
+  })
+  const signal = new AbortController().signal
+  assert.equal(await refreshGallery(previous, signal), previous)
+  assert.equal(await refreshGallery(previous, signal), previous)
+  assert.equal(fetch.mock.callCount(), 2)
+  version = 'b'.repeat(16)
+  const updated = await refreshGallery(previous, signal)
+  assert.equal(updated.sync_version, version)
+  assert.equal(updated.items[0].id, item(2).id)
+  assert.equal(fetch.mock.callCount(), 4)
+  await refreshGallery({ ...updated, refresh_at: '2000-01-01T00:00:00+08:00' }, signal)
+  assert.equal(fetch.mock.callCount(), 6)
+  const abort = new AbortController()
+  abort.abort()
+  await assert.rejects(refreshGallery(updated, abort.signal), { name: 'AbortError' })
+  assert.equal(fetch.mock.callCount(), 6)
+})
 
 test('reminder matches yesterday and honestly labels older fallback dates', () => {
   assert.equal(galleryReminder(page([])), '昨天做过啦，别做重咯！')

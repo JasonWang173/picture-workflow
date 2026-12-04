@@ -70,9 +70,8 @@ class IdleGalleryTests(unittest.TestCase):
         with patch.object(server, 'idle_gallery', self.gallery), \
                 patch.object(self.gallery, 'read_image', side_effect=AssertionError('HTTP must not read OSS')), \
                 patch.object(self.gallery, 'load_records', side_effect=AssertionError('HTTP must not list OSS')):
-            # No login required. Existing archive protection is not relaxed.
+            # The wall and shared space are both public, across devices.
             self.assertEqual(client.get('/api/idle-gallery').status_code, 200)
-            self.assertEqual(client.get('/api/composition-archive?scope=team').status_code, 401)
             response = client.get(f'/api/idle-gallery/{token}/image')
             self.assertEqual(response.content, self.original)
             preview = client.get(f'/api/idle-gallery/{token}/preview')
@@ -80,6 +79,38 @@ class IdleGalleryTests(unittest.TestCase):
                 self.assertEqual(image.size, (540, 960))
             self.assertEqual(client.get('/api/idle-gallery/'+'f'*32+'/image').status_code, 404)
             self.assertEqual(client.get('/api/idle-gallery?limit=999999').status_code, 400)
+
+    def test_version_poll_is_cached_does_not_enqueue_images_and_detects_changes(self):
+        self.records = [self.record(width=1080, height=1920)]
+        self.gallery.step()
+        self.gallery.pending.clear()
+        first = self.gallery.version()
+        summary = self.gallery.catalog_summary
+        with patch.object(self.gallery, 'load_records', side_effect=AssertionError('no directory reads')), \
+                patch.object(self.gallery, 'read_image', side_effect=AssertionError('no image reads')), \
+                patch.object(server, 'idle_gallery', self.gallery):
+            client = TestClient(server.app)
+            self.addCleanup(client.close)
+            for _ in range(20):
+                response = client.get('/api/idle-gallery/version')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), first)
+                self.assertLess(len(response.content), 120)
+            self.assertIs(summary, self.gallery.catalog_summary)
+            self.assertEqual(len(self.gallery.pending), 0)
+            self.gallery.changed(self.record(2)['archive_key'], self.record(2))
+            added = self.gallery.version()
+            self.assertNotEqual(added, first)
+            token = next(key for key, value in self.gallery.records.items() if value['reference'] == self.record(2)['archive_key'])
+            self.gallery._remember_dimensions(token, 1280, 720)
+            classified = self.gallery.version()
+            self.assertNotEqual(classified, added)
+            self.gallery.changed(self.record(2)['archive_key'], None)
+            self.assertEqual(self.gallery.version(), first)
+            # An unchanged fallback day still advances the reminder at Beijing midnight.
+            self.now = datetime(2026, 12, 3, 16, tzinfo=timezone.utc)
+            self.assertNotEqual(self.gallery.version()['version'], first['version'])
+            self.assertEqual(len(self.gallery.pending), 0)
 
     def test_restarts_offline_without_oss_and_removes_deleted_immediately(self):
         self.records = [self.record()]
@@ -162,7 +193,7 @@ class IdleGalleryTests(unittest.TestCase):
         self.assertFalse(archive.restore(owner, entry)['exported'])
         self.assertTrue(archive.save(owner, entry, info, path, 'history')['exported'])
 
-    def test_restored_picture_enters_wall_only_after_authorized_archive_download(self):
+    def test_restored_picture_enters_wall_only_after_explicit_public_archive_download(self):
         storage = FakeStorage()
         archive = CompositionArchive(storage.bucket, storage.sdk, server.ARCHIVE_PREFIX)
         self.gallery.source_namespace = archive._cache_key(None)
@@ -173,13 +204,12 @@ class IdleGalleryTests(unittest.TestCase):
         info = {'product_name': 'food', 'template_name': 'poster'}
         archive.save(owner, entry, info, path, 'trash', download_folder='2026-12-02-zs（1）')
         restored = archive.restore(owner, entry)
-        endpoint = f'/api/composition-archive/{entry}/image'
+        endpoint = f'/api/composition-archive/{owner}~{entry}/image'
         client = TestClient(server.app)
         self.addCleanup(client.close)
         with patch.object(server, '_oss_bucket', return_value=storage.bucket), \
                 patch.object(server, '_oss_sdk', return_value=storage.sdk):
-            self.assertEqual(client.get(endpoint, params={'download': True}).status_code, 404)
-            client.cookies.set(server.WORKSPACE_COOKIE, cookie)
+            self.assertEqual(client.get('/api/composition-archive/invalid/image').status_code, 404)
             self.assertEqual(client.get(endpoint).content, self.original)
             # Warming a public display copy is never a user export.
             self.assertEqual(server._idle_gallery_image(f'{owner}~{entry}'), self.original)
@@ -333,6 +363,87 @@ class IdleGalleryTests(unittest.TestCase):
             restarted.step()  # A due successful refresh also retains discoveries.
             self.assertFalse(restarted.dirty)
             self.assertEqual(restarted.catalog(orientation='portrait')['total'], 96)
+
+    def test_every_template_is_represented_before_second_and_third_products(self):
+        # Same template contents across owners/batches and renamed files group
+        # together. Same filenames with different source contents stay separate.
+        self.records = [self.record(t * 10 + p, template_fingerprint=f'{t:064x}',
+                                    product_fingerprint=f'{p:064x}', template_name='same.png',
+                                    product_name='renamed.png', width=1280, height=720)
+                        for t in range(1, 8) for p in range(1, 6)]
+        duplicate = {**self.records[0], 'archive_key': 'b'*64+'~abcdef123456-000000001',
+                     'template_name': 'renamed-template.png'}
+        self.records.append(duplicate)
+        self.gallery.max_bytes = 100
+        self.gallery.step()
+        expected = {f'{t:064x}' for t in range(1, 8)}
+        all_items = []
+        offset = 0
+        while True:
+            page = self.gallery.catalog(offset, 5, orientation='landscape')
+            self.assertEqual((page['source_total'], page['template_total'], page['total']), (36, 7, 21))
+            all_items.extend(page['items'])
+            if page['next_offset'] is None:
+                break
+            offset = page['next_offset']
+        chosen = [self.gallery.records[item['id']] for item in all_items]
+        self.assertEqual({r['template_fingerprint'] for r in chosen[:7]}, expected)
+        for template in expected:
+            products = [r['product_fingerprint'] for r in chosen if r['template_fingerprint'] == template]
+            self.assertEqual(len(products), 3)
+            self.assertEqual(len(set(products)), 3)
+
+    def test_legacy_same_named_templates_in_separate_slots_and_batches_are_not_lost(self):
+        self.records = [self.record(i, template_name='poster.png', product_name=f'food-{i}', template_index=t)
+                        for i, t in ((1, 1), (2, 1), (3, 2), (4, 2))]
+        self.records += [{**self.record(5, template_name='poster.png', product_name='food', template_index=1),
+                          'archive_key': 'b'*64+'~abcdef123456-000000001'}]
+        self.gallery.step()
+        self.assertEqual((self.gallery.catalog()['template_total'], self.gallery.catalog()['total']), (3, 5))
+
+    def test_full_photo_cache_does_not_block_all_template_orientation_discovery(self):
+        self.records = [self.record(t * 10 + p, template_index=t, product_index=p)
+                        for t in range(1, 41) for p in range(1, 5)]
+        calls = []
+        self.gallery.read_dimensions = lambda r: calls.append(r['id']) or ((1280, 720) if r['template_index'] % 2 else (1080, 1920))
+        self.gallery.max_bytes = 100
+        for _ in range(20):
+            self.gallery.step()
+        page = self.gallery.catalog()
+        self.assertEqual((page['source_total'], page['template_total'], page['total']), (160, 40, 120))
+        self.assertEqual(page['orientations'], {'landscape': 60, 'portrait': 60, 'unknown': 0})
+        self.assertEqual(len(calls), 120)
+        self.assertEqual(self.reads, [])  # No full-image reads or cache budget increase.
+        self.assertEqual(list(self.root.glob('*.jpg')), [])
+        self.gallery._save()
+        restarted = self.create()
+        self.assertEqual(restarted.catalog()['orientations'], page['orientations'])
+
+    def test_header_discovery_pauses_for_composition_and_recovers_after_one_bad_file(self):
+        self.records = [self.record(1), self.record(2)]
+        self.gallery.max_bytes = 100
+        calls = []
+        def header(record):
+            calls.append(record['id'])
+            if record['reference'].endswith('000000001'):
+                raise RuntimeError('OSS unavailable for one header')
+            return (1280, 720)
+        self.gallery.read_dimensions = header
+        with foreground_work():
+            self.gallery.step()
+        self.assertEqual(calls, [])
+        self.gallery.step()
+        self.assertEqual(self.gallery.catalog()['orientations'], {'landscape': 1, 'portrait': 0, 'unknown': 1})
+        self.gallery.step()
+        self.assertEqual(len(calls), 2)  # Bad headers back off without starving other templates.
+
+    def test_today_fallback_does_not_warm_extra_unpublished_samples(self):
+        self.records = [self.record(p, '20261203', template_index=1, product_index=p) for p in range(1, 9)]
+        for _ in range(8):
+            self.gallery.step()
+        page = self.gallery.catalog()
+        self.assertEqual((page['day'], page['total'], page['template_total']), ('2026-12-03', 3, 1))
+        self.assertEqual(len(self.reads), 3)
 
 
 if __name__ == '__main__':

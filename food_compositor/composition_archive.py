@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from threading import Lock
+from PIL import Image, ImageFile
 from .archive_snapshot import ArchiveSnapshot
 from .record_cache import CatalogPending, RecordCache, read_records
 
@@ -40,6 +41,30 @@ def history_day(record):
     return datetime.fromisoformat(history_time(record)).astimezone(timezone(timedelta(hours=8))).date().isoformat()
 
 
+def archive_image_metadata(image, path):
+    """Keep source identities and displayed dimensions without decoding pixels."""
+    metadata = {}
+    for key in ('template_fingerprint', 'product_fingerprint'):
+        value = image.get(key)
+        if isinstance(value, str) and re.fullmatch(r'[a-f0-9]{64}', value):
+            metadata[key] = value
+    for key in ('template_index', 'product_index'):
+        value = image.get(key)
+        if type(value) is int and value > 0:
+            metadata[key] = value
+    try:
+        with Image.open(path) as source:
+            width, height = source.size
+            if source.getexif().get(274) in {5, 6, 7, 8}:
+                width, height = height, width
+            metadata.update(width=width, height=height)
+    except (OSError, ValueError):
+        # Optional metadata must not block an otherwise compatible archive.
+        # Legacy/malformed outputs can still be diagnosed by existing readers.
+        pass
+    return metadata
+
+
 class CompositionArchive:
     def __init__(self, bucket, sdk, prefix: str, *, cache_dir=None):
         self.bucket = bucket
@@ -56,6 +81,9 @@ class CompositionArchive:
 
     def _key(self, owner: str, entry_id: str) -> str:
         return f"{self.prefix}{owner}/{entry_id}"
+
+    def version(self):
+        return _catalogs.version(self._cache_key(None))
 
     def _read(self, key: str) -> dict | None:
         try:
@@ -92,7 +120,10 @@ class CompositionArchive:
         with _locks[hash(key) % len(_locks)]:
             now = datetime.now(timezone.utc)
             previous = self._read(key)
+            metadata = archive_image_metadata(image, path)
             if previous and datetime.fromisoformat(previous["expires_at"]) > now:
+                additions = {key: value for key, value in metadata.items() if key not in previous}
+                previous.update(additions)
                 folder_added = bool(download_folder and not previous.get("download_folder"))
                 export_added = section == 'history' and previous.get('exported') is not True
                 if export_added:
@@ -101,7 +132,7 @@ class CompositionArchive:
                     previous["download_folder"] = download_folder
                 if previous["section"] == section:
                     # Retrying a download neither duplicates it nor extends retention.
-                    if folder_added or export_added:
+                    if folder_added or export_added or additions:
                         self._write(key, previous)
                     return previous
                 if section == "trash":
@@ -123,6 +154,7 @@ class CompositionArchive:
                 "trashed_at": now.isoformat() if section == "trash" else None,
                 "updated_at": now.isoformat(),
                 "expires_at": (now + RETENTION).isoformat(),
+                **metadata,
             }
             if download_folder:
                 record["download_folder"] = download_folder
@@ -223,6 +255,34 @@ class CompositionArchive:
                 record = {**record, "exported": True, "downloaded_at": now, "updated_at": now}
                 self._write(key, record)
             return record["name"], content
+
+    def read_dimensions(self, owner: str, entry_id: str):
+        """Read a bounded image header for an already validated archive record.
+
+        Background gallery migration only: never fetch metadata again, decode
+        pixels, save a full copy, or mark this read as a user export.
+        """
+        try:
+            response = self.bucket.get_object(self._key(owner, entry_id) + '.jpg')
+        except self.sdk.exceptions.NoSuchKey:
+            return None
+        try:
+            parser = ImageFile.Parser()
+            for _ in range(16):
+                data = response.read(16 * 1024)
+                if not data:
+                    break
+                parser.feed(data)
+                if parser.image is not None:
+                    width, height = parser.image.size
+                    if parser.image.getexif().get(274) in {5, 6, 7, 8}:
+                        width, height = height, width
+                    return width, height
+            return None
+        finally:
+            close = getattr(response, 'close', None)
+            if close:
+                close()
 
     def purge_expired(self) -> None:
         now = datetime.now(timezone.utc)

@@ -1,22 +1,46 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import type { ArchiveEntry } from './compositionArchiveStore'
 import { currentDirectory, forgetDirectories, readDirectory, saveDirectory } from './archiveDirectoryCache'
+import { startVisiblePolling } from './visiblePolling'
 
 export type ArchiveFolder = { day: string; count: number; folder?: string; batch?: string; latest_at?: string; username?: string; expiry_offsets_ms?: number[] }
-type Result = { items?: ArchiveEntry[]; folders?: ArchiveFolder[]; trash_count?: number; next_cursor?: string | null; total?: number; expires_at?: string | null }
+type Result = { items?: ArchiveEntry[]; folders?: ArchiveFolder[]; trash_count?: number; next_cursor?: string | null; total?: number; expires_at?: string | null; version?: string }
 type Snapshot = { data: Result; loaded: boolean; loading: boolean; error: string; syncing?: boolean }
-type Query = { snapshot: Snapshot; at: number; revision: number; pending: Promise<void> | null; listeners: Set<() => void>; timer?: ReturnType<typeof setTimeout>; retry?: ReturnType<typeof setTimeout>; expiryTimer?: ReturnType<typeof setTimeout> }
+type Query = { snapshot: Snapshot; at: number; version?: string; revision: number; pending: Promise<void> | null; listeners: Set<() => void>; retry?: ReturnType<typeof setTimeout>; expiryTimer?: ReturnType<typeof setTimeout> }
 const empty: Snapshot = { data: {}, loaded: false, loading: false, error: '' }
 const queries = new Map<string, Query>()
 const refreshInterval = 60_000
 let warmKey: string | null = null
 
-export function folderQueryKey(section: 'history' | 'trash', username?: string) {
-  return `view=batch_folders&section=${section}&scope=${username ? 'team&viewer=' + encodeURIComponent(username) : 'browser'}`
+export async function checkArchiveVersion(signal: AbortSignal) {
+  const response = await fetch('/api/composition-archive/version', { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) })
+  if (!response.ok) throw new Error('Archive version unavailable')
+  const { version } = await response.json() as { version: string | null }
+  if (version !== null && (typeof version !== 'string' || !/^[a-f0-9]{32}$/.test(version))) throw new Error('Invalid archive version')
+  signal.throwIfAborted()
+  const refreshes: Promise<void>[] = []
+  queries.forEach((query, key) => {
+    if (!query.snapshot.loaded || query.pending) return
+    if (version && version === query.version) { query.at = Date.now(); return }
+    query.at = 0
+    query.revision++
+    // Closed panels are marked stale, then reuse their snapshot on reopening.
+    // Only visible queries need fresh directory/page contents now.
+    if (query.listeners.size) refreshes.push(readArchiveQuery(key, true, false, signal))
+  })
+  await Promise.all(refreshes)
 }
 
-export function warmArchiveHistory(username: string) {
-  warmKey = folderQueryKey('history', username)
+export function startArchiveSync() {
+  return startVisiblePolling(checkArchiveVersion)
+}
+
+export function folderQueryKey(section: 'history' | 'trash', _username?: string) {
+  return `view=batch_folders&section=${section}&scope=team`
+}
+
+export function warmArchiveHistory() {
+  warmKey = folderQueryKey('history')
   return readArchiveQuery(warmKey)
 }
 
@@ -25,7 +49,7 @@ function getQuery(key: string) {
   if (!query) {
     const cached = readDirectory(new URLSearchParams(key))
     query = { snapshot: cached ? { ...empty, data: cached.data, loaded: true } : empty,
-      at: cached?.checkedAt ?? 0, revision: 0, pending: null, listeners: new Set() }
+      at: cached?.checkedAt ?? 0, version: cached?.data.version, revision: 0, pending: null, listeners: new Set() }
     queries.set(key, query)
     if (queries.size > 32) {
       const removable = [...queries].find(([name, value]) => name !== key && name !== warmKey && !value.listeners.size && !value.pending)
@@ -57,7 +81,7 @@ function scheduleExpiry(query: Query) {
   }
 }
 
-export function readArchiveQuery(key: string | null, force: boolean | 'refresh' = false, more = false): Promise<void> {
+export function readArchiveQuery(key: string | null, force: boolean | 'refresh' = false, more = false, backgroundSignal?: AbortSignal): Promise<void> {
   if (!key) return Promise.resolve()
   const query = getQuery(key)
   pruneExpired(query)
@@ -70,12 +94,16 @@ export function readArchiveQuery(key: string | null, force: boolean | 'refresh' 
   clearTimeout(query.retry)
   publish(query, { loading: true, error: '' })
   const requestParams = new URLSearchParams(params)
-  requestParams.delete('viewer') // A confirmed account partitions browser storage; the server authenticates via cookie.
+  requestParams.delete('viewer') // Legacy local partition only; the shared archive no longer depends on login.
   if (force === 'refresh') requestParams.set('refresh', 'true')
   if (cursor) requestParams.set('cursor', cursor)
-  query.pending = fetch(`/api/composition-archive?${requestParams}`, { signal: AbortSignal.timeout(20_000) })
+  const visibleCount = backgroundSignal && !more ? query.snapshot.data.items?.length || 0 : 0
+  if (visibleCount > 20) requestParams.set('limit', String(Math.min(100, visibleCount)))
+  const timeout = AbortSignal.timeout(20_000)
+  const signal = backgroundSignal ? AbortSignal.any([backgroundSignal, timeout]) : timeout
+  query.pending = fetch(`/api/composition-archive?${requestParams}`, { signal })
     .then(async (response) => {
-      if (revision !== query.revision) return
+      if (revision !== query.revision || backgroundSignal?.aborted) return
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
           const payload = await response.json().catch(() => null)
@@ -88,6 +116,7 @@ export function readArchiveQuery(key: string | null, force: boolean | 'refresh' 
         const retryAfter = Number(response.headers.get('Retry-After'))
         if (response.status === 503 && retryAfter > 0 && (query.listeners.size || key === warmKey)) {
           publish(query, { syncing: true })
+          if (backgroundSignal) return // The cancellable 10-second poll owns background retries.
           query.retry = setTimeout(() => {
             if (revision === query.revision && (query.listeners.size || key === warmKey)) void readArchiveQuery(key, true, more)
           }, Math.min(30, Math.max(1, retryAfter)) * 1000)
@@ -97,13 +126,35 @@ export function readArchiveQuery(key: string | null, force: boolean | 'refresh' 
         throw new Error(payload?.detail || '空间站读取失败，请重试')
       }
       const data = await response.json() as Result
-      if (revision !== query.revision) return
+      if (revision !== query.revision || backgroundSignal?.aborted) return
+      let version = response.headers.get('X-Archive-Version') || undefined
+      // Keep already expanded pages when another device changes the archive.
+      // Each request stays bounded and can be cancelled when composition starts.
+      const seen = new Set<string>()
+      while (visibleCount > (data.items?.length || 0) && data.next_cursor) {
+        if (seen.has(data.next_cursor)) throw new Error('分页位置已变化，请刷新列表')
+        seen.add(data.next_cursor)
+        const next = new URLSearchParams(requestParams)
+        next.set('cursor', data.next_cursor)
+        next.set('limit', String(Math.min(100, Math.max(20, visibleCount - (data.items?.length || 0)))))
+        const continuation = await fetch(`/api/composition-archive?${next}`, { signal })
+        if (!continuation.ok) throw new Error('空间站读取失败，请重试')
+        const page = await continuation.json() as Result
+        if (revision !== query.revision || backgroundSignal?.aborted) return
+        if (version !== (continuation.headers.get('X-Archive-Version') || undefined)) version = undefined
+        data.items = [...new Map([...(data.items || []), ...(page.items || [])].map(item => [item.archive_key || item.id, item])).values()]
+        data.next_cursor = page.next_cursor
+        data.total = page.total
+      }
+      // A newer continuation does not prove the earlier pages are current.
+      query.version = more && query.version !== version ? undefined : version
+      if (query.version) data.version = query.version
       if (more) {
         data.items = [...new Map([...(query.snapshot.data.items || []), ...(data.items || [])].map((item) => [item.archive_key || item.id, item])).values()]
       }
       query.at = Date.now()
       if (data.folders) {
-        const directory = currentDirectory({ folders: data.folders, expires_at: data.expires_at })
+        const directory = currentDirectory({ folders: data.folders, expires_at: data.expires_at, version: query.version })
         if (directory) {
           Object.assign(data, directory)
           saveDirectory(params, directory)
@@ -112,11 +163,11 @@ export function readArchiveQuery(key: string | null, force: boolean | 'refresh' 
       publish(query, { data, loaded: true, syncing: false })
       pruneExpired(query)
     })
-    .catch((cause) => { if (revision === query.revision) publish(query, { syncing: false, error: cause instanceof Error ? cause.message : '空间站读取失败，请重试' }) })
+    .catch((cause) => { if (revision === query.revision && !backgroundSignal?.aborted) publish(query, { syncing: false, error: cause instanceof Error ? cause.message : '空间站读取失败，请重试' }) })
     .finally(() => {
       query.pending = null
       publish(query, { loading: false })
-      if (revision !== query.revision && queries.get(key) === query && (query.listeners.size || key === warmKey)) void readArchiveQuery(key, true)
+      if (!backgroundSignal?.aborted && revision !== query.revision && queries.get(key) === query && (query.listeners.size || key === warmKey)) void readArchiveQuery(key, true)
     })
   return query.pending
 }
@@ -136,7 +187,7 @@ export function clearArchiveQueries(forgetSaved = true) {
   queries.clear()
   for (const query of old) {
     query.revision++
-    clearInterval(query.timer)
+    clearTimeout(query.expiryTimer)
     clearTimeout(query.retry)
     publish(query, { ...empty, syncing: false })
   }
@@ -146,19 +197,21 @@ export function getArchiveQuerySnapshot(key: string) {
   return getQuery(key).snapshot
 }
 
+export function subscribeArchiveQuery(key: string, listener: () => void) {
+  const query = getQuery(key)
+  query.listeners.add(listener)
+  scheduleExpiry(query)
+  return () => {
+    query.listeners.delete(listener)
+    if (!query.listeners.size) clearTimeout(query.expiryTimer)
+  }
+}
+
 export function useArchiveQuery(key: string | null) {
   const snapshot = useSyncExternalStore(
     (listener) => {
       if (!key) return () => {}
-      const query = getQuery(key)
-      query.listeners.add(listener)
-      scheduleExpiry(query)
-      // Revalidate visible directories periodically, including automatically expired files.
-      query.timer ||= setInterval(() => { void readArchiveQuery(key) }, refreshInterval)
-      return () => {
-        query.listeners.delete(listener)
-        if (!query.listeners.size) { clearInterval(query.timer); query.timer = undefined; clearTimeout(query.expiryTimer) }
-      }
+      return subscribeArchiveQuery(key, listener)
     },
     () => key ? getArchiveQuerySnapshot(key) : empty,
     () => empty,

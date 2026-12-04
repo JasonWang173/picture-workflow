@@ -27,6 +27,7 @@ from .record_cache import CatalogPending
 BEIJING = timezone(timedelta(hours=8))
 TOKEN = re.compile(r'[a-f0-9]{32}')
 REFERENCE = re.compile(r'[a-f0-9]{64}~[a-f0-9]{12}-[0-9]{9,}')
+FINGERPRINT = re.compile(r'[a-f0-9]{64}')
 _instances = weakref.WeakSet()
 LOG = logging.getLogger(__name__)
 
@@ -57,6 +58,31 @@ def image_dimensions(record):
     return {}
 
 
+def representative_images(records):
+    """Cover every template first, then its second and third distinct products."""
+    groups = OrderedDict()
+    for record in sorted(records, key=lambda r: (r['name'], r['id'])):
+        fingerprint = record.get('template_fingerprint') or ''
+        batch = record['reference'].split('~')[-1].split('-')[0]
+        if isinstance(fingerprint, str) and FINGERPRINT.fullmatch(fingerprint):
+            template = ('content', fingerprint)
+        elif record.get('template_index'):
+            template = ('legacy-slot', batch, record['template_index'])
+        elif record.get('template_name'):
+            # Old source files may no longer exist. Do not merge different
+            # tasks just because their templates happen to share a filename.
+            template = ('legacy-name', batch, record['template_name'])
+        else:
+            template = ('legacy-record', record['id'])
+        images, products = groups.setdefault(template, ([], set()))
+        product = (record.get('product_fingerprint') or record.get('product_index')
+                   or record.get('product_name') or record['id'])
+        if len(images) < 3 and product not in products:
+            images.append(record)
+            products.add(product)
+    return [images[index] for index in range(3) for images, _ in groups.values() if len(images) > index], len(groups)
+
+
 def archive_changed(namespace, reference, record):
     for gallery in list(_instances):
         if getattr(gallery, 'source_namespace', gallery.namespace) == namespace:
@@ -65,11 +91,12 @@ def archive_changed(namespace, reference, record):
 
 class IdleGallery:
     def __init__(self, root, load_records, read_image, *, namespace='', busy=lambda: False,
-                 now=lambda: datetime.now(timezone.utc), max_bytes=512 * 1024**2):
+                 now=lambda: datetime.now(timezone.utc), max_bytes=512 * 1024**2, read_dimensions=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.load_records, self.read_image = load_records, read_image
         self.namespace, self.busy, self.now, self.max_bytes = namespace, busy, now, max_bytes
+        self.read_dimensions = read_dimensions
         self.lock = Lock()
         self.records = {}
         self.pending = OrderedDict()
@@ -83,6 +110,7 @@ class IdleGallery:
         self.dirty = True
         self.last_day = None
         self.selection = None
+        self.catalog_summary = None
         self.files = {p.name: p.stat().st_size for p in self.root.glob('*.jpg') if TOKEN.fullmatch(p.name.split('.')[0])}
         try:
             payload = json.loads((self.root / 'manifest.json').read_text('utf-8'))
@@ -136,8 +164,10 @@ class IdleGallery:
             return None
         identity = self.namespace + ':' + reference + ':' + record['saved_at']
         token = hashlib.sha256(identity.encode()).hexdigest()[:32]
+        metadata = {key: record[key] for key in ('template_name', 'product_name', 'template_index', 'product_index',
+                                               'template_fingerprint', 'product_fingerprint') if key in record}
         return {'id': token, 'reference': reference, 'name': record.get('name', '合成海报.jpg'),
-                'day': day, 'expires': expires, **image_dimensions(record)}
+                'day': day, 'expires': expires, **metadata, **image_dimensions(record)}
 
     def changed(self, reference, record):
         with self.lock:
@@ -169,25 +199,34 @@ class IdleGallery:
         days = {r['day'] for r in valid}
         earlier = [d for d in days if d < today.isoformat()]
         day = yesterday if yesterday in days else max(earlier, default=max(days, default=None))
-        items = sorted((r for r in valid if r['day'] == day), key=lambda r: (r['name'], r['id']))
-        self.selection = (today, min((r['expires'] for r in valid), default=now.timestamp() + 60), day, items)
+        sources = [r for r in valid if r['day'] == day]
+        items, template_count = representative_images(sources)
+        self.selection = (today, min((r['expires'] for r in valid), default=now.timestamp() + 60), day, items,
+                          len(sources), template_count)
         return day, items
 
     def catalog(self, offset=0, limit=36, orientation=None):
         with self.lock:
             day, items = self._selected()
-            version = hashlib.sha256((str(day) + '|'.join(r['id'] for r in items)).encode()).hexdigest()[:16]
-            counts = {'landscape': 0, 'portrait': 0, 'unknown': 0}
-            for item in items:
-                counts[image_dimensions(item).get('orientation', 'unknown')] += 1
+            today = self.now().astimezone(BEIJING).date()
+            if self.catalog_summary is None or self.catalog_summary[0] is not self.selection:
+                version = hashlib.sha256((str(day) + '|'.join(r['id'] for r in items)).encode()).hexdigest()[:16]
+                counts = {'landscape': 0, 'portrait': 0, 'unknown': 0}
+                for item in items:
+                    counts[image_dimensions(item).get('orientation', 'unknown')] += 1
+                sync_version = hashlib.sha256(json.dumps([str(today), version, counts, self.selection[4:]], sort_keys=True).encode()).hexdigest()[:16]
+                self.catalog_summary = (self.selection, version, counts, sync_version)
+            _, version, counts, sync_version = self.catalog_summary
             selected = [r for r in items if image_dimensions(r).get('orientation') == orientation] if orientation else items
             page = selected[offset:offset+limit]
             for r in page:
                 self.pending.setdefault(r['id'], None)
                 self.used[r['id']] = time.monotonic()
-            midnight = datetime.combine(self.now().astimezone(BEIJING).date() + timedelta(days=1), datetime.min.time(), BEIJING)
+            midnight = datetime.combine(today + timedelta(days=1), datetime.min.time(), BEIJING)
             return {'day': day, 'today': self.now().astimezone(BEIJING).date().isoformat(), 'version': version,
+                    'sync_version': sync_version,
                     'orientation': orientation, 'orientations': counts, 'day_total': len(items),
+                    'source_total': self.selection[4], 'template_total': self.selection[5],
                     'total': len(selected), 'next_offset': offset + limit if offset + limit < len(selected) else None,
                     'refresh_at': midnight.isoformat(),
                     'items': [{'id': r['id'], 'name': r['name'], 'expires_at': r['expires'] * 1000,
@@ -195,6 +234,12 @@ class IdleGallery:
                                'orientation': image_dimensions(r).get('orientation'),
                                'thumb_url': f"/api/idle-gallery/{r['id']}/preview",
                                'url': f"/api/idle-gallery/{r['id']}/image"} for r in page]}
+
+    def version(self):
+        # limit=0 neither queues previews nor serializes image records. Summary
+        # selection/counting is cached until actual data, orientation, or day changes.
+        page = self.catalog(limit=0)
+        return {'version': page['sync_version'], 'refresh_at': page['refresh_at']}
 
     def _remember_dimensions(self, token, width, height):
         # A tiny journal append persists incremental discoveries without rewriting
@@ -207,6 +252,7 @@ class IdleGallery:
             if not dimensions or image_dimensions(record) == dimensions:
                 return
             record.update(dimensions)
+            self.catalog_summary = None
             with (self.root / 'changes.jsonl').open('a', encoding='utf-8') as journal:
                 journal.write(json.dumps({'namespace': self.namespace, 'reference': record['reference'],
                                           'record': record}, ensure_ascii=False) + '\n')
@@ -248,6 +294,34 @@ class IdleGallery:
             except (OSError, ValueError):
                 self.dimension_failed[token] = now + 60
         return bool(pending)
+
+    def _recover_source_dimensions(self):
+        """Metadata discovery must not depend on free space in the photo cache."""
+        if self.read_dimensions is None or self.busy():
+            return
+        started = time.monotonic()
+        with self.lock:
+            day, selected = self._selected()
+            today = self.now().astimezone(BEIJING).date().isoformat()
+            standby, _ = representative_images([r for r in self.records.values() if r['day'] == today
+                                                 and r['day'] != day and r['expires'] > self.now().timestamp()])
+            pending = [r.copy() for r in chain(selected, standby) if not image_dimensions(r)
+                       and self.dimension_failed.get(r['id'], 0) <= started][:8]
+        for record in pending:
+            if self.busy():
+                return
+            token = record['id']
+            try:
+                dimensions = self.read_dimensions(record)
+                if self.busy():
+                    return
+                if not dimensions:
+                    raise ValueError('Image header unavailable')
+                self._remember_dimensions(token, *dimensions)
+            except Exception:
+                self.dimension_failed[token] = time.monotonic() + 60
+            if time.monotonic() - started >= .05:
+                return  # At most one slow network header, or eight local headers.
 
     def file(self, token, preview):
         if not TOKEN.fullmatch(token):
@@ -338,16 +412,16 @@ class IdleGallery:
             # Resume local recovery next tick before attempting any new OSS image
             # transfer; a slow file download must not hold up already cached photos.
             return
+        self._recover_source_dimensions()
         if self.busy():
             return
         with self.lock:
-            _, items = self._selected()
+            selected_day, items = self._selected()
             # Prepare tomorrow's first screen before Beijing midnight too.
             # This does not publish today's records while yesterday is selected.
             selected_ids = {r['id'] for r in items}
-            standby = sorted((r for r in self.records.values() if r['day'] == day
-                              and r['id'] not in selected_ids and r['expires'] > self.now().timestamp()),
-                             key=lambda r: (r['name'], r['id']))
+            standby, _ = representative_images([r for r in self.records.values() if selected_day != day and r['day'] == day
+                                                and r['id'] not in selected_ids and r['expires'] > self.now().timestamp()])
             by_id = {r['id']: r for r in items + standby}
             priority = list(self.pending)
             # Warm the first screen of both orientations, instead of spending the
@@ -369,7 +443,7 @@ class IdleGallery:
             if not record:
                 return
             token = record['id']
-            demanded = token in self.pending
+            demanded = token in self.pending or token in first_ids
             # Pin the first screen and recently requested pictures against eviction.
             keep = {r['id'] for r in first_screens(items, 6) + first_screens(standby, 6)} | {k for k, t in self.used.items() if now_mono - t < 20}
         try:

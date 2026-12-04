@@ -12,10 +12,8 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 })
 const savedTimeFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
 
-export function CompositionArchive({ onClose, onPreview, username, onSignIn }: {
+export function CompositionArchive({ onClose, onPreview }: {
   onClose: () => void
-  username?: string
-  onSignIn: () => void
   onPreview: (image: { url: string; name: string }) => void
 }) {
   const [section, setSection] = useState<Section>('history')
@@ -25,11 +23,9 @@ export function CompositionArchive({ onClose, onPreview, username, onSignIn }: {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const body = useRef<HTMLDivElement>(null)
-  const shared = !!username
-  const scope = shared ? 'team' : 'browser'
-  const foldersQuery = folderQueryKey(section, username)
+  const foldersQuery = folderQueryKey(section)
   const folders = useArchiveQuery(foldersQuery)
-  const pageKey = openFolder ? `view=page&section=${section}&scope=${scope}${username ? '&viewer=' + encodeURIComponent(username) : ''}&folder=${encodeURIComponent(openFolder.folder || openFolder.day)}${openFolder.batch ? '&batch=' + openFolder.batch : ''}${section === 'history' ? '&order=recent' : ''}` : null
+  const pageKey = openFolder ? `view=page&section=${section}&scope=team&folder=${encodeURIComponent(openFolder.folder || openFolder.day)}${openFolder.batch ? '&batch=' + openFolder.batch : ''}${section === 'history' ? '&order=recent' : ''}` : null
   const page = useArchiveQuery(pageKey)
   const visible = (page.data.items || []).filter((item) => Date.parse(item.expires_at) > Date.now())
   const loading = pageKey ? page.loading : folders.loading
@@ -57,7 +53,7 @@ export function CompositionArchive({ onClose, onPreview, username, onSignIn }: {
   }
 
   const move = async (entry: ArchiveEntry, destination: Section) => {
-    setBusy(entry.id)
+    setBusy(entry.archive_key || entry.id)
     setError('')
     try {
       const restoring = destination === 'history'
@@ -79,7 +75,7 @@ export function CompositionArchive({ onClose, onPreview, username, onSignIn }: {
       <section className="lightbox-panel archive-panel" role="dialog" aria-modal="true" aria-labelledby="archive-title">
         <header className="archive-header">
           <div className="archive-heading"><span className="archive-symbol" aria-hidden="true"><i /><i /><i /><i /></span>
-            <div><h2 id="archive-title">合成空间站</h2><p>{shared ? '团队共享素材' : '当前浏览器的素材'} · 保留 7 天</p></div></div>
+            <div><h2 id="archive-title">合成空间站</h2><p>所有设备共享素材 · 保留 7 天</p></div></div>
           <button className="lightbox-close" type="button" onClick={onClose} aria-label="关闭合成空间站" autoFocus>×</button>
         </header>
         <div className="archive-toolbar">
@@ -110,7 +106,6 @@ export function CompositionArchive({ onClose, onPreview, username, onSignIn }: {
             </nav>
           </div>
         <div className="archive-body" ref={body} aria-busy={loading}>
-          {!shared && <div className="archive-guest-notice"><p>登录后可查看团队所有账号的作品集。</p><button className="toolbar-button" type="button" onClick={onSignIn}>登录或注册</button></div>}
           {error && <p className="archive-error" role="alert">{error}</p>}
           {readError && (loaded && !pageKey
             ? <p className="archive-update-notice" role="status">正在显示上次的目录，暂时无法同步最新记录。</p>
@@ -146,10 +141,10 @@ export function CompositionArchive({ onClose, onPreview, username, onSignIn }: {
                         {section === 'history' ? (
                           <div className="archive-card-actions">
                             <a className="toolbar-button archive-download" href={`${url}?download=true`} target="_blank" rel="noopener">下载 JPG</a>
-                            <button className="toolbar-button archive-trash" type="button" onClick={() => void move(entry, 'trash')} disabled={!!busy}>{busy === entry.id ? '正在移入…' : '移入回收站'}</button>
+                            <button className="toolbar-button archive-trash" type="button" onClick={() => void move(entry, 'trash')} disabled={!!busy}>{busy === ref ? '正在移入…' : '移入回收站'}</button>
                           </div>
                         ) : (
-                          <button className="toolbar-button archive-restore" type="button" onClick={() => void move(entry, 'history')} disabled={!!busy}>{busy === entry.id ? '正在恢复…' : '恢复'}</button>
+                          <button className="toolbar-button archive-restore" type="button" onClick={() => void move(entry, 'history')} disabled={!!busy}>{busy === ref ? '正在恢复…' : '恢复'}</button>
                         )}
                       </div>
                     </article>
