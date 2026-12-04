@@ -20,7 +20,7 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import Annotated, Optional
 from urllib.parse import quote
-from concurrent.futures import CancelledError, ThreadPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import CancelledError, ThreadPoolExecutor, wait, FIRST_COMPLETED, as_completed
 from contextlib import asynccontextmanager, contextmanager, suppress
 from threading import Lock
 import time
@@ -48,6 +48,7 @@ from food_compositor.upload_plan import build_upload_plan
 from food_compositor.idle_gallery import IdleGallery
 from food_compositor.gallery_metadata import GallerySources
 from food_compositor.activity import foreground_busy
+from food_compositor.export_jobs import ExportJobs
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIST = ROOT / "web" / "dist"
@@ -99,10 +100,12 @@ MAX_UPLOAD_GROUP_BYTES = 8 * 1024 * 1024
 THUMBNAIL_MAX_EDGE = 360
 BATCH_ROOT.mkdir(parents=True, exist_ok=True)
 LOGGER = logging.getLogger(__name__)
+export_jobs = ExportJobs()
 
 @asynccontextmanager
 async def lifespan(app):
     _fail_interrupted_batches()
+    export_jobs.interrupted(BATCH_ROOT)
     cleanup = asyncio.create_task(_archive_cleanup_loop())
     conversion_cleanup = asyncio.create_task(conversion_jobs.cleanup_loop())
     gallery_warmup = asyncio.create_task(_idle_gallery_loop())
@@ -118,6 +121,7 @@ async def lifespan(app):
             await conversion_cleanup
         with suppress(asyncio.CancelledError):
             await gallery_warmup
+        await run_in_threadpool(export_jobs.shutdown)
         await run_in_threadpool(shutdown_executor)
 
 
@@ -1022,22 +1026,25 @@ async def create_upload_plan(batch_id: str, request: Request) -> dict:
                                  max_outputs=MAX_BATCH_OUTPUTS, max_file_bytes=MAX_UPLOAD_BYTES,
                                  max_batch_bytes=MAX_BATCH_UPLOAD_BYTES, validate_size=_validate_output_size,
                                  parse_slot=_parse_manual_slot, product_name=_uploaded_dish_name)
-    try:
-        ensure_space(batch_dir, manifest['upload_bytes'])
-    except StorageFull as exc:
-        raise HTTPException(507, str(exc)) from None
     with _batch_locks[hash(batch_id) % len(_batch_locks)]:
         status = _check_upload_open(batch_dir, request)
         work = batch_dir / 'work'
         if work.exists() or (batch_dir / 'upload.claimed').exists():
+            if _progressive_manifest(batch_dir) == manifest:
+                return {'batch_id': batch_id, 'total': status['total'], 'status_url': f'/api/batches/{batch_id}/status'}
             raise HTTPException(409, '任务已有上传计划，请勿重复提交')
+        try:
+            ensure_space(batch_dir, manifest['upload_bytes'])
+        except StorageFull as exc:
+            raise HTTPException(507, str(exc)) from None
         work.mkdir()
         (batch_dir / 'outputs').mkdir()
         (batch_dir / 'incoming').mkdir()
         (work / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
         (batch_dir / 'upload.activity').touch()
         total = len(manifest['items']) * len(manifest['templates'])
-        status.update(total=total, template_count=len(manifest['templates']), phase='previews', progressive=True)
+        status.update(total=total, template_count=len(manifest['templates']), phase='previews', progressive=True,
+                      mode=manifest['settings']['mode'], size=manifest['settings']['size'])
         _write_batch_status(batch_dir, status)
     return {'batch_id': batch_id, 'total': total, 'status_url': f'/api/batches/{batch_id}/status'}
 
@@ -1046,6 +1053,18 @@ async def create_upload_plan(batch_id: str, request: Request) -> dict:
 async def upload_batch_file(batch_id: str, kind: str, index: int, request: Request) -> dict:
     result = await _receive_batch_files(batch_id, kind, [index], request)
     return {'index': index, 'bytes': result['bytes']}
+
+
+@app.get('/api/batches/{batch_id}/uploads')
+def get_received_uploads(batch_id: str, request: Request):
+    batch_dir = _batch_directory(batch_id)
+    with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+        _check_upload_open(batch_dir, request)
+        manifest = _progressive_manifest(batch_dir)
+        received = {kind: [entry['index'] for entry in manifest[key]
+                           if entry['work'] and (batch_dir / 'work' / entry['work']).is_file()]
+                    for kind, key in (('products', 'items'), ('templates', 'templates'))}
+    return JSONResponse(received, headers={'Cache-Control': 'private, no-store'})
 
 
 @app.put('/api/batches/{batch_id}/file-groups/{kind}')
@@ -1143,6 +1162,10 @@ async def _receive_batch_files(batch_id: str, kind: str, indices: list[int], req
 @app.post('/api/batches/{batch_id}/start')
 def start_progressive_batch(batch_id: str, request: Request, background_tasks: BackgroundTasks) -> dict:
     batch_dir = _batch_directory(batch_id)
+    current = _owned_batch_status(batch_dir, request)
+    submission = {'batch_id': batch_id, 'total': current['total'], 'status_url': f'/api/batches/{batch_id}/status'}
+    if (batch_dir / 'upload.claimed').exists():
+        return submission
     with _batch_locks[hash(batch_id) % len(_batch_locks)]:
         status = _check_upload_open(batch_dir, request)
         manifest = _progressive_manifest(batch_dir)
@@ -1152,12 +1175,15 @@ def start_progressive_batch(batch_id: str, request: Request, background_tasks: B
         if not (batch_dir / 'upload.claimed').exists():
             (batch_dir / 'upload.claimed').touch()
             background_tasks.add_task(_run_batch_composition, batch_id, **manifest['settings'])
-    return {'batch_id': batch_id, 'total': status['total'], 'status_url': f'/api/batches/{batch_id}/status'}
+    return submission
 
 
 @app.post('/api/batches/{batch_id}/upload-complete')
 def complete_progressive_upload(batch_id: str, request: Request) -> dict:
     batch_dir = _batch_directory(batch_id)
+    _owned_batch_status(batch_dir, request)
+    if (batch_dir / 'upload.complete').exists():
+        return {'complete': True}
     with _batch_locks[hash(batch_id) % len(_batch_locks)]:
         _check_upload_open(batch_dir, request)
         manifest = _progressive_manifest(batch_dir)
@@ -1166,6 +1192,30 @@ def complete_progressive_upload(batch_id: str, request: Request) -> dict:
             raise HTTPException(409, '还有图片未上传完成')
         (batch_dir / 'upload.complete').touch()
     return {'complete': True}
+
+
+@app.post('/api/batches/{batch_id}/reconnect')
+def reconnect_batch(batch_id: str, request: Request) -> dict:
+    """Recover a lost final upload acknowledgement without re-uploading or re-rendering."""
+    check_origin(request)
+    batch_dir = _batch_directory(batch_id)
+    current = _owned_batch_status(batch_dir, request)
+    if current['status'] in {'done', 'failed', 'cancelled'}:
+        # An export holds the mutation lock while reading outputs. Restoring
+        # finished results must not wait for a slow OSS upload to release it.
+        return {'connected': True, 'ready_to_start': False}
+    ready_to_start = False
+    with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+        status = _owned_batch_status(batch_dir, request)
+        if status.get('progressive') and status['status'] in {'uploading', 'queued', 'processing'}:
+            manifest = _progressive_manifest(batch_dir)
+            complete = all(not entry['work'] or (batch_dir / 'work' / entry['work']).is_file()
+                           for entry in manifest['items'] + manifest['templates'])
+            if complete:
+                (batch_dir / 'upload.complete').touch()
+                ready_to_start = not (batch_dir / 'upload.claimed').exists()
+    # Starting work still goes through /start and its existing admission limits.
+    return {'connected': True, 'ready_to_start': ready_to_start}
 
 
 def _compose_one(
@@ -1229,6 +1279,7 @@ def _run_batch_composition(
         "download_url": f"/api/batches/{batch_id}/download",
     }
     status["status"] = "processing"
+    status.update(mode=mode, size=size)
     _write_batch_status(batch_dir, status)
     futures = {}
     username = status.get("username")
@@ -1506,6 +1557,9 @@ def _result_image(status: dict, image_id: str) -> dict:
 def get_batch_status(batch_id: str, request: Request, summary: bool = False) -> JSONResponse:
     batch_dir = _batch_directory(batch_id)
     status = _owned_batch_status(batch_dir, request)
+    if status.get('progressive'):
+        status['upload_complete'] = (batch_dir / 'upload.complete').exists()
+        status['started'] = (batch_dir / 'upload.claimed').exists()
     hidden = {'owner'}
     if summary and status.get('status') not in {'done', 'failed', 'cancelled'}:
         hidden.update({'images', 'skipped'})
@@ -1536,7 +1590,7 @@ def _download_folder(owner: str, batch_id: str, username: str | None) -> str:
 
 
 def _prepare_batch_download(batch_id: str, request: Request, ids: str | None,
-                            ticket: str | None = None) -> tuple[Path, list[dict], str]:
+                            ticket: str | None = None, progress=None) -> tuple[Path, list[dict], str]:
     batch_dir = _batch_directory(batch_id)
     archive_path = None
     records = []
@@ -1548,6 +1602,11 @@ def _prepare_batch_download(batch_id: str, request: Request, ids: str | None,
                         if wanted is None or image["id"] in wanted]
             if not selected:
                 raise HTTPException(status_code=404, detail="没有可下载的合成图")
+            if progress and wanted is not None and wanted != {image['id'] for image, _ in selected}:
+                raise HTTPException(409, '部分所选图片已被移除，请重新选择后下载；本次未导出不完整的批次')
+            total_bytes = sum(path.stat().st_size for _, path in selected)
+            if progress:
+                progress('packing', done=0, total=len(selected), bytes_done=0, bytes_total=total_bytes)
             archive_dir = batch_dir if ticket else Path(tempfile.gettempdir())
             ensure_space(archive_dir, sum(path.stat().st_size + 4096 for _, path in selected))
             owner = status.get("owner")
@@ -1559,16 +1618,27 @@ def _prepare_batch_download(batch_id: str, request: Request, ids: str | None,
                 with tempfile.NamedTemporaryFile(prefix="food-composites-", suffix=".zip", delete=False) as temporary:
                     archive_path = Path(temporary.name)
             with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as zipped:
-                for _, path in selected:
+                packed_bytes = 0
+                for position, (_, path) in enumerate(selected, 1):
                     ensure_space(archive_path.parent, path.stat().st_size + 4096)
                     zipped.write(path, arcname=f"{folder}/{path.name}")
+                    packed_bytes += path.stat().st_size
+                    if progress:
+                        progress('packing', done=position, bytes_done=packed_bytes)
             if owner:
+                if progress:
+                    progress('archiving', done=0)
                 with _composition_archive() as archive:
                     def save_item(item):
                         image, path = item
                         return archive.save(owner, f"{batch_id}-{image['id']}", image, path, "history", download_folder=folder)
                     with ThreadPoolExecutor(max_workers=6) as pool:
-                        records = list(pool.map(save_item, selected))
+                        pending = {pool.submit(save_item, item): index for index, item in enumerate(selected)}
+                        records = [None] * len(selected)
+                        for completed, future in enumerate(as_completed(pending), 1):
+                            records[pending[future]] = future.result()
+                            if progress:
+                                progress('archiving', done=completed)
     except Exception as exc:
         if archive_path is not None:
             archive_path.unlink(missing_ok=True)
@@ -1576,6 +1646,64 @@ def _prepare_batch_download(batch_id: str, request: Request, ids: str | None,
             raise HTTPException(status_code=507, detail=str(exc)) from None
         raise
     return archive_path, records, filename
+
+
+def _export_state(batch_dir: Path, ticket: str):
+    if not re.fullmatch(r'[0-9a-f]{32}', ticket):
+        raise HTTPException(404, '导出任务不存在')
+    with export_jobs.lock:
+        state = export_jobs.read(export_jobs.path(batch_dir, ticket))
+        if not state:
+            raise HTTPException(404, '导出任务不存在')
+        if state['stage'] == 'ready' and not (batch_dir / f"download-{ticket}-{state['filename']}").is_file():
+            state.update(stage='failed', error='下载包已过期，请重新打包；无需重新合成')
+            export_jobs.write(export_jobs.path(batch_dir, ticket), state)
+    return state
+
+
+@app.post('/api/batches/{batch_id}/exports')
+def start_batch_export(batch_id: str, request: Request, selection: Annotated[dict, Body()]):
+    check_origin(request)
+    batch_dir = _batch_directory(batch_id)
+    status = _owned_batch_status(batch_dir, request)
+    if status['status'] not in {'done', 'failed', 'cancelled'}:
+        raise HTTPException(409, '请等待合成结束后导出')
+    ticket, values = selection.get('ticket'), selection.get('ids')
+    retry = selection.get('retry', False)
+    attempt, retry_of = selection.get('attempt', ticket), selection.get('retry_of')
+    if not isinstance(ticket, str) or not re.fullmatch(r'[0-9a-f]{32}', ticket) or type(retry) is not bool:
+        raise HTTPException(400, '导出任务编号无效')
+    if (not isinstance(attempt, str) or not re.fullmatch(r'[0-9a-f]{32}', attempt)
+            or (retry and (not isinstance(retry_of, str) or not re.fullmatch(r'[0-9a-f]{32}', retry_of)))):
+        raise HTTPException(400, '导出重试编号无效')
+    if values is not None and (not isinstance(values, list) or not 1 <= len(values) <= MAX_BATCH_OUTPUTS
+                              or any(not isinstance(value, str) or not re.fullmatch(r'[0-9]{9}', value) for value in values)):
+        raise HTTPException(400, '请选择有效的合成图')
+    ids = sorted(set(values)) if values is not None else None
+    if not status.get('images') or (ids is not None and not set(ids).issubset({item['id'] for item in status['images']})):
+        raise HTTPException(404, '部分图片已不存在，请刷新结果后重新选择')
+    # Validate ready ZIP lifetime before deciding whether an existing ticket can be reused.
+    if export_jobs.path(batch_dir, ticket).exists():
+        _export_state(batch_dir, ticket)
+    export_ids = ids if ids is not None else [image['id'] for image in status['images']]
+
+    def prepare(progress):
+        _, records, filename = _prepare_batch_download(batch_id, request, ','.join(export_ids),
+                                                       ticket=ticket, progress=progress)
+        return filename, records, f'/api/batches/{batch_id}/downloads/{ticket}'
+
+    state = export_jobs.submit(batch_dir, ticket, ids, prepare, retry=retry, attempt=attempt, retry_of=retry_of)
+    return JSONResponse({key: value for key, value in state.items() if key != 'selection'}, status_code=202,
+                        headers={'Cache-Control': 'private, no-store'})
+
+
+@app.get('/api/batches/{batch_id}/exports/{ticket}')
+def get_batch_export(batch_id: str, ticket: str, request: Request):
+    batch_dir = _batch_directory(batch_id)
+    _owned_batch_status(batch_dir, request)
+    state = _export_state(batch_dir, ticket)
+    return JSONResponse({key: value for key, value in state.items() if key != 'selection'},
+                        headers={'Cache-Control': 'private, no-store'})
 
 
 def _batch_zip_response(archive_path: Path, background_tasks: BackgroundTasks, filename: str) -> FileResponse:
@@ -1614,6 +1742,14 @@ def get_prepared_batch_download(batch_id: str, ticket: str, request: Request, ba
     for path in batch_dir.glob(f"{prefix}*.zip"):
         folder = path.stem[len(prefix):]
         if NUMBERED_FOLDER.fullmatch(folder) and path.is_file():
+            if export_jobs.path(batch_dir, ticket).is_file():
+                export = _export_state(batch_dir, ticket)
+                if export['stage'] != 'ready' or export.get('filename') != f'{folder}.zip':
+                    raise HTTPException(409, '导出尚未完成，请等待打包和归档结束')
+                # Reconnection/repeated clicks reuse the prepared ZIP for one hour.
+                # The regular storage cleanup removes it; downloading does not copy it.
+                return FileResponse(path, media_type='application/zip', filename=f'{folder}.zip',
+                                    headers={'Cache-Control': 'private, no-store'})
             return _batch_zip_response(path, background_tasks, f"{folder}.zip")
     legacy = batch_dir / f"download-{ticket}.zip"
     if legacy.is_file():

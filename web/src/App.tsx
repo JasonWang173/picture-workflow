@@ -11,12 +11,21 @@ import { composeBlocker, firstOutputFilename } from './compositionGuidance'
 import { dayIdentity } from './compositionArchiveFolders'
 import { startArchiveSync, warmArchiveHistory } from './archiveQueries'
 import { checkArchiveResponse, updateArchiveRecords, type ArchiveEntry } from './compositionArchiveStore'
+import { followTask, taskResponse, TaskRequestError, loadRecentComposition, autoRestoreComposition, saveRecentComposition, forgetRecentComposition,
+  loadRecentExport, saveRecentExport, forgetRecentExport, type RecentComposition, type RecentExport } from './taskRecovery'
+import { ExportProgress, type ExportState } from './ExportProgress'
 
 type Mode = 'auto' | 'overlay' | 'cutout' | 'template_replace'
 type TemplateMode = 'auto' | 'overlay' | 'cutout'
 type Asset = { file: File; url: string; templateMode?: TemplateMode; libraryId?: string }
 type BatchImage = { id: string; name: string; url: string; template_index: number; template_name: string; product_index: number; product_name: string }
 type BatchSkipped = { template_index: number; template_name: string; product_index: number; product_name: string; error: string }
+type CompositionStatus = {
+  status: string; done: number; total: number; images?: BatchImage[]; skipped?: BatchSkipped[]
+  current_template_index?: number; template_count?: number; current_template_name?: string
+  previews?: TemplatePreview[]; phase?: 'previews' | 'waiting_upload' | 'composing'
+  download_url: string; error?: string | null; mode?: Mode; size?: string; upload_complete?: boolean
+}
 type LightboxImage = { url: string; name: string; kind?: 'result' | 'template' }
 type TemplateRecord = { id: string; name: string; url: string; thumb_url?: string; source?: string; created_at?: string; size?: number }
 type SlotRect = { x: number; y: number; w: number; h: number }
@@ -577,6 +586,14 @@ function App() {
   const [cancelling, setCancelling] = useState(false)
   const [taskCancelled, setTaskCancelled] = useState(false)
   const activeTaskRef = useRef<CompositionTask | null>(null)
+  const taskPollRef = useRef<AbortController | null>(null)
+  const [recentTask, setRecentTask] = useState(loadRecentComposition)
+  const [connectionNotice, setConnectionNotice] = useState('')
+  const [uploadRecoveryNotice, setUploadRecoveryNotice] = useState('')
+  const [exportState, setExportState] = useState<ExportState | null>(null)
+  const [exportConnection, setExportConnection] = useState('')
+  const exportRef = useRef<RecentExport | null>(loadRecentExport())
+  const exportPollRef = useRef<AbortController | null>(null)
   const [error, setError] = useState('')
   const [lastMode, setLastMode] = useState<Mode | null>(null)
   const [lastSize, setLastSize] = useState<string | null>(null)
@@ -663,6 +680,9 @@ function App() {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      taskPollRef.current?.abort()
+      exportPollRef.current?.abort()
+      activeTaskRef.current?.dispose()
       productSelection.clear()
       productsRef.current.forEach(releaseAsset)
       templateRef.current.forEach(releaseAsset)
@@ -687,6 +707,8 @@ function App() {
     setLightbox(null)
     setLastSize(null)
     setResultSavedName(null)
+    setExportState(null)
+    setExportConnection('')
   }
   const appendProducts = async (files: File[]) => {
     if (loading || !files.length) return
@@ -872,6 +894,112 @@ function App() {
     activeTaskRef.current.cancel()
   }
 
+  const followComposition = async (saved: RecentComposition, controller: AbortController, recovering = false) => {
+    const signal = controller.signal
+    if (recovering) {
+      // Idempotent: if the final upload acknowledgement was lost, finish it;
+      // never infer that missing browser files were successfully transferred.
+      const reconnected = await followTask(() => fetch(`/api/batches/${saved.id}/reconnect`, {
+        method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      }).then(response => taskResponse<{ ready_to_start: boolean }>(response)), () => true, () => {}, setConnectionNotice, signal)
+      if (reconnected.ready_to_start) await followTask(() => fetch(`/api/batches/${saved.id}/start`, {
+        method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      }).then(taskResponse), () => true, () => {}, setConnectionNotice, signal)
+    }
+    const status = await followTask<CompositionStatus>(async () => {
+      const response = await fetch(`/api/batches/${saved.id}/status?summary=true`, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) })
+      const next = await taskResponse<CompositionStatus>(response)
+      if (!['uploading', 'queued', 'processing', 'cancelling', 'cancelled', 'done', 'failed'].includes(next.status)) throw new TaskRequestError(502, '任务状态异常')
+      return next
+    }, next => ['done', 'failed', 'cancelled'].includes(next.status), next => {
+      setBatchProgress({ done: next.done, total: next.total, status: next.status, templateIndex: next.current_template_index,
+        templateCount: next.template_count, templateName: next.current_template_name, phase: next.phase })
+      if (next.previews) setTemplatePreviews(next.previews)
+      if (recovering) {
+        const incomplete = next.upload_complete === false && !['done', 'failed', 'cancelled'].includes(next.status)
+        setUploadRecoveryNotice(incomplete ? '上次上传尚未完成。若原上传页面仍打开，请等待它继续；若已关闭，可取消任务保留已完成图片，再重新选择素材上传。' : '')
+        setSubmissionProgress(incomplete ? { stage: 'uploading', loaded: 0, total: null } : null)
+      }
+    }, setConnectionNotice, signal)
+    const images = status.images || []
+    const completedTask = { ...saved, finished: true }
+    saveRecentComposition(completedTask)
+    setRecentTask(completedTask)
+    setResultBatchId(saved.id)
+    setLastMode(status.mode || saved.mode)
+    setLastSize(status.size || saved.size)
+    setBatchSkipped(status.skipped || [])
+    const batch = status.total > 1
+    if (batch) {
+      setBatchImages(images)
+      setSelectedBatchIds(images.map(image => image.id))
+      setBatchDownloadUrl(status.download_url || null)
+    } else if (images.length) {
+      // The original URL is already a protected, full-quality JPEG. No extra
+      // fetch/blob copy is necessary to restore the preview after a refresh.
+      setResultUrl(images[0].url)
+      setSingleResult(images[0])
+    }
+    if (status.status === 'cancelled') {
+      setTaskCancelled(true)
+      setError(activeTaskRef.current?.uploadFailure || '')
+      setResultNotice(images.length ? `任务已停止，已保留完成的 ${images.length} 张图片，可以重新选择图片合成。` : '任务已停止，可以重新选择图片合成。')
+    } else if (status.status === 'failed' || !images.length) {
+      setError(status.error || '没有图片合成成功，请检查模板与商品图')
+      if (images.length) setResultNotice(`已保留完成的 ${images.length} 张图片，可以查看和下载。`)
+    } else if (recovering) setResultNotice(`已恢复上次合成的 ${images.length} 张图片。`)
+  }
+
+  const finishFollowing = (controller: AbortController) => {
+    if (!mountedRef.current || taskPollRef.current !== controller) return
+    activeTaskRef.current?.dispose()
+    activeTaskRef.current = null
+    taskPollRef.current = null
+    setCancelling(false)
+    setSubmissionProgress(null)
+    setBatchProgress(null)
+    setConnectionNotice('')
+    setUploadRecoveryNotice('')
+    setLoading(false)
+  }
+
+  const recoveryError = (cause: unknown, saved?: RecentComposition) => {
+    if (cause instanceof TaskRequestError && [404, 410].includes(cause.status) && saved) {
+      forgetRecentComposition(saved.id)
+      setRecentTask(null)
+      setError('上次任务已过期，或当前浏览器已无法访问该任务。')
+    } else setError(cause instanceof Error ? cause.message : '读取任务失败，可点击恢复上次合成重试')
+  }
+
+  const restoreComposition = async (saved: RecentComposition) => {
+    if (activeTaskRef.current) return
+    resetResult()
+    setLoading(true)
+    setError('')
+    setMode(saved.mode)
+    setBatchProgress({ done: 0, total: saved.total, status: 'queued' })
+    const controller = new AbortController()
+    taskPollRef.current = controller
+    const task = new CompositionTask(message => {
+      if (activeTaskRef.current === task) { setError(message); setCancelling(false) }
+    }, { batch_id: saved.id, total: saved.total, status_url: `/api/batches/${saved.id}/status` })
+    activeTaskRef.current = task
+    try { await followComposition(saved, controller, true) }
+    catch (cause) { if (!controller.signal.aborted && mountedRef.current) recoveryError(cause, saved) }
+    finally { finishFollowing(controller) }
+  }
+
+  useEffect(() => {
+    // The timeout makes StrictMode's mount/unmount probe side-effect free.
+    const timer = window.setTimeout(() => {
+      const saved = autoRestoreComposition()
+      if (saved && !activeTaskRef.current) void restoreComposition(saved)
+      const pending = loadRecentExport()
+      if (pending) void runExport(pending)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [])
+
   const templateOnly = mode === 'template_replace'
   const usableProducts = useMemo(() => products.filter(isCompositionImage), [products])
   const invalidTemplate = templateAssets.some(asset => !isCompositionImage(asset))
@@ -884,12 +1012,14 @@ function App() {
   if (templateOnly) composeLabel = outputCount ? `生成 ${outputCount} 张空白模板` : '生成空白模板'
   const compose = async () => {
     if (blockedReason) return
-    const isBatch = outputCount > 1
     resetResult()
     setLoading(true)
     setCancelling(false)
     setError('')
     setSubmissionProgress({ stage: 'uploading', loaded: 0, total: null })
+    const controller = new AbortController()
+    taskPollRef.current = controller
+    let saved: RecentComposition | undefined
     try {
       const body = new FormData()
       if (!templateOnly) usableProducts.forEach((asset) => body.append('products', asset.file))
@@ -908,73 +1038,15 @@ function App() {
       const task = new CompositionTask((message) => { if (activeTaskRef.current !== task) return; setError(message); setCancelling(false) })
       activeTaskRef.current = task
       const payload = await task.beginProgressive(body, setSubmissionProgress)
+      if (controller.signal.aborted || !mountedRef.current) { task.dispose(); return }
+      saved = { id: payload.batch_id, total: payload.total, mode, size }
+      if (payload.total > 0) { saveRecentComposition(saved); setRecentTask(saved) }
       setBatchProgress({ done: 0, total: payload.total, status: 'uploading' })
-      let statusFailures = 0
-      type StatusPayload = {
-        status: string; done: number; total: number; images: BatchImage[]; skipped?: BatchSkipped[]
-        current_template_index?: number; template_count?: number; current_template_name?: string
-        previews?: TemplatePreview[]; phase?: 'previews' | 'waiting_upload' | 'composing'
-        download_url: string; error?: string | null
-      }
-      for (;;) {
-        let status: StatusPayload
-        try {
-          const statusResponse = await fetch(`${payload.status_url}?summary=true`, { signal: AbortSignal.timeout(15_000) })
-          if (!statusResponse.ok) throw new Error('批次状态读取失败')
-          status = await statusResponse.json() as StatusPayload
-        } catch {
-          statusFailures += 1
-          if (statusFailures > 6) throw new Error('批次状态读取失败，请检查网络后重试')
-          await new Promise((resolve) => setTimeout(resolve, 1500))
-          continue
-        }
-        statusFailures = 0
-        if (!['uploading', 'queued', 'processing', 'cancelling', 'cancelled', 'done', 'failed'].includes(status.status)) throw new Error('服务器返回的任务状态不正确，请重试')
-        setBatchProgress({ done: status.done, total: status.total, status: status.status, templateIndex: status.current_template_index, templateCount: status.template_count, templateName: status.current_template_name, phase: status.phase })
-        if (status.previews) setTemplatePreviews(status.previews)
-        if (status.status === 'done' || status.status === 'failed' || status.status === 'cancelled') {
-          const images = status.images || []
-          setResultBatchId(payload.batch_id)
-          setLastMode(mode)
-          setLastSize(size)
-          setBatchSkipped(status.skipped || [])
-          if (isBatch) {
-            setBatchImages(images)
-            setSelectedBatchIds(images.map((image) => image.id))
-            setBatchDownloadUrl(status.download_url || null)
-          }
-          if (status.status === 'cancelled') {
-            setTaskCancelled(true)
-            setError(task.uploadFailure || '')
-            setResultNotice(images.length ? `任务已停止，已保留完成的 ${images.length} 张图片，可以重新选择图片合成。` : '任务已停止，可以重新选择图片合成。')
-            if (!images.length) break
-          }
-          if (status.status === 'failed' || !images.length) throw new Error(status.error || '没有图片合成成功，请检查模板与商品图')
-          if (!isBatch) {
-            try {
-              const imageResponse = await fetch(images[0].url)
-              if (!imageResponse.ok) throw new Error('图片读取失败')
-              const blob = await imageResponse.blob()
-              setResultUrl(URL.createObjectURL(blob))
-              setSingleResult(images[0])
-            } catch {
-              throw new Error('合成已完成，但结果图片读取失败，请重试')
-            }
-          }
-          break
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1500))
-      }
+      await followComposition(saved, controller)
     } catch (cause) {
-      activeTaskRef.current?.cancel()
-      setError(cause instanceof Error ? cause.message : '合成失败，请重试')
+      if (!controller.signal.aborted && mountedRef.current) recoveryError(cause, saved)
     } finally {
-      activeTaskRef.current?.dispose()
-      activeTaskRef.current = null
-      setCancelling(false)
-      setSubmissionProgress(null)
-      setBatchProgress(null)
-      setLoading(false)
+      finishFollowing(controller)
     }
   }
 
@@ -1020,25 +1092,71 @@ function App() {
     }
   }
 
-  const downloadResults = async (url: string, name: string, ids?: string[]) => {
-    if (resultAction) return
+  const startZipDownload = (state: ExportState) => {
+    if (!state.url || !/^\/api\/batches\/[a-f0-9]{12}\/downloads\/[a-f0-9]{32}$/.test(state.url)) return
+    const link = document.createElement('a')
+    link.href = state.url
+    link.download = state.filename || 'food-composites.zip'
+    link.click()
+  }
+
+  const runExport = async (job: RecentExport, retry = false) => {
+    if (exportPollRef.current) return
+    if (retry) job = { ...job, retryOf: job.attempt || job.ticket, attempt: crypto.randomUUID().replace(/-/g, '') }
+    const controller = new AbortController()
+    exportPollRef.current = controller
+    exportRef.current = job
+    saveRecentExport(job)
     setResultAction('zip')
     setResultNotice('')
-    try {
-      const response = await fetch(url, { method: 'POST', ...(ids ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }) } : {}) })
-      await checkArchiveResponse(response, '打包下载失败，请重试')
-      const payload = await response.json() as { items: ArchiveEntry[]; url: string; filename?: string }
-      updateArchiveRecords(payload.items)
-      const link = document.createElement('a')
-      link.href = payload.url
-      link.download = payload.filename || name
-      link.click()
-      setResultNotice('已存入合成记录')
-    } catch (cause) {
-      setResultNotice(cause instanceof Error ? cause.message : '打包下载失败，请重试')
-    } finally {
-      setResultAction('')
+    setExportConnection('')
+    setExportState({ stage: 'queued', done: 0, total: job.ids?.length || 0, bytes_done: 0, bytes_total: 0 })
+    const signal = controller.signal
+    const acceptAttempt = (state: ExportState) => {
+      if (state.attempt && /^[a-f0-9]{32}$/.test(state.attempt) && (state.attempt !== job.attempt || job.retryOf)) {
+        job = { ...job, attempt: state.attempt, retryOf: undefined }
+        exportRef.current = job
+        saveRecentExport(job)
+      }
     }
+    try {
+      // Both the download and each explicit retry have stable IDs. Replaying
+      // a lost response never launches another ZIP/OSS attempt.
+      await followTask(() => fetch(`/api/batches/${job.batch}/exports`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: job.ticket, ids: job.ids,
+          retry: !!job.retryOf, attempt: job.attempt || job.ticket, retry_of: job.retryOf }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      }).then(response => taskResponse<ExportState>(response)), () => true, acceptAttempt, setExportConnection, signal)
+      const ready = await followTask<ExportState>(async () => {
+        const value = await taskResponse<ExportState>(await fetch(`/api/batches/${job.batch}/exports/${job.ticket}`, {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+        }))
+        if (!['queued', 'preparing', 'packing', 'archiving', 'ready', 'failed'].includes(value.stage)) throw new TaskRequestError(502, '导出状态异常')
+        return value
+      }, state => ['ready', 'failed'].includes(state.stage), state => { acceptAttempt(state); setExportState(state) }, setExportConnection, signal)
+      if (ready.stage === 'ready') {
+        updateArchiveRecords(ready.items || [])
+        forgetRecentExport(job.ticket)
+        startZipDownload(ready)
+        setResultNotice('已存入合成记录，已请求浏览器开始下载。')
+      }
+    } catch (cause) {
+      if (!signal.aborted && mountedRef.current) {
+        setExportState({ stage: 'failed', done: 0, total: 0, bytes_done: 0, bytes_total: 0,
+          error: cause instanceof Error ? cause.message : '导出未完成，请重试' })
+        if (cause instanceof TaskRequestError && [404, 410].includes(cause.status)) forgetRecentExport(job.ticket)
+      }
+    } finally {
+      if (mountedRef.current && exportPollRef.current === controller) {
+        exportPollRef.current = null
+        setResultAction('')
+      }
+    }
+  }
+
+  const downloadResults = (_url: string, _name: string, ids?: string[]) => {
+    if (resultAction || !resultBatchId) return
+    void runExport({ batch: resultBatchId, ticket: crypto.randomUUID().replace(/-/g, ''), ...(ids ? { ids } : {}) })
   }
 
   const trashResult = async (image: BatchImage) => {
@@ -1174,6 +1292,8 @@ function App() {
               <div className="composition-live-stage">
                 <TemplatePreviewCarousel images={templatePreviews} templateCount={batchProgress?.templateCount || templateAssets.length} onPreview={image => setLightbox({ url: image.url, name: `模板 ${image.template_index} · ${image.template_name} · 商品 ${image.product_index} · 合成预览` })} />
                 <ProcessingProgress submission={submissionProgress} batch={batchProgress} templateOnly={mode === 'template_replace'} cancelling={cancelling || batchProgress?.status === 'cancelling'} onCancel={cancelComposition} />
+                {connectionNotice && <p className="task-recovery-notice" role="status">{connectionNotice}</p>}
+                {uploadRecoveryNotice && <p className="task-recovery-notice" role="status">{uploadRecoveryNotice}</p>}
               </div>
             ) : resultUrl ? (
               <button className="result-preview-button" type="button" onClick={() => setLightbox({ url: resultUrl, name: singleResult?.name || '合成海报.jpg' })} aria-label="点击放大查看合成海报">
@@ -1249,6 +1369,9 @@ function App() {
           ) : (
               <div className="preview-footnote"><span>TIP</span> {mode === 'cutout' ? '主体抠图会识别绿色占位区，只替换该区域，商品原图按比例高清嵌入。' : mode === 'overlay' ? '模板叠加优先使用 PNG 原生透明层；没有透明层时才识别边缘连通底色。商品图按比例铺满，不拉伸变形。' : mode === 'template_replace' ? '模板替换无需商品素材：只清除模板里的商品图片区，输出绿色占位模板。自动识别不准时用“手动框选商品区”精确选区，系统仅清除框内区域，框外保持原样。' : '智能判断会分别识别每张模板，自动选择主体抠图或模板叠加；识别不理想时可在模板列表中指定方式。'}</div>
           )}
+          {exportState && <ExportProgress state={exportState} connection={exportConnection}
+            onRetry={() => { if (exportRef.current) void runExport(exportRef.current, true) }} onDownload={() => startZipDownload(exportState)} />}
+          {!loading && !resultAction && recentTask && <button className="toolbar-button recover-task-button" onClick={() => void restoreComposition(recentTask)}>恢复上次合成</button>}
           {resultNotice && <p className="archive-result-notice" role="status">{resultNotice}</p>}
         </section>
       </section>

@@ -4,7 +4,7 @@
 
 1. 使用 Python 3.11+ 和 Node 22 运行 `npm ci --prefix web`、`npm test --prefix web`、`npm run build --prefix web`、`python -m unittest discover -s tests -q`。
 2. 记录 Git commit 和 `web/dist/index.html` 中的 JS 文件名，保留前一个版本的代码、首页和哈希静态资源。不要提交 OSS 凭证或 runtime 数据。
-3. 在服务器确认 `picture-workflow.service` 没有运行中的批次；重启会把未完成批次标为失败。保留 `runtime`、OSS 配置和服务环境。
+3. 在服务器确认 `picture-workflow.service` 没有运行中的批次，也没有 `runtime/batches/*/exports/*.json` 中处于 queued/preparing/packing/archiving 的导出任务；重启会把未完成批次标为失败。未完成导出在重启后可重试，无需重新合成。保留 `runtime`、OSS 配置和服务环境。
 4. 当前部署使用单个 Uvicorn 主进程和有界计算进程池，不能直接增加 Uvicorn workers；缓存和限额目前是进程内的。
 
 ## 发布检查

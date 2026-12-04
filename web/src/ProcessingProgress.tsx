@@ -61,6 +61,7 @@ export function ProcessingProgress({ submission, batch, templateOnly, cancelling
       </>}
       {stage === 'composing' && batch?.phase !== 'previews' && batch?.templateIndex && <span>正在处理第 {batch.templateIndex} / {batch.templateCount} 个模板：{batch.templateName}</span>}
       <span>{hint}</span>
+      {submission?.message && <span>{submission.message}</span>}
       {onCancel && <button className="toolbar-button cancel-task-button" type="button" disabled={cancelling} onClick={onCancel}>{cancelling ? '正在取消…' : '取消任务'}</button>}
     </div>
   )

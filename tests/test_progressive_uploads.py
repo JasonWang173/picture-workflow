@@ -324,4 +324,7 @@ class ProgressiveUploadTest(unittest.TestCase):
             self.assertEqual(self.client.post(url, json=plan).status_code, 413)
         self.assertEqual(self.client.post(url, json={**plan, 'templates': [{**image, 'mode': 'bad'}]}).status_code, 400)
         self.assertEqual(self.client.post(url, json=plan).status_code, 200)
-        self.assertEqual(self.client.post(url, json=plan).status_code, 409)
+        # Replaying an identical plan recovers a lost response; changing any
+        # input remains forbidden once the immutable plan has been committed.
+        self.assertEqual(self.client.post(url, json=plan).status_code, 200)
+        self.assertEqual(self.client.post(url, json={**plan, 'mode': 'overlay'}).status_code, 409)

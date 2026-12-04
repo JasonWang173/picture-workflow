@@ -1,7 +1,14 @@
+import { taskDelay } from './taskRecovery'
+
 export type SubmissionProgress = {
   stage: 'uploading' | 'preparing'
   loaded: number
   total: number | null
+  message?: string
+}
+
+class UploadRequestError extends Error {
+  constructor(message: string, public status = 0) { super(message) }
 }
 
 export type BatchSubmission = { batch_id: string; total: number; status_url: string }
@@ -35,7 +42,7 @@ export function uploadCompositionFile(url: string, file: Blob, onBytes: (loaded:
       if (settled) return
       settled = true
       signal.removeEventListener('abort', abort)
-      if (error) reject(new Error(error))
+      if (error) reject(new UploadRequestError(error, request.status))
       else { onBytes(file.size); resolve() }
     }
     const abort = () => { request.abort(); finish('上传已取消') }
@@ -121,10 +128,11 @@ export class CompositionTask {
   private batch: BatchSubmission | null = null
   private cancelPending: Promise<void> | null = null
   private disposed = false
+  private uploadMessage = ''
   uploadFailure: string | null = null
   cancellationRequested = false
 
-  constructor(private onCancelError: (message: string) => void) {}
+  constructor(private onCancelError: (message: string) => void, batch: BatchSubmission | null = null) { this.batch = batch }
 
   async beginProgressive(body: FormData, onProgress: (progress: SubmissionProgress | null) => void): Promise<BatchSubmission> {
     const response = await fetch('/api/batches/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) })
@@ -163,31 +171,87 @@ export class CompositionTask {
   }
 
   private async post(action: string, data?: unknown) {
-    const response = await fetch(`/api/batches/${this.batch!.batch_id}/${action}`, {
-      method: 'POST', signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(30_000)]),
-      ...(data === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
-    })
-    const payload = await response.json().catch(() => null)
-    if (!response.ok) throw new Error(typeof payload?.detail === 'string' ? payload.detail : `任务请求失败（HTTP ${response.status}）`)
-    return payload
+    for (;;) {
+      try {
+        const response = await fetch(`/api/batches/${this.batch!.batch_id}/${action}`, {
+          method: 'POST', signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(30_000)]),
+          ...(data === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
+        })
+        const payload = await response.json().catch(() => null)
+        if (!response.ok) throw new UploadRequestError(typeof payload?.detail === 'string' ? payload.detail : `任务请求失败（HTTP ${response.status}）`, response.status)
+        if (!payload || typeof payload !== 'object') throw new UploadRequestError('任务响应不完整，正在重连', 502)
+        return payload
+      } catch (error) {
+        // An identical upload plan is idempotent. A different plan is rejected.
+        if (!this.retryable(error) || (error instanceof UploadRequestError && error.status === 409)) throw error
+        await taskDelay(3000, this.upload.signal)
+        if (action === 'start' || action === 'upload-complete') {
+          try {
+            const response = await fetch(`${this.batch!.status_url}?summary=true`, {
+              signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(15000)]),
+            })
+            if (response.ok) {
+              const state = await response.json()
+              if ((action === 'start' && state.started) || (action === 'upload-complete' && state.upload_complete)) return state
+            }
+          } catch { this.upload.signal.throwIfAborted() }
+        }
+      }
+    }
+  }
+
+  private retryable(error: unknown) {
+    if (this.upload.signal.aborted || this.disposed) return false
+    return !(error instanceof UploadRequestError) || error.status === 0 || [408, 409, 429].includes(error.status) || (error.status >= 500 && error.status !== 507)
   }
 
   private async transferFiles(products: File[], templates: File[], onProgress: (progress: SubmissionProgress | null) => void) {
     const total = [...products, ...templates].reduce((sum, file) => sum + file.size, 0)
     const bytes = new Map<string, number>()
-    const report = (progress: SubmissionProgress | null) => { if (!this.disposed && !this.cancellationRequested) onProgress(progress) }
-    const send = (kind: string, group: UploadGroup) => {
-      const first = group[0]
-      const endpoint = group.length === 1 ? `files/${kind}/${first.index}`
-        : `file-groups/${kind}?indices=${group.map(item => item.index).join(',')}`
-      // Blob concatenation keeps the original byte streams; no decoding,
-      // image recompression or whole-batch ArrayBuffer is needed.
-      const body = group.length === 1 ? first.file : new Blob(group.map(item => item.file))
-      return uploadCompositionFile(`/api/batches/${this.batch!.batch_id}/${endpoint}`, body,
-        loaded => {
-          bytes.set(`${kind}/${first.index}`, loaded)
-          report({ stage: 'uploading', loaded: [...bytes.values()].reduce((sum, count) => sum + count, 0), total })
-        }, this.upload.signal)
+    const report = (progress: SubmissionProgress | null) => { if (!this.disposed && !this.cancellationRequested) onProgress(progress && this.uploadMessage ? { ...progress, message: this.uploadMessage } : progress) }
+    const send = async (kind: string, original: UploadGroup) => {
+      let group = original
+      let completedBytes = 0
+      const key = `${kind}/${original[0].index}`
+      const count = (loaded: number) => {
+        bytes.set(key, completedBytes + loaded)
+        report({ stage: 'uploading', loaded: [...bytes.values()].reduce((sum, value) => sum + value, 0), total })
+      }
+      for (;;) {
+        const first = group[0]
+        const endpoint = group.length === 1 ? `files/${kind}/${first.index}`
+          : `file-groups/${kind}?indices=${group.map(item => item.index).join(',')}`
+        // Blob concatenation keeps the original byte streams; no decoding,
+        // image recompression or whole-batch ArrayBuffer is needed.
+        const body = group.length === 1 ? first.file : new Blob(group.map(item => item.file))
+        try {
+          await uploadCompositionFile(`/api/batches/${this.batch!.batch_id}/${endpoint}`, body, count, this.upload.signal)
+          this.uploadMessage = ''
+          return
+        } catch (error) {
+          if (!this.retryable(error)) throw error
+          this.uploadMessage = '上传连接中断，正在自动重试；已收到的图片不会重复上传'
+          count(0)
+          for (;;) {
+            await taskDelay(3000, this.upload.signal)
+            try {
+              const response = await fetch(`/api/batches/${this.batch!.batch_id}/uploads`, { signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(15000)]) })
+              if (!response.ok) throw new UploadRequestError('上传任务已结束或暂时不可用', response.status)
+              const received = await response.json() as Record<string, number[]>
+              if (!Array.isArray(received[kind])) throw new Error('上传状态不完整')
+              // Filter within the original immutable positions, never renumber or overwrite.
+              group = original.filter(item => !received[kind].includes(item.index))
+              completedBytes = original.filter(item => received[kind].includes(item.index)).reduce((sum, item) => sum + item.file.size, 0)
+              count(0)
+              break
+            } catch (error) {
+              if (!this.retryable(error) || (error instanceof UploadRequestError && error.status === 409)) throw error
+            }
+          }
+          this.uploadMessage = ''
+          if (!group.length) return
+        }
+      }
     }
     report({ stage: 'uploading', loaded: 0, total })
     if (products.length) await send('products', [{ index: 1, file: products[0] }])
