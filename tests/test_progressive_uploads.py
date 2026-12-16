@@ -137,6 +137,27 @@ class ProgressiveUploadTest(unittest.TestCase):
         self.assertFalse((directory / 'work').exists())
         self.assertFalse(list((directory / 'incoming').iterdir()))
 
+    def test_stop_after_first_preview_does_not_block_remaining_uploads(self):
+        task = self.plan()
+        base = f"/api/batches/{task['batch_id']}"
+        self.upload(task, 'templates', 1)
+        self.upload(task, 'products', 1)
+        self.start(task)
+        self.wait_for(task, lambda s: s.get('done') == 1)
+        self.assertEqual(self.client.post(base + '/templates/2/stop').status_code, 409)
+        self.assertEqual(self.client.post(base + '/templates/1/stop').status_code, 200)
+        for i in (2, 3):
+            self.assertEqual(self.upload(task, 'templates', i).status_code, 200)
+        self.wait_for(task, lambda s: s.get('current_template_index') == 2)
+        for i in (2, 3):
+            self.assertEqual(self.upload(task, 'products', i).status_code, 200)
+        self.assertEqual(self.client.post(base + '/upload-complete').status_code, 200)
+        final = self.wait_for(task, lambda s: s['status'] == 'done')
+        self.assertEqual(final['done'] + final['stopped_count'], final['total'])
+        self.assertEqual(final['stopped_templates'], [1])
+        self.assertEqual([(im['template_index'], im['product_index']) for im in final['images']],
+                         [(1, 1), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)])
+
     def test_group_stream_publishes_complete_inputs_before_request_finishes(self):
         task = self.plan(template_count=1)
         directory = self.root / task['batch_id']

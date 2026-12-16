@@ -3,6 +3,10 @@ import type { SubmissionProgress } from './compositionRequest'
 export type BatchProgress = {
   done: number
   total: number
+  batchId?: string
+  templateDone?: number[]
+  stoppedTemplates?: number[]
+  stoppedCount?: number
   status?: string
   templateIndex?: number
   templateCount?: number
@@ -19,6 +23,9 @@ function bytes(value: number) {
 }
 
 export function ProcessingProgress({ submission, batch, templateOnly, cancelling = false, onCancel }: { submission: SubmissionProgress | null; batch: BatchProgress | null; templateOnly: boolean; cancelling?: boolean; onCancel?: () => void }) {
+  // Only the render target changes. Never count skipped work as completed,
+  // or reduce the upload byte total shared by all templates.
+  if (batch?.stoppedCount) batch = { ...batch, total: batch.total - batch.stoppedCount }
   const stage = progressStage(submission)
   const current = stage === 'uploading' ? 0 : stage === 'preparing' ? 1 : 2
   const percentage = stage === 'uploading' && submission?.total
@@ -60,6 +67,7 @@ export function ProcessingProgress({ submission, batch, templateOnly, cancelling
         <span>合成总进度 {batch.done} / {batch.total} 张</span>
       </>}
       {stage === 'composing' && batch?.phase !== 'previews' && batch?.templateIndex && <span>正在处理第 {batch.templateIndex} / {batch.templateCount} 个模板：{batch.templateName}</span>}
+      {!!batch?.stoppedCount && <span className="template-stop-status">已停止 {batch.stoppedTemplates?.length} 个模板，跳过 {batch.stoppedCount} 张，已完成的图片会保留</span>}
       <span>{hint}</span>
       {submission?.message && <span>{submission.message}</span>}
       {onCancel && <button className="toolbar-button cancel-task-button" type="button" disabled={cancelling} onClick={onCancel}>{cancelling ? '正在取消…' : '取消任务'}</button>}

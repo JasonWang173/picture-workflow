@@ -2,6 +2,7 @@ import { ChangeEvent, DragEvent, Fragment, KeyboardEvent, useEffect, useMemo, us
 import { CompositionTask, type SubmissionProgress } from './compositionRequest'
 import { ProcessingProgress, type BatchProgress } from './ProcessingProgress'
 import { TemplatePreviewCarousel, type TemplatePreview } from './TemplatePreviewCarousel'
+import { TemplateStop } from './TemplateStop'
 import { IdleHistoryWall } from './IdleHistoryWall'
 import { ProductSelection } from './productSelection'
 import { CompositionArchive } from './CompositionArchive'
@@ -22,11 +23,12 @@ type BatchImage = { id: string; name: string; url: string; template_index: numbe
 type BatchSkipped = { template_index: number; template_name: string; product_index: number; product_name: string; error: string }
 type CompositionStatus = {
   status: string; done: number; total: number; images?: BatchImage[]; skipped?: BatchSkipped[]
+  template_done?: number[]; stopped_templates?: number[]; stopped_count?: number
   current_template_index?: number; template_count?: number; current_template_name?: string
   previews?: TemplatePreview[]; phase?: 'previews' | 'waiting_upload' | 'composing'
   download_url: string; error?: string | null; mode?: Mode; size?: string; upload_complete?: boolean
 }
-type LightboxImage = { url: string; name: string; kind?: 'result' | 'template' }
+type LightboxImage = { url: string; name: string; kind?: 'result' | 'template'; liveTemplate?: number }
 type TemplateRecord = { id: string; name: string; url: string; thumb_url?: string; source?: string; created_at?: string; size?: number }
 type SlotRect = { x: number; y: number; w: number; h: number }
 
@@ -913,6 +915,7 @@ function App() {
       return next
     }, next => ['done', 'failed', 'cancelled'].includes(next.status), next => {
       setBatchProgress({ done: next.done, total: next.total, status: next.status, templateIndex: next.current_template_index,
+        batchId: saved.id, templateDone: next.template_done, stoppedTemplates: next.stopped_templates, stoppedCount: next.stopped_count,
         templateCount: next.template_count, templateName: next.current_template_name, phase: next.phase })
       if (next.previews) setTemplatePreviews(next.previews)
       if (recovering) {
@@ -947,6 +950,8 @@ function App() {
     } else if (status.status === 'failed' || !images.length) {
       setError(status.error || '没有图片合成成功，请检查模板与商品图')
       if (images.length) setResultNotice(`已保留完成的 ${images.length} 张图片，可以查看和下载。`)
+    } else if (status.stopped_count) {
+      setResultNotice(`已停止 ${status.stopped_templates?.length} 个模板，跳过 ${status.stopped_count} 张。已保留 ${images.length} 张成品。`)
     } else if (recovering) setResultNotice(`已恢复上次合成的 ${images.length} 张图片。`)
   }
 
@@ -1290,7 +1295,9 @@ function App() {
           <div className={`preview-stage ${loading && templatePreviews.length ? 'has-live-previews' : ''} ${!loading && !resultUrl && !hasBatch ? 'has-idle-wall' : ''}`}>
             {loading ? (
               <div className="composition-live-stage">
-                <TemplatePreviewCarousel images={templatePreviews} templateCount={batchProgress?.templateCount || templateAssets.length} onPreview={image => setLightbox({ url: image.url, name: `模板 ${image.template_index} · ${image.template_name} · 商品 ${image.product_index} · 合成预览` })} />
+                <TemplatePreviewCarousel images={templatePreviews} templateCount={batchProgress?.templateCount || templateAssets.length}
+                  canStop={!!batchProgress?.templateDone && !cancelling}
+                  onPreview={image => setLightbox({ url: image.url, liveTemplate: image.template_index, name: `模板 ${image.template_index} · ${image.template_name} · 商品 ${image.product_index} · 合成预览` })} />
                 <ProcessingProgress submission={submissionProgress} batch={batchProgress} templateOnly={mode === 'template_replace'} cancelling={cancelling || batchProgress?.status === 'cancelling'} onCancel={cancelComposition} />
                 {connectionNotice && <p className="task-recovery-notice" role="status">{connectionNotice}</p>}
                 {uploadRecoveryNotice && <p className="task-recovery-notice" role="status">{uploadRecoveryNotice}</p>}
@@ -1405,8 +1412,10 @@ function App() {
       {lightbox && (
         <div className={`lightbox ${pickerOpen || archiveOpen ? 'is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
           <div className="lightbox-panel">
-            <div className="lightbox-bar">
+            <div className={`lightbox-bar${lightbox.liveTemplate ? ' live-template-bar' : ''}`}>
               <div><span className="section-label">{lightbox.kind === 'template' ? 'TEMPLATE PREVIEW' : 'DETAIL PREVIEW'}</span><strong>{lightbox.name}</strong></div>
+              {lightbox.liveTemplate && loading && !cancelling && batchProgress?.status === 'processing' && taskPollRef.current &&
+                <TemplateStop key={lightbox.url} batch={batchProgress} index={lightbox.liveTemplate} signal={taskPollRef.current.signal} />}
               <button className="lightbox-close" type="button" onClick={() => setLightbox(null)} aria-label="关闭放大预览"><Icon name="close" size={19} /></button>
             </div>
             <div className="lightbox-stage"><img src={lightbox.url} alt={`放大查看 ${lightbox.name}`} /></div>

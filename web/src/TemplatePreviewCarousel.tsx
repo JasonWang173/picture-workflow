@@ -101,10 +101,11 @@ function PreviewCard({ image, focusable, onPreview }: { image: TemplatePreview; 
   )
 }
 
-export function TemplatePreviewCarousel({ images, templateCount, playing = true, onPreview }: {
+export function TemplatePreviewCarousel({ images, templateCount, playing = true, canStop = false, onPreview }: {
   images: TemplatePreview[]
   templateCount: number
   playing?: boolean
+  canStop?: boolean
   onPreview: (image: TemplatePreview) => void
 }) {
   const previews = useMemo(() => orderedPreviews(images), [images])
@@ -117,7 +118,7 @@ export function TemplatePreviewCarousel({ images, templateCount, playing = true,
         <div><span className="section-label">实时预览</span><h3>各模板首张合成效果</h3></div>
         <span className="live-preview-count">{previews.length} / {templateCount} 个模板</span>
       </div>
-      <p className="live-preview-description">展示本次任务的首张合成成品，可点击放大查看。</p>
+      <p className="live-preview-description">{canStop ? '点击放大查看，可单独停止该模板的后续合成。' : '展示本次任务的首张合成成品，可点击放大查看。'}</p>
       <div className="live-preview-viewport">
         {moving ? <MovingPreviews images={previews} onPreview={onPreview} /> : <div className="live-preview-track">
           {previews.slice(0, 5).map((image, index) => <PreviewCard key={image.id} image={image} focusable={index === 0} onPreview={onPreview} />)}

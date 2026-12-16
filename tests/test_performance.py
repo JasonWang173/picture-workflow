@@ -1,3 +1,4 @@
+import io
 import tempfile
 import threading
 import time
@@ -10,6 +11,69 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image, ImageDraw
 from food_compositor import core, execution
+
+
+class EncodingReuseTest(unittest.TestCase):
+    def test_reject_invalid_output_before_writing_jpg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'product.png'
+            template = Path(directory) / 'overlay.png'
+            output = Path(directory) / 'result.jpg'
+            canvas = Image.new('RGB', (128, 72), 'red')
+            canvas.save(source)
+            Image.new('RGBA', canvas.size, (0, 0, 0, 0)).save(template)
+            valid = core._encode_jpeg(canvas, 80)
+            cases = [
+                (canvas, b'\xff\xd8' + bytes(299_996) + b'\xff\xd9', '300,000'),
+                (canvas, valid[:-2], 'JPG'),
+                (Image.new('RGB', (72, 128)), valid, '尺寸'),
+            ]
+            for image, data, message in cases:
+                with self.subTest(message=message), patch.object(core, '_jpeg_under_limit', return_value=(image, data)):
+                    with self.assertRaisesRegex(ValueError, message):
+                        core.compose(source, template, output, mode='overlay', size='128x72')
+                    self.assertFalse(output.exists())
+
+    def test_cached_tables_match_full_image_probe_for_every_quality(self):
+        image = Image.fromarray(np.random.default_rng(28).integers(0, 256, (67, 93, 3), dtype=np.uint8))
+        for quality in range(1, 101):
+            with self.subTest(quality=quality):
+                original = core._encode_jpeg(image, quality, subsampling=2)
+                with Image.open(io.BytesIO(original)) as jpeg:
+                    self.assertEqual(core._standard_jpeg_tables(quality),
+                                     (tuple(jpeg.quantization[0]), tuple(jpeg.quantization[1])))
+
+    def test_fixed_size_high_detail_outputs_match_uncached_encoding(self):
+        rng = np.random.default_rng(500)
+        for size in ((1080, 1920), (1280, 720)):
+            image = Image.fromarray(rng.integers(0, 256, (size[1], size[0], 3), dtype=np.uint8))
+            _, encoded = core._jpeg_under_limit(image, 100)
+            self.assertLess(len(encoded), 300_000)
+            with Image.open(io.BytesIO(encoded)) as jpeg:
+                self.assertEqual((jpeg.format, jpeg.size), ('JPEG', size))
+                jpeg.load()
+
+        # Compare the color-detail fallback with tables from the full input.
+        with Image.open(io.BytesIO(core._encode_jpeg(image, 67, 2))) as jpeg:
+            original_tables = jpeg.quantization
+        expected = io.BytesIO()
+        image.convert('RGB').save(expected, 'JPEG', subsampling=2, optimize=True, progressive=True,
+                                  qtables={0: original_tables[0],
+                                           1: [min(255, max(1, round(v * 2.15))) for v in original_tables[1]]})
+        self.assertEqual(core._encode_luma_priority_jpeg(image, 67, 2.15), expected.getvalue())
+
+    def test_batch_memory_estimates_reuse_only_dimensions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, b = Path(directory) / 'a.png', Path(directory) / 'b.png'
+            Image.new('RGB', (63, 104), 'red').save(a)
+            Image.new('RGB', (100, 71), 'blue').save(b)
+            cache = {}
+            expected = execution.estimate_memory(a, b, '1080x1920')
+            with patch.object(Image, 'open', wraps=Image.open) as reads:
+                for _ in range(3):
+                    self.assertEqual(execution.estimate_memory(a, b, '1080x1920', pixel_cache=cache), expected)
+                self.assertEqual(reads.call_count, 2)
+            self.assertEqual(cache, {a: 63 * 104, b: 100 * 71})
 
 
 class TemplateReuseTest(unittest.TestCase):

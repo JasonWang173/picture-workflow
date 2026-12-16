@@ -308,6 +308,12 @@ select option { background: #1c1f1c; }
 .lightbox-bar strong { display: block; max-width: min(70vw, 620px); overflow: hidden; margin-top: 5px; color: #d9d8d0; font-size: 11px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .lightbox-close { display: grid; place-items: center; width: 34px; height: 34px; flex: 0 0 34px; color: #c9cbc3; border: 1px solid #4b5148; background: transparent; }
 .lightbox-close:hover { color: #ffb291; border-color: #c96746; }
+.live-template-bar { gap: 10px; }
+.live-template-bar > div:first-child { flex: 1; min-width: 0; }
+.live-template-bar strong { max-width: 100%; }
+.template-stop { display: grid; gap: 3px; flex-shrink: 0; color: #ffb291; }
+.template-stop .toolbar-button { padding: 8px 12px; border-color: #845a40; color: #ffc397; background: #2a201b; border-radius: 6px; font-size: 12px; }
+.template-stop-status { flex-shrink: 0; color: #e8bb94; font-size: 12px; }
 .lightbox-stage { flex: 1; min-height: 0; display: grid; place-items: center; padding: 22px; overflow: hidden; background: #0d0f0d; }
 .lightbox-stage img { width: auto; height: auto; max-width: 100%; max-height: calc(100vh - 132px); display: block; object-fit: contain; box-shadow: 0 18px 55px rgba(0,0,0,.4); }
 .picker-panel { width: min(880px, 100%); height: auto; max-height: calc(100vh - 48px); }

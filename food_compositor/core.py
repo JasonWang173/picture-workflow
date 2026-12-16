@@ -55,7 +55,8 @@ def _encode_jpeg(image: Image.Image, quality: int, subsampling: int = 1) -> byte
     """Encode a progressive JPEG with a good size/detail balance."""
     check_cancelled()
     buffer = io.BytesIO()
-    image.convert("RGB").save(
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    rgb.save(
         buffer,
         format="JPEG",
         quality=max(1, min(100, int(quality))),
@@ -97,6 +98,18 @@ def _search_jpeg_quality_level(
     return (best_quality, best) if best is not None and best_quality is not None else None
 
 
+@lru_cache(maxsize=100)
+def _standard_jpeg_tables(quality: int):
+    # Pillow's standard RGB quantization tables depend on the encoder and
+    # quality, not on the picture. Only the tables are cached, never the probe.
+    probe = _encode_jpeg(Image.new("RGB", (8, 8)), quality, subsampling=2)
+    with Image.open(io.BytesIO(probe)) as decoded:
+        tables = decoded.quantization
+    if not tables or 0 not in tables or 1 not in tables:
+        return None
+    return tuple(tables[0]), tuple(tables[1])
+
+
 def _encode_luma_priority_jpeg(image: Image.Image, quality: int, chroma_scale: float) -> bytes:
     """Encode JPEG with a higher luma quality and a controlled chroma budget.
 
@@ -106,17 +119,17 @@ def _encode_luma_priority_jpeg(image: Image.Image, quality: int, chroma_scale: f
     luma table at a higher quality while scaling only the chroma table keeps
     edges/text sharper without changing dimensions or the JPG format.
     """
-    probe = _encode_jpeg(image, quality, subsampling=2)
-    with Image.open(io.BytesIO(probe)) as decoded:
-        tables = decoded.quantization
-    if not tables or 0 not in tables or 1 not in tables:
-        return probe
+    check_cancelled()
+    tables = _standard_jpeg_tables(quality)
+    if tables is None:
+        return _encode_jpeg(image, quality, subsampling=2)
     qtables = {
-        0: tables[0],
+        0: list(tables[0]),
         1: [min(255, max(1, round(value * chroma_scale))) for value in tables[1]],
     }
     buffer = io.BytesIO()
-    image.convert("RGB").save(
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    rgb.save(
         buffer,
         format="JPEG",
         qtables=qtables,
@@ -2597,8 +2610,16 @@ def compose(
     destination.parent.mkdir(parents=True, exist_ok=True)
     suffix = destination.suffix.lower()
     if suffix in {".jpg", ".jpeg"}:
-        _, encoded = _jpeg_under_limit(result, quality)
+        canvas, encoded = _jpeg_under_limit(result, quality)
         check_cancelled()
+        # Validate the fixed-canvas contract before publishing the file. No
+        # second decode or re-encode of the finished poster is needed.
+        if canvas.size != output_size:
+            raise ValueError("合成结果与所选画布尺寸不一致")
+        if len(encoded) >= MAX_JPEG_BYTES:
+            raise ValueError("合成图片必须小于 300,000 字节")
+        if not encoded.startswith(b"\xff\xd8") or not encoded.endswith(b"\xff\xd9"):
+            raise ValueError("合成图片不是完整的 JPG 文件")
         destination.write_bytes(encoded)
     else:
         result.save(destination, format="PNG", optimize=True)

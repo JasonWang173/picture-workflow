@@ -51,14 +51,19 @@ def worker_count():
     return min(automatic, requested) if requested > 0 else automatic
 
 
-def estimate_memory(product, template, size):
+def estimate_memory(product, template, size, *, pixel_cache=None):
     from PIL import Image
     def pixels(path):
         if path is None:
             return 0
+        if pixel_cache is not None and path in pixel_cache:
+            return pixel_cache[path]
         try:
             with Image.open(path) as image:
-                return image.width * image.height
+                count = image.width * image.height
+            if pixel_cache is not None:
+                pixel_cache[path] = count
+            return count
         except (OSError, ValueError, Image.DecompressionBombError):
             return 0
     try:

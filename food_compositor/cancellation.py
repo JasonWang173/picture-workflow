@@ -8,21 +8,21 @@ class CompositionCancelled(Exception):
     pass
 
 
-_marker = ContextVar('composition_cancel_marker', default=None)
+_markers = ContextVar('composition_cancel_markers', default=())
 
 
 def check_cancelled():
-    marker = _marker.get()
-    if marker is not None and marker.exists():
-        raise CompositionCancelled('任务已取消')
+    for marker in _markers.get():
+        if marker.exists():
+            raise CompositionCancelled('任务已取消')
 
 
 @contextmanager
-def cancellation_scope(marker):
-    token = _marker.set(Path(marker))
+def cancellation_scope(marker, *additional):
+    token = _markers.set(tuple(Path(path) for path in (marker, *additional)))
     try:
         check_cancelled()
         yield
         check_cancelled()
     finally:
-        _marker.reset(token)
+        _markers.reset(token)

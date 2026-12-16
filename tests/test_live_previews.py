@@ -3,6 +3,7 @@ import tempfile
 import threading
 import unittest
 from collections import Counter
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -102,7 +103,7 @@ class LivePreviewTest(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertIn('private', response.headers['Cache-Control'])
             previews.append(response.content)
-        with TestClient(server.app) as stranger:
+        with closing(TestClient(server.app)) as stranger:
             self.assertEqual(stranger.get(status['previews'][0]['url']).status_code, 404)
         self.assertEqual(self.client.get(f"/api/batches/{task['batch_id']}/previews/99").status_code, 404)
         self.release.set()
@@ -117,6 +118,124 @@ class LivePreviewTest(unittest.TestCase):
             self.assertEqual(self.client.get(original['url']).content, previews[index])
             self.assertEqual(self.client.get(finished['images'][index * 3]['url']).content, previews[index])
         self.assertFalse(list((directory / 'outputs').glob('result-*.jpg')))
+
+    def test_stop_one_upcoming_template_is_owned_idempotent_and_does_not_cancel_the_batch(self):
+        task, directory = self.prepare()
+        future = self.start(task)
+        self.assertTrue(self.remaining_started.wait(3))
+        url = f"/api/batches/{task['batch_id']}/templates/2/stop"
+        # A second browser must not run the server startup/restart hook.
+        with closing(TestClient(server.app)) as stranger:
+            self.assertEqual(stranger.post(url).status_code, 404)
+        self.assertEqual(self.client.post(url, headers={'origin': 'https://example.org'}).status_code, 403)
+        self.assertEqual(self.client.post(url.replace('/2/', '/99/')).status_code, 404)
+        for _ in range(2):
+            self.assertTrue(self.client.post(url).json()['requested'])
+        interim = self.client.get(task['status_url'] + '?summary=true').json()
+        self.assertEqual((interim['stopped_templates'], interim['stopped_count']), ([2], 2))
+        self.assertNotIn('images', interim)
+        self.assertNotIn('_result_bytes', interim)
+        self.assertFalse((directory / 'cancel.requested').exists())
+        self.release.set()
+        future.result(timeout=5)
+        status = self.client.get(task['status_url']).json()
+        self.assertEqual((status['status'], status['total'], status['done'], status['stopped_count']), ('done', 9, 7, 2))
+        self.assertEqual(status['template_done'], [3, 1, 3])
+        self.assertEqual(status['skipped'], [])
+        self.assertEqual([i['id'] for i in status['images']], [f'{i:09d}' for i in (1, 2, 3, 4, 7, 8, 9)])
+        self.assertEqual([i['name'] for i in status['images']], [f'20261202-zs-竖版-（{i}）.jpg' for i in range(1, 8)])
+        self.assertEqual([p for t, p, _ in self.calls if t == 2], [1])
+        self.assertEqual(self.client.post(url.replace('/2/', '/3/')).status_code, 409)
+        self.assertFalse((directory / 'results.jsonl').exists())
+
+    def test_stop_running_template_interrupts_only_its_workers_and_keeps_first_result(self):
+        task, _ = self.prepare(username=None)
+        other_started = threading.Event()
+        original = self.compose
+
+        def gated(product, template, output, **kwargs):
+            if template.stem == 'template-2' and product.stem != 'product-1':
+                other_started.set()
+            original(product, template, output, **kwargs)
+
+        with patch.object(server, 'compose', side_effect=gated):
+            future = self.start(task)
+            self.assertTrue(self.remaining_started.wait(3))
+            url = f"/api/batches/{task['batch_id']}/templates/1/stop"
+            self.assertEqual(self.client.post(url).status_code, 200)
+            self.assertTrue(other_started.wait(4), 'active jobs did not observe the per-template stop')
+            self.release.set()
+            future.result(timeout=5)
+        status = self.client.get(task['status_url'] + '?summary=true').json()
+        self.assertEqual(status['template_done'], [1, 3, 3])
+        self.assertEqual(status['skipped'], [])
+        self.assertEqual([int(i['id']) for i in status['images']], [1, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(self.client.get(status['previews'][0]['url']).content,
+                         self.client.get(status['images'][0]['url']).content)
+
+    def test_stopping_all_remaining_templates_preserves_ordered_account_samples(self):
+        task, directory = self.prepare()
+        future = self.start(task)
+        self.assertTrue(self.remaining_started.wait(3))
+        for index in (3, 2, 1):
+            url = f"/api/batches/{task['batch_id']}/templates/{index}/stop"
+            self.assertEqual(self.client.post(url).status_code, 200)
+        future.result(timeout=5)
+        status = self.client.get(task['status_url']).json()
+        self.assertEqual((status['status'], status['done'], status['stopped_count']), ('done', 3, 6))
+        self.assertEqual(status['stopped_templates'], [1, 2, 3])
+        self.assertEqual([int(i['id']) for i in status['images']], [1, 4, 7])
+        self.assertEqual([i['name'] for i in status['images']], [f'20261202-zs-竖版-（{i}）.jpg' for i in range(1, 4)])
+        self.assertFalse(list((directory / 'outputs').glob('result-*.jpg')))
+
+    def test_original_image_index_revalidates_owner_and_membership(self):
+        task, directory = self.prepare(products=1)
+        self.start(task).result(timeout=5)
+        status = self.client.get(task['status_url']).json()
+        url = status['images'][0]['url']
+        with patch.object(server, '_read_batch_status', wraps=server._read_batch_status) as reads:
+            response = self.client.get(url)
+            self.assertEqual(response.content, (directory / 'outputs' / status['images'][0]['name']).read_bytes())
+            conditional = {'If-None-Match': response.headers['etag']}
+            self.assertEqual(self.client.get(url, headers=conditional).status_code, 304)
+            self.assertEqual(self.client.get(status['images'][1]['url']).status_code, 200)
+            self.assertEqual(reads.call_count, 1)
+        with closing(TestClient(server.app)) as stranger:
+            self.assertEqual(stranger.get(url, headers=conditional).status_code, 404)
+        current = server._read_batch_status(directory)
+        current['images'].pop(0)
+        server._write_batch_status(directory, current)
+        self.assertEqual(self.client.get(url, headers=conditional).status_code, 404)
+
+    def test_progress_checkpoint_is_append_only_and_survives_interruption(self):
+        task, directory = self.prepare()
+        journal = server.BatchJournal(directory)
+        status = server._read_batch_status(directory)
+        status.update(status='processing', images=[{'id': '000000004'}], done=1)
+        server._write_batch_status(directory, journal.checkpoint(status))
+        first = journal.path.read_bytes()
+        status['images'].append({'id': '000000001'})
+        status['skipped'].append({'index': 2, 'error': 'bad input'})
+        status['done'] = 3
+        checkpoint = journal.checkpoint(status)
+        self.assertEqual(journal.checkpoint(status), checkpoint)
+        self.assertEqual(journal.path.read_bytes().count(first), 1)
+        # A reader between journal append and atomic status publication sees
+        # only the old checkpoint, even if a newer line has reached disk.
+        self.assertEqual(self.client.get(task['status_url']).json()['images'], [{'id': '000000004'}])
+        server._write_batch_status(directory, checkpoint)
+        with journal.path.open('ab') as stream:
+            stream.write(b'[{"id":')
+        summary = self.client.get(task['status_url'] + '?summary=true').json()
+        self.assertNotIn('images', summary)
+        self.assertNotIn('_result_bytes', summary)
+        self.assertEqual(summary['done'], 3)
+        server._fail_interrupted_batches()
+        recovered = self.client.get(task['status_url']).json()
+        self.assertEqual(recovered['status'], 'failed')
+        self.assertEqual(recovered['images'], sorted(status['images'], key=lambda row: row['id']))
+        self.assertEqual(recovered['skipped'], status['skipped'])
+        self.assertFalse(journal.path.exists())
 
     def test_cancel_preserves_completed_later_template_samples_despite_unstarted_gaps(self):
         task, _ = self.prepare()

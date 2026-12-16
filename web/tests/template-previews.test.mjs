@@ -19,6 +19,29 @@ test('one preview per template stays in template order despite out of order comp
   assert.deepEqual(orderedPreviews([preview(3), preview(1), preview(2), preview(1)]).map(image => image.template_index), [1, 2, 3])
 })
 
+test('template stop is offered only after opening the active preview, without a change to slide markup', async () => {
+  const render = canStop => renderToStaticMarkup(createElement(TemplatePreviewCarousel, {
+    images: [preview(1), preview(2), preview(3)], templateCount: 3, canStop, onPreview: () => {},
+  }))
+  assert.equal(render(true).split('</p>')[1], render(false).split('</p>')[1])
+  assert.match(render(true), /单独停止/)
+  assert.doesNotMatch(render(false), /单独停止/)
+  const result = await build({ input: fileURLToPath(new URL('../src/TemplateStop.tsx', import.meta.url)),
+    write: false, platform: 'node', external: ['react', 'react/jsx-runtime'], output: { format: 'esm' } })
+  let source = result.output.find(item => item.type === 'chunk').code
+  for (const mod of ['react', 'react/jsx-runtime']) source = source.replaceAll(JSON.stringify(mod), JSON.stringify(pathToFileURL(require.resolve(mod)).href))
+  const { TemplateStop } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+  const batch = { batchId: '123456abcdef', templateDone: [5, 1, 1], total: 15, stoppedTemplates: [2], templateIndex: 3, status: 'processing' }
+  const controls = (index, overrides = {}) => renderToStaticMarkup(createElement(TemplateStop, {
+    batch: { ...batch, ...overrides }, index, signal: new AbortController().signal,
+  }))
+  assert.match(controls(1), /已处理完/)
+  assert.match(controls(2), /已停止/)
+  assert.match(controls(3), /停止该模板/)
+  assert.doesNotMatch(controls(3, { phase: 'waiting_upload' }), /<button/)
+  assert.equal(controls(1, { templateDone: undefined }), '')
+})
+
 test('carousel loops seamlessly using a bounded window and preserves its anchor when new previews arrive', () => {
   assert.deepEqual(previewWindow([], null), [])
   assert.deepEqual(previewWindow([preview(1)], null), [preview(1)])

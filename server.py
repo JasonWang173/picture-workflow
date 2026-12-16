@@ -16,6 +16,7 @@ import logging
 import json
 import base64
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import Annotated, Optional
@@ -49,6 +50,7 @@ from food_compositor.idle_gallery import IdleGallery
 from food_compositor.gallery_metadata import GallerySources
 from food_compositor.activity import foreground_busy
 from food_compositor.export_jobs import ExportJobs
+from food_compositor.batch_progress import BatchJournal
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIST = ROOT / "web" / "dist"
@@ -481,14 +483,18 @@ def _batch_status_path(batch_dir: Path) -> Path:
     return batch_dir / "status.json"
 
 
-def _read_batch_status(batch_dir: Path) -> dict[str, object] | None:
+def _read_batch_status(batch_dir: Path, *, summary: bool = False) -> dict[str, object] | None:
     path = _batch_status_path(batch_dir)
     if not path.is_file():
         return None
     for attempt in range(6):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            return payload if isinstance(payload, dict) else None
+            if not isinstance(payload, dict):
+                return None
+            if "_result_bytes" in payload:
+                BatchJournal(batch_dir).restore(payload, summary=summary)
+            return payload
         except (OSError, json.JSONDecodeError):
             # Windows can refuse opens while another thread replaces the file.
             if attempt == 5:
@@ -523,11 +529,18 @@ def _fail_interrupted_batches() -> None:
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(payload, dict) and payload.get("status") in {"queued", "processing", "cancelling", "uploading"}:
+            if "_result_bytes" in payload:
+                payload = _read_batch_status(status_path.parent)
+                if payload is None:
+                    continue
             cancelled = (status_path.parent / "cancel.requested").exists()
             payload["status"] = "cancelled" if cancelled else "failed"
             payload["error"] = None if cancelled else "服务重启导致该批次中断，请重新上传合成"
             payload["finished_at"] = datetime.now(timezone.utc).isoformat()
+            _describe_stops(status_path.parent, payload)
             _write_batch_status(status_path.parent, payload)
+            with suppress(OSError):
+                BatchJournal(status_path.parent).path.unlink(missing_ok=True)
 
 
 
@@ -813,6 +826,49 @@ def cancel_batch(batch_id: str, request: Request) -> dict:
     return {"status": status["status"]}
 
 
+def _stop_marker(directory: Path, index: int) -> Path:
+    return directory / 'stopped' / str(index)
+
+
+def _describe_stops(directory: Path, status: dict) -> None:
+    """Keep original total and actual processed count distinct from intentional skips."""
+    counts = status.get('template_done')
+    if not counts or not (directory / 'stopped').is_dir():
+        return
+    products = status['total'] // len(counts)
+    indices = sorted(int(p.name) for p in (directory / 'stopped').iterdir()
+                     if p.name.isdecimal() and 1 <= int(p.name) <= len(counts))
+    status['stopped_templates'] = [i for i in indices if counts[i - 1] < products]
+    status['stopped_count'] = sum(products - counts[i - 1] for i in status['stopped_templates'])
+
+
+@app.post('/api/batches/{batch_id}/templates/{template_index}/stop')
+def stop_batch_template(batch_id: str, template_index: int, request: Request) -> dict:
+    check_origin(request)
+    directory = _batch_directory(batch_id)
+    with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+        status = _owned_batch_status(directory, request, summary=True)
+        if not status.get('owner'):
+            raise HTTPException(404, '批次不存在')
+        if not 1 <= template_index <= status.get('template_count', 0):
+            raise HTTPException(404, '模板不存在')
+        marker = _stop_marker(directory, template_index)
+        if not marker.exists():
+            counts = status.get('template_done', [])
+            if status['status'] != 'processing' or len(counts) < 2 or status.get('phase') == 'waiting_upload':
+                raise HTTPException(409, '当前任务没有可单独停止的模板')
+            if (template_index < status.get('current_template_index', 1)
+                    or counts[template_index - 1] >= status['total'] // len(counts)):
+                raise HTTPException(409, '该模板已处理完成')
+            if not any(p['template_index'] == template_index for p in status.get('previews', [])):
+                raise HTTPException(409, '请等待该模板的首张预览')
+            # Only the runner writes progress. A separate, idempotent signal
+            # cannot overwrite concurrent completions or interrupt uploads.
+            marker.parent.mkdir(exist_ok=True)
+            marker.touch(exist_ok=True)
+        return {'template_index': template_index, 'requested': True}
+
+
 class BatchUploadRoute(APIRoute):
     def get_route_handler(self):
         handler = super().get_route_handler()
@@ -1002,7 +1058,7 @@ def _progressive_manifest(batch_dir: Path) -> dict:
 
 
 def _check_upload_open(batch_dir: Path, request: Request) -> dict:
-    status = _owned_batch_status(batch_dir, request)
+    status = _owned_batch_status(batch_dir, request, summary=True)
     if status['status'] not in {'uploading', 'processing', 'queued'} or (batch_dir / 'cancel.requested').exists():
         raise HTTPException(409, '任务已结束或取消，请重新创建任务')
     return status
@@ -1235,7 +1291,9 @@ def _compose_one(
     metadata = {key: item[key] for key in ("template_index", "template_name", "product_index", "product_name",
                                          "template_fingerprint", "product_fingerprint") if key in item}
     try:
-        with cancellation_scope(Path(work_dir).parent / "cancel.requested"):
+        directory = Path(work_dir).parent
+        stops = (_stop_marker(directory, item['template_index']),) if item.get('can_stop') else ()
+        with cancellation_scope(directory / "cancel.requested", *stops):
             ensure_space(output_path.parent, 300_000)
             compose(
                 Path(work_dir) / str(item["work"]) if item["work"] is not None else None,
@@ -1280,6 +1338,7 @@ def _run_batch_composition(
     }
     status["status"] = "processing"
     status.update(mode=mode, size=size)
+    journal = BatchJournal(batch_dir)
     _write_batch_status(batch_dir, status)
     futures = {}
     username = status.get("username")
@@ -1289,6 +1348,9 @@ def _run_batch_composition(
     status["previews"] = []
     previewed_templates: set[int] = set()
     source_fingerprints = {}
+    # Inputs are immutable within this batch. Cache only pixel counts, not
+    # decoded originals, so the admission budget and memory ceiling still apply.
+    pixel_counts = {}
     cancel_marker = batch_dir / "cancel.requested"
     def cancel_check():
         if cancel_marker.exists():
@@ -1346,8 +1408,16 @@ def _run_batch_composition(
             name = result["name"]
             status["images"].append({"id": f"{result['index']:09d}", **metadata, "name": name, "url": f"/api/batches/{batch_id}/{quote(name)}"})
 
-    def consume(future, entry):
+    def publish_ready(finished_through=0):
         nonlocal next_index
+        # A stopped template can leave holes. Only advance past them once
+        # every submitted worker in that group has settled.
+        while next_index in awaiting_order or next_index <= finished_through:
+            if next_index in awaiting_order:
+                publish_result(awaiting_order.pop(next_index))
+            next_index += 1
+
+    def consume(future, entry):
         try:
             result = future.result()
         except (CancelledError, CompositionCancelled):
@@ -1356,15 +1426,15 @@ def _run_batch_composition(
             result = {**entry, "error": str(exc) or "处理进程异常"}
         if not result.get("cancelled"):
             status["done"] = int(status.get("done", 0)) + 1
+            if 'template_done' in status:
+                status['template_done'][entry['template_index'] - 1] += 1
         preview_added = publish_preview(result)
         if not username:
             publish_result(result)
             return preview_added
         # Workers finish out of order. Assign numbers only when prior inputs have settled.
         awaiting_order[entry["index"]] = result
-        while next_index in awaiting_order:
-            publish_result(awaiting_order.pop(next_index))
-            next_index += 1
+        publish_ready()
         return preview_added
     try:
         cancel_check()
@@ -1375,6 +1445,9 @@ def _run_batch_composition(
         created_at = datetime.fromisoformat(status["created_at"]) if status.get("created_at") else datetime.now(timezone.utc)
         sequence_width = max(3, len(str(status["total"])))
         status["template_count"] = len(template_items)
+        can_stop = len(template_items) > 1 and len(items) > 1
+        if can_stop:
+            status['template_done'] = [0] * len(template_items)
         workers = worker_count()
         status["workers"] = workers
         last_status_write = 0.0
@@ -1383,9 +1456,7 @@ def _run_batch_composition(
             nonlocal last_status_write, last_published_done
             now = time.monotonic()
             if force or (status['done'] != last_published_done and now - last_status_write >= 0.25):
-                status["images"].sort(key=lambda image: int(image["id"]))
-                status["skipped"].sort(key=lambda item: item["index"])
-                _write_batch_status(batch_dir, status)
+                _write_batch_status(batch_dir, journal.checkpoint(status))
                 last_status_write = now
                 last_published_done = status['done']
         def entries_for(template_item, products):
@@ -1399,9 +1470,9 @@ def _run_batch_composition(
                 yield (dict(item, index=index, template_index=template_index, template_name=template_item["name"],
                             product_index=product_index, product_name=dish,
                             output_name=f"result-{index}.jpg" if username else _composition_filename(created_at, index, dish, sequence_width),
-                            manual_slot=manual_slot), template_item)
+                            manual_slot=manual_slot, can_stop=can_stop), template_item)
 
-        def run_entries(jobs):
+        def run_entries(jobs, stop_marker=None):
             nonlocal futures
             pending_entries = iter(jobs)
             futures = {}
@@ -1410,6 +1481,10 @@ def _run_batch_composition(
                 nonlocal next_job
                 cancel_check()
                 if next_job is None:
+                    return False
+                if stop_marker is not None and stop_marker.exists():
+                    # Remaining jobs in this pass all belong to one template.
+                    next_job = None
                     return False
                 entry, template_item = next_job
                 template_path = work_dir / str(template_item["work"])
@@ -1434,7 +1509,8 @@ def _run_batch_composition(
                 ensure_space(output_dir, 300_000 * workers)
                 future = submit_composition(_compose_one, entry, str(template_path), template_item.get("mode", mode), size,
                                             outline_strength, preserve_logo_pill, quality, str(work_dir), str(output_dir),
-                                            estimated_bytes=estimate_memory(product_path, template_path, size), cancel_check=cancel_check)
+                                            estimated_bytes=estimate_memory(product_path, template_path, size, pixel_cache=pixel_counts),
+                                            cancel_check=cancel_check)
                 futures[future] = entry
                 next_job = next(pending_entries, None)
                 return True
@@ -1443,6 +1519,8 @@ def _run_batch_composition(
                 while len(futures) < workers and submit_next():
                     pass
                 if not futures:
+                    if next_job is None:
+                        break
                     # A completed render may have hit the write throttle while
                     # its next input is still uploading. Publish that progress.
                     flush_status()
@@ -1470,7 +1548,10 @@ def _run_batch_composition(
                 status["current_template_name"] = template_item["name"]
                 status["current_template_mode"] = template_item.get("mode", mode)
                 flush_status(force=True)
-                run_entries(entries_for(template_item, items[1:]))
+                index = int(template_item['index'])
+                run_entries(entries_for(template_item, items[1:]), _stop_marker(batch_dir, index) if can_stop else None)
+                if username:
+                    publish_ready(index * len(items))
         if manifest.get('progressive') and not (batch_dir / 'upload.complete').exists():
             # run_entries can use fully received inputs before the other files
             # arrive. Wait only for the final client acknowledgement, so input
@@ -1517,7 +1598,10 @@ def _run_batch_composition(
             status["images"].sort(key=lambda image: int(image["id"]))
             status["skipped"].sort(key=lambda item: item["index"])
             status["finished_at"] = datetime.now(timezone.utc).isoformat()
+            _describe_stops(batch_dir, status)
             _write_batch_status(batch_dir, status)
+            with suppress(OSError):
+                journal.path.unlink(missing_ok=True)
 
 
 def _batch_directory(batch_id: str) -> Path:
@@ -1529,8 +1613,8 @@ def _batch_directory(batch_id: str) -> Path:
     return directory
 
 
-def _owned_batch_status(batch_dir: Path, request: Request) -> dict:
-    status = _read_batch_status(batch_dir)
+def _owned_batch_status(batch_dir: Path, request: Request, *, summary: bool = False) -> dict:
+    status = _read_batch_status(batch_dir, summary=summary)
     if status is None or (status.get("owner") and status["owner"] != _workspace_owner(request)):
         raise HTTPException(status_code=404, detail="批次不存在")
     if status.get("status") in {"queued", "processing", "uploading"} and (batch_dir / "cancel.requested").exists():
@@ -1556,7 +1640,9 @@ def _result_image(status: dict, image_id: str) -> dict:
 @app.get("/api/batches/{batch_id}/status")
 def get_batch_status(batch_id: str, request: Request, summary: bool = False) -> JSONResponse:
     batch_dir = _batch_directory(batch_id)
-    status = _owned_batch_status(batch_dir, request)
+    status = _owned_batch_status(batch_dir, request, summary=summary)
+    if status['status'] in {'processing', 'cancelling'}:
+        _describe_stops(batch_dir, status)
     if status.get('progressive'):
         status['upload_complete'] = (batch_dir / 'upload.complete').exists()
         status['started'] = (batch_dir / 'upload.claimed').exists()
@@ -1570,7 +1656,7 @@ def get_batch_status(batch_id: str, request: Request, summary: bool = False) -> 
 @app.get("/api/batches/{batch_id}/previews/{template_index}")
 def get_batch_preview(batch_id: str, template_index: int, request: Request) -> Response:
     batch_dir = _batch_directory(batch_id)
-    status = _owned_batch_status(batch_dir, request)
+    status = _owned_batch_status(batch_dir, request, summary=True)
     if not any(image["template_index"] == template_index for image in status.get("previews", [])):
         raise HTTPException(status_code=404, detail="预览尚未生成")
     path = batch_dir / "previews" / f"{template_index}.jpg"
@@ -1980,16 +2066,38 @@ def trash_archived_image(entry_id: str, request: Request) -> dict:
     return {"status": "trashed", "item": {**record, "archive_key": f"{owner}~{entry_id}"}}
 
 
+@lru_cache(maxsize=6)
+def _image_index(batch_dir: Path, version: tuple):
+    # Keep only membership and owner, never pixels, mutable status or access
+    # decisions. Atomic status replacements (including trash) change the key.
+    status = _read_batch_status(batch_dir)
+    if status is None:
+        raise HTTPException(404, '批次不存在')
+    return status.get("owner"), frozenset(item["name"] for item in status.get("images", []))
+
+
 @app.get("/api/batches/{batch_id}/{filename}")
 def get_batch_image(batch_id: str, filename: str, request: Request) -> Response:
     batch_dir = _batch_directory(batch_id)
     with _batch_locks[hash(batch_id) % len(_batch_locks)]:
-        status = _owned_batch_status(batch_dir, request)
-        image = next((item for item in status.get("images", []) if item["name"] == filename), None)
-        if image is None:
+        try:
+            info = _batch_status_path(batch_dir).stat()
+        except FileNotFoundError:
+            raise HTTPException(404, "批次不存在") from None
+        owner, names = _image_index(batch_dir, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        if owner and owner != _workspace_owner(request):
+            raise HTTPException(404, "批次不存在")
+        if filename not in names:
             raise HTTPException(status_code=404, detail="图片不存在")
-        path = _batch_result(batch_dir, image)
-        return _archived_image_response(path.name, path.read_bytes(), download=False)
+        path = _batch_result(batch_dir, {"name": filename})
+        # Require revalidation even for private caches. Never send a 304 for
+        # another workspace, a missing image or a removed batch.
+        stat = path.stat()
+        tag = f'W/"{stat.st_ino:x}-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+        headers = {"Cache-Control": "private, no-cache", "ETag": tag}
+        if request.headers.get("if-none-match") == tag:
+            return Response(status_code=304, headers=headers)
+        return Response(path.read_bytes(), media_type="image/jpeg", headers=headers)
 
 
 conversion_jobs = ConversionJobs(os.environ.get('CONVERSION_JOB_ROOT', ROOT / 'runtime' / 'conversions'), _workspace_owner, _write_upload,

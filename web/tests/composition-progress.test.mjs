@@ -17,6 +17,18 @@ const { submitComposition, CompositionTask, uploadCompositionFile, groupComposit
 const { ProcessingProgress } = await loadSource('ProcessingProgress.tsx', true)
 const { composeBlocker, firstOutputFilename } = await loadSource('compositionGuidance.ts')
 
+test('stopping a template adjusts only the render target, not upload bytes or processed count', () => {
+  const batch = { done: 3, total: 15, status: 'processing', templateCount: 3, phase: 'composing',
+    templateIndex: 1, templateName: 'first', stoppedCount: 4, stoppedTemplates: [2] }
+  const render = submission => renderToStaticMarkup(createElement(ProcessingProgress, { submission, batch, templateOnly: false }))
+  const uploading = render({ stage: 'uploading', loaded: 300, total: 600 })
+  assert.match(uploading, /正在上传图片 50%/)
+  assert.match(uploading, /合成总进度 3 \/ 11 张/)
+  assert.match(render(null), /正在合成 3 \/ 11 张/)
+  assert.match(render(null), /已停止 1 个模板，跳过 4 张/)
+  assert.equal(batch.total, 15)
+})
+
 test('the composition button explains missing assets and temporary blockers independently of login', () => {
   const ready = { templateOnly: false, templateCount: 1, invalidTemplate: false, productCount: 1,
     usableProductCount: 1, checkingProducts: false, composing: false, libraryBusy: false, resultAction: '' }
