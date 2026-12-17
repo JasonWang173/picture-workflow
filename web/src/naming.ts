@@ -343,7 +343,8 @@ export async function matchSources(sources: Source[], files: File[], progress?: 
         if (candidates.length === 1 && !candidates[0].file) {
           const original = candidates[0]
           const options = matches.get(original) ?? []
-          options.push({ ...original, file, modified: file.lastModified, fingerprint: key })
+          // A re-linked file may now live in a different subdirectory.
+          options.push({ ...mediaSource(file), fingerprint: key })
           matches.set(original, options)
         }
       } catch { /* Leave the unreadable original unlinked. */ }

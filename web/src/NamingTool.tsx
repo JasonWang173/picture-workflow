@@ -4,8 +4,9 @@ import {
   inspect, namingType, pending, previewRows, relink, remember, restore, serial,
   stage, type Group, type Inspection, type Issue, type Row, type Session,
 } from './naming'
-import NamingCheck, { CheckReport } from './NamingCheck'
+import NamingCheck, { CheckReport, ConfirmRename } from './NamingCheck'
 import { exportApproved, PartialExportError, reconnectFailures, type Retry } from './namingExport'
+import { prepareRename, prepareUndo, type RenamePlan, type Undo } from './namingRename'
 
 function sizeLabel(bytes: number) {
   if (bytes < 1024) return bytes + ' B'
@@ -52,6 +53,9 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
   const [liveIssues, setLiveIssues] = useState<Issue[]>([])
   const [retry, setRetry] = useState<Retry>()
   const [verify, setVerify] = useState(false)
+  const [inPlace, setInPlace] = useState(false)
+  const [plan, setPlan] = useState<RenamePlan>()
+  const [undo, setUndo] = useState<Undo>()
   const retryFiles = useRef<HTMLInputElement>(null)
   const approval = report?.approval ?? null
   const issues = report?.issues ?? []
@@ -99,8 +103,8 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
   }, [busy])
 
   useEffect(() => {
-    if (open && report && !reviewOpen) modal.current?.querySelector(retry ? '.nm-failures' : '.nm-report')?.scrollIntoView({ block: 'nearest' })
-  }, [report, open, retry, reviewOpen])
+    if (open && report && !reviewOpen && !plan) modal.current?.querySelector(retry ? '.nm-failures' : '.nm-report')?.scrollIntoView({ block: 'nearest' })
+  }, [report, open, retry, reviewOpen, plan])
 
   if (!open) return null
 
@@ -124,7 +128,9 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
   const quantity = `${history.size} 个商品 · ${count} 个文件 · ${sizeLabel(bytes)}`
 
   function change(next: Session) {
-    if (busy) return
+    if (busy || plan) return
+    setUndo(undefined)
+    setInPlace(false)
     setReviewOpen(false)
     setReport(null)
     setRetry(undefined)
@@ -190,6 +196,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
         const result = await reconnectFailures(retry, files, setProgress)
         if (result.matched && report) {
           const approved = result.retry.approval
+          setUndo(undefined)
           setSession(approved.session)
           setMemoryOK(remember(approved.session))
           setReport({ ...report, approval: approved })
@@ -220,7 +227,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
 
   async function checkAll() {
     if (busy || !count || hasInput) return
-    if (retry && !window.confirm('重新检查将结束本次失败重试。再次导出会新建文件夹并导出全部文件。继续吗？')) return
+    if (retry && !window.confirm('重新检查将结束本次失败重试。再次导出会处理全部文件。继续吗？')) return
     start('检查', count)
     setRetry(undefined)
     setReport(null)
@@ -244,8 +251,50 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
     } finally { setBusy('') }
   }
 
+  async function chooseOriginal(revert?: Undo) {
+    if (busy || retry || plan || (!revert && !checked)) return
+    setReviewOpen(false)
+    start(revert ? '核对撤销清单' : '核对原文件夹', revert?.jobs.length ?? count)
+    try {
+      const pending = revert
+        ? await prepareUndo(session, revert, setProgress)
+        : await prepareRename(session, approval, setProgress)
+      if (pending.pairs.length) setPlan(pending)
+      else setNotice('所有文件名已经符合要求，没有修改文件。')
+    } catch (reason) {
+      if (reason instanceof Error && reason.name === 'AbortError') setNotice('已取消选择，未修改文件。')
+      else setError(reason instanceof Error ? reason.message : '无法核对原文件夹。')
+    } finally { setBusy('') }
+  }
+
+  async function applyRename() {
+    if (!plan || busy) return
+    setPlan(undefined)
+    const action = plan.reverting ? '恢复原名' : '原路径重命名'
+    start(action + '并逐字节校验', plan.pairs.length)
+    try {
+      const result = await plan.apply(session, setProgress)
+      setUndo(result.undo)
+      setReport(null)
+      setInPlace(false)
+      if (result.completed) {
+        setSession(result.session)
+        setMemoryOK(remember(result.session))
+      }
+      if (result.error) {
+        setError(`${action}已停止，完成 ${result.completed} / ${plan.pairs.length} 个。 ${result.error}`)
+      } else {
+        setNotice(`「${plan.folder}」已${plan.reverting ? '恢复' : '重命名'} ${result.completed} 个文件，逐字节校验全部一致。`)
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '操作中断，请检查原文件夹。')
+      setReport(null)
+    } finally { setBusy('') }
+  }
+
   async function exportFiles() {
     if (!checked || busy) return
+    if (inPlace && !retry) return chooseOriginal()
     setReviewOpen(false)
     start(verify ? '导出并逐字节校验' : '导出', retry?.failures.length ?? count)
     try {
@@ -266,7 +315,19 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
     } finally { setBusy('') }
   }
 
-  const close = () => { if (!busy) { setDrag(false); onClose() } }
+  const exportLabel = inPlace ? '选择原文件夹' : '确认一键导出'
+  const exportOptions = <div className="nm-export-options">
+    <div role="radiogroup" aria-label="导出方式">
+      <label><input type="radio" name="nm-destination" checked={!inPlace} disabled={!!busy}
+        onChange={() => setInPlace(false)} />新建文件夹</label>
+      <label><input type="radio" name="nm-destination" checked={inPlace} disabled={!!busy}
+        onChange={() => setInPlace(true)} />原路径重命名</label>
+    </div>
+    {inPlace ? <small>逐字节校验后替换旧文件名，重名时停止。</small>
+      : <label className="nm-verify"><input type="checkbox" checked={verify} disabled={!!busy}
+        onChange={e => setVerify(e.target.checked)} />导出后逐字节校验 <small>保留原文件</small></label>}
+  </div>
+  const close = () => { if (!busy && !plan) { setDrag(false); onClose() } }
   return <dialog ref={modal} className={`nm-dialog${session.type ? '' : ' nm-intro'}`}
     aria-labelledby="nm-title" onCancel={e => { e.preventDefault(); close() }}
     onDragOver={e => { e.preventDefault(); if (!busy) setDrag(true) }}
@@ -398,23 +459,28 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
           {error && <p role="alert">{error}</p>}
           {notice && <p className="nm-notice">{notice}</p>}
           {busy && <div className="nm-progress"><span>正在{busy} {progress} / {progressTotal}</span><progress value={progress} max={progressTotal}/></div>}
-          {!busy && checked && !retry && !notice && <p className="nm-notice">✓ 检查通过，可以导出</p>}
+          {!busy && checked && !retry && !notice && !error && <p className="nm-notice">✓ 检查通过，可以导出</p>}
           {!busy && !!issues.length && <p role="alert">检查未通过 · {issues.length} 项问题。{issues[0].group >= 0 && `第 ${issues[0].group + 1} 组 · `}{issues[0].message}</p>}
         </div>
+        {undo && !retry && !busy && <div className="nm-undo">
+          <button type="button" onClick={() => void chooseOriginal(undo)}>撤销本次改名（{undo.jobs.length}）</button>
+          <small>修改清单或刷新页面前可撤销</small>
+        </div>}
         <div className="nm-bottom">
           <div><strong>{quantity}</strong>
-            <small>{hasInput ? '有未暂存的内容，请先保存或清除本组' : retry ? '仅重试失败项，原文件夹和序号不变' : '全部文件将放入同一个新文件夹'}</small>
-            <label className="nm-verify"><input type="checkbox" checked={verify} disabled={!!busy || !!retry}
-              onChange={e => setVerify(e.target.checked)} />导出后逐字节校验 <small>更耗时</small></label>
+            {checked && !retry && !reviewOpen ? exportOptions
+              : <small>{hasInput ? '有未暂存的内容，请先保存或清除本组' : retry ? '仅重试失败项，原文件夹和序号不变' : '检查通过后可选择新建文件夹或原路径重命名'}</small>}
           </div>
           {busy === '检查' ? <button className="nm-check" onClick={() => setReviewOpen(true)}>查看检查进度</button>
             : <button disabled={!!busy || !count || hasInput} className="nm-check" onClick={() => void checkAll()}>检查全部命名</button>}
-          <button disabled={!!busy || !checked} className="nm-export" onClick={() => void exportFiles()}>{retry ? `仅重试失败项（${retry.failures.length}）` : '确认一键导出'}</button>
+          <button disabled={!!busy || !checked} className="nm-export" onClick={() => void exportFiles()}>{retry ? `仅重试失败项（${retry.failures.length}）` : exportLabel}</button>
         </div>
       </footer>
       {reviewOpen && <NamingCheck groups={groups} plan={saved} count={count}
         done={report?.count ?? progress} issues={report?.issues ?? liveIssues} report={report}
-        verify={verify} onVerify={setVerify} onClose={() => setReviewOpen(false)} onExport={() => void exportFiles()} />}
+        options={exportOptions} exportLabel={exportLabel} onClose={() => setReviewOpen(false)} onExport={() => void exportFiles()} />}
+      {plan && <ConfirmRename plan={plan} onCancel={() => { setPlan(undefined); setNotice('已取消，未修改文件。') }}
+        onConfirm={() => void applyRename()} />}
     </>}
   </dialog>
 }

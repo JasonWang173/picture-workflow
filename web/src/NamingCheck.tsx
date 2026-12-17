@@ -1,5 +1,37 @@
-import { useLayoutEffect, useMemo, useRef } from 'react'
+import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { checkSummary, serial, type Group, type Inspection, type Issue, type Row } from './naming'
+import type { RenamePlan } from './namingRename'
+
+export function ConfirmRename({ plan, onCancel, onConfirm }: {
+  plan: RenamePlan; onCancel: () => void; onConfirm: () => void
+}) {
+  const modal = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const dialog = modal.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+  const action = plan.reverting ? '恢复原名' : '原路径重命名'
+  return <dialog ref={modal} className="nm-confirm" aria-labelledby="nm-confirm-title"
+    onCancel={e => { e.preventDefault(); e.stopPropagation(); onCancel() }}
+    onDragOver={e => { e.preventDefault(); e.stopPropagation() }}
+    onDrop={e => { e.preventDefault(); e.stopPropagation() }}>
+    <header>
+      <h2 id="nm-confirm-title">确认{action}</h2>
+      <p>将在「{plan.folder}」内更改 <strong>{plan.pairs.length}</strong> 个文件名。</p>
+      <small>每个文件逐字节校验通过后才移除旧文件。请勿同时编辑、移动文件或关闭网页。</small>
+    </header>
+    <ol aria-label="文件改名前后对照" tabIndex={0}>
+      {plan.pairs.map(({ from, to }) => <li key={from}>
+        <small>{from}</small><span>→ {to}</span>
+      </li>)}
+    </ol>
+    <footer>
+      <button type="button" onClick={onCancel}>取消</button>
+      <button type="button" className="nm-export" onClick={onConfirm}>{plan.reverting ? '确认恢复原名' : '确认替换旧文件名'}</button>
+    </footer>
+  </dialog>
+}
 
 export function CheckReport({ report, onDetails }: { report: Inspection; onDetails?: () => void }) {
   return <section className="nm-report" aria-label="命名检查报告">
@@ -24,14 +56,14 @@ type CheckProps = {
   done: number
   issues: Issue[]
   report: Inspection | null
-  verify: boolean
-  onVerify: (checked: boolean) => void
+  options: ReactNode
+  exportLabel: string
   onClose: () => void
   onExport: () => void
 }
 
 export default function NamingCheck({
-  groups, plan, count, done, issues, report, verify, onVerify, onClose, onExport,
+  groups, plan, count, done, issues, report, options, exportLabel, onClose, onExport,
 }: CheckProps) {
   const modal = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
@@ -97,11 +129,10 @@ export default function NamingCheck({
           ? <button type="button" className="nm-plain" onClick={() => {
             modal.current?.querySelector('.nm-review-error, .is-failed')?.scrollIntoView({ block: 'center' })
           }}>定位首个问题</button>
-          : <label className="nm-verify"><input type="checkbox" checked={verify}
-            onChange={e => onVerify(e.target.checked)} />导出后逐字节校验</label>}
+          : approved && options}
       </div>
       <button type="button" onClick={onClose}>{report ? '返回清单' : '后台检查'}</button>
-      <button type="button" className="nm-export" disabled={!approved} onClick={onExport}>确认一键导出</button>
+      <button type="button" className="nm-export" disabled={!approved} onClick={onExport}>{exportLabel}</button>
     </footer>
   </dialog>
 }

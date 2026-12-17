@@ -12,8 +12,7 @@ function missing(error: unknown) {
   return error instanceof Error && error.name === 'NotFoundError'
 }
 
-// Every export gets a fresh, flat destination so no original or previous
-// export ever has to be renamed, truncated or removed.
+// The default export always uses a fresh, flat destination.
 async function newFolder(parent: FileSystemDirectoryHandle) {
   const now = Date.now()
   const time = new Date(now + 8 * 3600000).toISOString().slice(11, 19).replace(/:/g, '')
@@ -65,18 +64,24 @@ export async function reconnectFailures(retry: Retry, files: File[], progress: (
   return { retry: { ...retry, approval, failures }, matched: replacements.size }
 }
 
-class FileProblem extends Error {}
+export class FileProblem extends Error {}
 
-async function writeOriginal(dir: FileSystemDirectoryHandle, name: string, src: Source, verify: boolean) {
-  // Check again after the native picker, before creating even an empty file.
-  const source = await readableFile(src).catch(() => { throw new FileProblem('原文件已失效，请重新关联') })
+export async function requireVacant(dir: FileSystemDirectoryHandle, name: string) {
   try {
     await dir.getFileHandle(name)
-    throw new FileProblem('目标已存在，未覆盖。请核对并移走同名文件后重试')
+    throw new FileProblem(`「${name}」目标已存在，未覆盖。请核对同名文件。`)
   } catch (error) {
+    if (error instanceof Error && error.name === 'TypeMismatchError') throw new FileProblem(`「${name}」与文件夹重名，未覆盖。`)
     if (!missing(error)) throw error
   }
+}
+
+export async function writeOriginal(dir: FileSystemDirectoryHandle, name: string, src: Source, verify: boolean) {
+  // Check again after the native picker, before creating even an empty file.
+  const source = await readableFile(src).catch(() => { throw new FileProblem('原文件已失效，请重新关联') })
+  await requireVacant(dir, name)
   const target = await dir.getFileHandle(name, { create: true })
+  if ((await target.getFile()).size !== 0) throw new FileProblem(`「${name}」已被其他文件占用，未覆盖。`)
   let stream: FileSystemWritableFileStream | undefined
   let written: File | undefined
   try {
@@ -87,6 +92,7 @@ async function writeOriginal(dir: FileSystemDirectoryHandle, name: string, src: 
     written = await target.getFile()
     if (written.size !== source.size) throw new FileProblem('写入大小不一致')
     if (verify && !(await sameBytes(source, written))) throw new FileProblem('逐字节校验不一致')
+    return { target, written }
   } catch (error) {
     await stream?.abort().catch(() => {})
     // Only clean up this attempt's own placeholder or failed verification.
@@ -105,9 +111,8 @@ async function writeOriginal(dir: FileSystemDirectoryHandle, name: string, src: 
   }
 }
 
-export async function exportApproved(session: Session, approval: Approved | null, progress: (count: number) => void,
-  pick: () => Promise<FileSystemDirectoryHandle> = pickTarget, verify = false, retry?: Retry) {
-  if (!approval || approval.session !== session || !approval.rows.length || (retry && retry.approval !== approval))
+export function approvedRows(session: Session, approval: Approved | null) {
+  if (!approval || approval.session !== session || !approval.rows.length)
     throw new Error('请先重新检查全部命名')
   const plan = buildPlan(session.groups)
   const current = plan.flat()
@@ -115,6 +120,13 @@ export async function exportApproved(session: Session, approval: Approved | null
     current.some((row, i) => row.name !== approval.rows[i].name || row.source !== approval.rows[i].source)) {
     throw new Error('文件清单已改变，请重新检查')
   }
+  return current
+}
+
+export async function exportApproved(session: Session, approval: Approved | null, progress: (count: number) => void,
+  pick: () => Promise<FileSystemDirectoryHandle> = pickTarget, verify = false, retry?: Retry) {
+  if (!approval || (retry && retry.approval !== approval)) throw new Error('请先重新检查全部命名')
+  const current = approvedRows(session, approval)
   // A retry can only select rows from the freshly validated plan, never
   // supply a different destination name or source.
   let jobs = current

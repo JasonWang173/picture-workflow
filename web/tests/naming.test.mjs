@@ -15,6 +15,7 @@ async function load(name) {
 const { emptySession, blankGroup, namingType, stage, fieldError, beijingDay, filename, mediaSource,
   supportedMedia, buildPlan, validatePlan, inspect, checkSummary, remember, restore, relink, storageKey, collectFiles } = await load('naming')
 const { exportApproved, PartialExportError, reconnectFailures } = await load('namingExport')
+const { prepareRename, prepareUndo } = await load('namingRename')
 const day = '20261215'
 const product = '洁柔抽纸'
 const productId = '100221822321'
@@ -182,6 +183,7 @@ function folderStore() {
     const files = new Map()
     const folder = { name, files, async getFileHandle(path, opts) {
       if (!opts?.create && !files.has(path)) absent()
+      if (!files.has(path)) files.set(path, Buffer.alloc(0))
       return { async createWritable() {
         let data
         return {
@@ -413,4 +415,142 @@ test('neither failure cleanup nor retry overwrites an unrelated existing target'
   assert.deepEqual(dest.writes,[])
   assert.deepEqual(dest.removed,[])
   assert.equal(await dest.files.get(name).text(),'someone else')
+})
+
+const noop = () => {}
+function originalFolder(q) {
+  const dest = testDestination()
+  for (const g of q.groups) for (const s of g.sources) dest.files.set(s.name,s.file)
+  dest.pick = async () => dest.folder
+  return dest
+}
+
+test('in-place review is read-only, verified rename and undo preserve bytes and refresh the queue', async () => {
+  const q = queue(group(product,productId,[file('old video.MOV','video'),file('旧图.png','image')]),group(second,secondId,[file('1.mp4','another')]))
+  const dest = originalFolder(q)
+  dest.files.set('untouched.txt',file('untouched.txt','leave'))
+  const {approval} = await review(q)
+  const plan = await prepareRename(q,approval,noop,dest.pick)
+  assert.equal(plan.pairs.length,3)
+  assert.equal(dest.writes.length,0)
+  assert.equal(dest.removed.length,0)
+  const result = await plan.apply(q,noop)
+  assert.equal(result.completed,3)
+  assert.equal(result.error,'')
+  assert.equal(dest.files.size,4)
+  assert.deepEqual(dest.removed,['old video.MOV','旧图.png','1.mp4'])
+  for (const row of approval.rows) {
+    assert.equal(await dest.files.get(row.name).text(),await row.source.file.text())
+    assert.equal(result.session.groups[row.group].sources[row.sequence-1].name,row.name)
+  }
+  await assert.rejects(plan.apply(q,noop), /重新检查/)
+  const next = result.session
+  const again = await prepareRename(next,(await review(next)).approval,noop,dest.pick)
+  assert.equal(again.pairs.length,0)
+  dest.files.set('old video.MOV',file('old video.MOV','somebody else'))
+  await assert.rejects(prepareUndo(next,result.undo,noop),/已存在/)
+  dest.files.delete('old video.MOV')
+  const reverse = await prepareUndo(next,result.undo,noop)
+  const restored = await reverse.apply(next,noop)
+  assert.equal(restored.completed,3)
+  assert.equal(restored.undo,undefined)
+  assert.equal(await dest.files.get('old video.MOV').text(),'video')
+  assert.equal(await dest.files.get('旧图.png').text(),'image')
+  assert.equal(await dest.files.get('untouched.txt').text(),'leave')
+  assert.equal(dest.files.size,4)
+  assert.ok((await review(restored.session)).approval)
+})
+
+test('the entire batch must pass source and collision checks before any writes',async()=>{
+  const q=queue(group(product,productId,[file('a.mp4','aaa'),file('b.mp4','bbb')]))
+  const {approval}=await review(q)
+  let picks=0
+  await assert.rejects(prepareRename(q,null,noop,()=>{picks++}),/重新检查/)
+  await assert.rejects(prepareRename({...q},approval,noop,()=>{picks++}),/重新检查/)
+  assert.equal(picks,0)
+  const dest=originalFolder(q)
+  const name=approval.rows[1].name
+  dest.files.set(name,file(name,'occupied'))
+  await assert.rejects(prepareRename(q,approval,noop,dest.pick),/已存在/)
+  dest.files.delete(name)
+  dest.files.set('b.mp4',file('b.mp4','cbc'))
+  await assert.rejects(prepareRename(q,approval,noop,dest.pick),/不一致/)
+  dest.files.delete('b.mp4')
+  await assert.rejects(prepareRename(q,approval,noop,dest.pick),/未找到/)
+  assert.deepEqual(dest.writes,[])
+  assert.deepEqual(dest.removed,[])
+})
+
+test('post-confirmation mutations, collisions and write faults keep originals safe',async()=>{
+  for (const fault of ['corrupt','write','denied','newTarget','sourceChanged','locked']) {
+    const q=queue(group())
+    const {approval}=await review(q)
+    const dest=originalFolder(q)
+    const name=approval.rows[0].name
+    const plan=await prepareRename(q,approval,noop,dest.pick)
+    if (fault==='newTarget') dest.files.set(name,file(name,'external'))
+    else if (fault==='sourceChanged') dest.files.set('one.mp4',file('one.mp4','changed!'))
+    else if (fault==='locked') dest.folder.removeEntry=async()=>{throw new DOMException('busy','NoModificationAllowedError')}
+    else dest.faults.set(name,fault)
+    const result=await plan.apply(q,noop)
+    assert.ok(result.error,fault)
+    assert.equal(result.completed,0)
+    assert.equal(await dest.files.get('one.mp4').text(),fault==='sourceChanged'?'changed!':'original')
+    if(fault==='newTarget') assert.equal(await dest.files.get(name).text(),'external')
+    else if(fault==='locked') assert.equal(await dest.files.get(name).text(),'original')
+    else assert.equal(dest.files.has(name),false)
+  }
+})
+
+test('interrupted rename stops at the failed item and can undo just the completed files',async()=>{
+  const q=queue(group(product,productId,[file('1.mp4','a'),file('2.mp4','b'),file('3.mp4','c')]))
+  const {approval}=await review(q)
+  const dest=originalFolder(q)
+  dest.faults.set(approval.rows[1].name,'corrupt')
+  const plan=await prepareRename(q,approval,noop,dest.pick)
+  const result=await plan.apply(q,noop)
+  assert.equal(result.completed,1)
+  assert.match(result.error,/逐字节/)
+  assert.equal(result.undo.jobs.length,1)
+  assert.deepEqual(dest.writes,approval.rows.slice(0,2).map(r=>r.name))
+  assert.equal(await dest.files.get('2.mp4').text(),'b')
+  assert.equal(await dest.files.get('3.mp4').text(),'c')
+  const undo=await prepareUndo(result.session,result.undo,noop)
+  assert.equal((await undo.apply(result.session,noop)).completed,1)
+  assert.equal(await dest.files.get('1.mp4').text(),'a')
+})
+
+test('folder imports stay in the original child and never search or create another path',async()=>{
+  const q=queue(group())
+  const src=q.groups[0].sources[0]
+  src.path='test/sub/one.mp4'
+  const dest=originalFolder(q)
+  const {approval}=await review(q)
+  const pick=async()=>({name:'test',getDirectoryHandle:async(name,opts)=>{
+    assert.equal(opts,undefined)
+    assert.equal(name,'sub')
+    return dest.folder
+  }})
+  const plan=await prepareRename(q,approval,noop,pick)
+  const result=await plan.apply(q,noop)
+  assert.equal(result.session.groups[0].sources[0].path,'test/sub/'+approval.rows[0].name)
+  src.path='test/../one.mp4'
+  await assert.rejects(prepareRename(q,approval,noop,pick),/路径无效/)
+  src.path='other/sub/one.mp4'
+  await assert.rejects(prepareRename(q,approval,noop,pick),/不同根目录/)
+})
+
+test('relinking a moved folder uses the newly selected relative path for in-place review', async () => {
+  const { added: [source] } = await collectFiles(queue(), [file('one.mp4')], noop)
+  const saved = queue({ ...group(), sources: [{ ...source, file: undefined, path: 'old/one.mp4' }] })
+  const selected = Object.assign(file('one.mp4'), { webkitRelativePath: 'new/sub/one.mp4' })
+  const q = await relink(saved, [selected])
+  const dest = originalFolder(q)
+  const pick = async () => ({ name: 'new', getDirectoryHandle: async name => {
+    assert.equal(name, 'sub')
+    return dest.folder
+  } })
+  const plan = await prepareRename(q, (await review(q)).approval, noop, pick)
+  assert.equal(plan.pairs[0].from, 'new/sub/one.mp4')
+  assert.equal(dest.writes.length, 0)
 })
