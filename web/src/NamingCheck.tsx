@@ -1,5 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
-import { checkSummary, serial, type Group, type Inspection, type Issue, type Row } from './naming'
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { checkSummary, previousProductId, serial, type Group, type Inspection, type Issue, type Row } from './naming'
 import type { RenamePlan } from './namingRename'
 
 export function ConfirmRename({ plan, onCancel, onConfirm }: {
@@ -12,6 +12,12 @@ export function ConfirmRename({ plan, onCancel, onConfirm }: {
     return () => dialog.close()
   }, [])
   const action = plan.reverting ? '恢复原名' : '原路径重命名'
+  const [confirmed, setConfirmed] = useState(false)
+  const conflicts = plan.pairs.map(({ from, id }) => {
+    const old = previousProductId(from)
+    return !plan.reverting && old && old !== id
+  })
+  const count = conflicts.filter(Boolean).length
   return <dialog ref={modal} className="nm-confirm" aria-labelledby="nm-confirm-title"
     onCancel={e => { e.preventDefault(); e.stopPropagation(); onCancel() }}
     onDragOver={e => { e.preventDefault(); e.stopPropagation() }}
@@ -20,15 +26,19 @@ export function ConfirmRename({ plan, onCancel, onConfirm }: {
       <h2 id="nm-confirm-title">确认{action}</h2>
       <p>将在「{plan.folder}」内更改 <strong>{plan.pairs.length}</strong> 个文件名。</p>
       <small>每个文件逐字节校验通过后才移除旧文件。请勿同时编辑、移动文件或关闭网页。</small>
+      {count > 0 && <label className="nm-id-warning"><input type="checkbox" checked={confirmed}
+        onChange={event => setConfirmed(event.target.checked)} />我已核对并确认更改 {count} 个文件的原商品 ID</label>}
     </header>
     <ol aria-label="文件改名前后对照" tabIndex={0}>
-      {plan.pairs.map(({ from, to }) => <li key={from}>
+      {plan.pairs.map(({ from, to, product, id }, i) => <li key={from}>
+        {plan.pairs[i - 1]?.id !== id && <b>{product} · 商品 ID {id}</b>}
+        {conflicts[i] && <strong className="nm-id-warning">原商品 ID 与本组不同</strong>}
         <small>{from}</small><span>→ {to}</span>
       </li>)}
     </ol>
     <footer>
       <button type="button" onClick={onCancel}>取消</button>
-      <button type="button" className="nm-export" onClick={onConfirm}>{plan.reverting ? '确认恢复原名' : '确认替换旧文件名'}</button>
+      <button type="button" className="nm-export" disabled={!!count && !confirmed} onClick={onConfirm}>{plan.reverting ? '确认恢复原名' : '确认替换旧文件名'}</button>
     </footer>
   </dialog>
 }

@@ -1,16 +1,18 @@
-import { mediaSource, type Approved, type Session, type Source } from './naming'
-import { approvedRows, FileProblem, pickTarget, requireVacant, writeOriginal } from './namingExport'
+import { mediaSource, type Approved, type Row, type Session, type Source } from './naming'
+import { approvedRows, FileProblem, requireVacant, writeOriginal } from './namingExport'
 import { fingerprint, readableFile } from './namingFiles'
+import { pickFolder } from './namingFolders'
 
 type Progress = (done: number) => void
 type Folder = FileSystemDirectoryHandle
-type Job = { dir: Folder; source: Source; name: string; digest: string }
-type Batch = { session: Session; folder: string; jobs: Job[] }
+type Job = { dir: Folder; source: Source; name: string; digest: string; group: number }
+type Batch = { session: Session; root: Folder; jobs: Job[] }
 export type Undo = Batch
 export type RenamePlan = {
   folder: string
+  root: Folder
   reverting: boolean
-  pairs: { from: string; to: string }[]
+  pairs: { from: string; to: string; product: string; id: string }[]
   apply: (current: Session, progress: Progress) => Promise<{
     session: Session; completed: number; error: string; undo?: Undo
   }>
@@ -25,6 +27,9 @@ function safeName(name: string) {
 // for a matching basename, and never create missing directories.
 async function sourceFolder(root: Folder, source: Source) {
   safeName(source.name)
+  const selected = source.origin?.root
+  if (selected && selected !== root && !await selected.isSameEntry(root))
+    throw new FileProblem('文件来自不同文件夹，请分批原路径改名或选择新建文件夹。')
   if (!source.path) return root
   const parts = source.path.split('/')
   if (parts.pop() !== source.name || parts.shift() !== root.name)
@@ -50,6 +55,8 @@ function describe(error: unknown) {
 async function original(job: Job) {
   const { dir, source } = job
   const handle = await dir.getFileHandle(source.name)
+  if (source.origin && !await source.origin.handle.isSameEntry(handle))
+    throw new FileProblem('此文件与添加时选择的原文件不同，请核对原文件夹。')
   const file = await handle.getFile()
   if (file.name !== source.name || file.size !== source.size || file.lastModified !== source.modified ||
       await fingerprint(file) !== job.digest)
@@ -57,13 +64,18 @@ async function original(job: Job) {
   return { handle, file }
 }
 
+export function originalRoot(rows: Row[]) {
+  if (rows.some(row => !row.source.origin)) return undefined
+  return rows.find(row => row.source.origin?.root)?.source.origin?.root
+}
+
 export async function prepareRename(session: Session, approval: Approved | null, progress: Progress,
-  pick: () => Promise<Folder> = pickTarget): Promise<RenamePlan> {
+  pick: (startIn?: FileSystemFileHandle) => Promise<Folder> = start => pickFolder('readwrite', start)): Promise<RenamePlan> {
   const rows = approvedRows(session, approval)
-  const root = await pick()
+  const root = originalRoot(rows) ?? await pick(rows.find(row => row.source.origin)?.source.origin?.handle)
   const jobs: Job[] = []
   const paths = new Set<string>()
-  for (const [i, { source, name }] of rows.entries()) {
+  for (const [i, { source, name, group }] of rows.entries()) {
     try {
       const dir = await sourceFolder(root, source)
       const path = (source.path || root.name + '/' + source.name).normalize('NFC').toLowerCase()
@@ -71,7 +83,7 @@ export async function prepareRename(session: Session, approval: Approved | null,
       paths.add(path)
       const file = await readableFile(source)
       const digest = source.fingerprint ?? await fingerprint(file)
-      const job = { dir, source, name, digest }
+      const job = { dir, source, name, digest, group }
       if (source.name !== name) await requireVacant(dir, name)
       await original(job)
       if (source.name !== name) jobs.push(job)
@@ -80,7 +92,7 @@ export async function prepareRename(session: Session, approval: Approved | null,
     }
     progress(i + 1)
   }
-  return ready({ session, folder: root.name, jobs }, false)
+  return ready({ session, root, jobs }, false)
 }
 
 export async function prepareUndo(session: Session, undo: Undo, progress: Progress): Promise<RenamePlan> {
@@ -98,14 +110,20 @@ export async function prepareUndo(session: Session, undo: Undo, progress: Progre
 }
 
 function ready(batch: Batch, reverting: boolean): RenamePlan {
-  const { session, jobs, folder } = batch
+  const { session, jobs, root } = batch
   let used = false
   return {
-    folder, reverting,
-    pairs: jobs.map(({ source, name }) => ({ from: source.path || source.name, to: name })),
+    root, folder: root.name, reverting,
+    pairs: jobs.map(({ source, name, group }) => ({
+      from: source.path || source.name, to: name, product: session.groups[group].product, id: session.groups[group].id,
+    })),
     async apply(current, progress) {
       if (used || current !== session) throw new FileProblem('清单已改变，请重新检查。')
       used = true
+      // Request write access on the confirmation click, never while browsing files.
+      const access = root as Folder & { requestPermission?: (options: {mode: 'readwrite'}) => Promise<PermissionState> }
+      if (jobs.length && access.requestPermission && await access.requestPermission({ mode: 'readwrite' }) !== 'granted')
+        throw new FileProblem('未获得原文件夹的写入权限，没有修改文件。')
       const replacements = new Map<Source, Source>()
       const reverse: Job[] = []
       let error = ''
@@ -130,9 +148,9 @@ function ready(batch: Batch, reverting: boolean): RenamePlan {
             throw new FileProblem(`${describe(err)} 请核对旧文件和「${name}」，可能同时保留了两份。`)
           }
           const path = source.path ? source.path.slice(0, -source.name.length) + name : ''
-          const next = { ...mediaSource(written), path, fingerprint: digest }
+          const next = { ...mediaSource(written), path, origin: { root, handle: target }, fingerprint: digest }
           replacements.set(source, next)
-          reverse.push({ dir, source: next, name: source.name, digest })
+          reverse.push({ dir, source: next, name: source.name, digest, group: job.group })
         } catch (err) {
           error = `「${source.name}」${describe(err)}`
           break
@@ -144,7 +162,7 @@ function ready(batch: Batch, reverting: boolean): RenamePlan {
         ...g, sources: g.sources.map(s => replacements.get(s) ?? s),
       })) } : session
       const remaining = reverting ? jobs.slice(completed) : reverse
-      const undo = remaining.length ? { session: next, folder, jobs: remaining } : undefined
+      const undo = remaining.length ? { session: next, root, jobs: remaining } : undefined
       return { session: next, completed, error, undo }
     },
   }

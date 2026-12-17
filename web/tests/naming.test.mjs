@@ -12,10 +12,11 @@ async function load(name) {
   const js = result.output.find(item => item.type === 'chunk').code
   return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`)
 }
-const { emptySession, blankGroup, namingType, stage, fieldError, beijingDay, filename, mediaSource,
+const { emptySession, blankGroup, namingType, stage, fieldError, beijingDay, filename, mediaSource, previousProductId,
   supportedMedia, buildPlan, validatePlan, inspect, checkSummary, remember, restore, relink, storageKey, collectFiles } = await load('naming')
 const { exportApproved, PartialExportError, reconnectFailures } = await load('namingExport')
 const { prepareRename, prepareUndo } = await load('namingRename')
+const { listMedia, folderItems, selectedMedia, droppedMedia } = await load('namingFolders')
 const day = '20261215'
 const product = '洁柔抽纸'
 const productId = '100221822321'
@@ -157,8 +158,9 @@ test('refresh stores metadata only, rejects changed files and restores original 
   try {
     const files = [file('first.mov'), file('second.MP4', 'distinct')]
     const q = queue(group(product, productId, files))
+    q.groups[0].sources[0].origin = { handle: { name: 'first.mov' }, root: { name: 'test' } }
     assert.ok(remember(q))
-    assert.doesNotMatch(entries.get(storageKey), /"file"|original|approval/)
+    assert.doesNotMatch(entries.get(storageKey), /"file"|"origin"|original|approval/)
     const restored = restore()
     assert.equal((await review(restored)).approval, null)
     assert.equal((await review(await relink(restored, [files[1], file('first.mov','changed')]))).approval, null)
@@ -418,6 +420,79 @@ test('neither failure cleanup nor retry overwrites an unrelated existing target'
 })
 
 const noop = () => {}
+
+test('old product IDs are taken from a complete naming suffix only and keep leading zeros', () => {
+  assert.equal(previousProductId('test/' + filename(group(product,'00012'),102,'.MOV')), '00012')
+  assert.equal(previousProductId('test/' + filename(group(),1,'.mp4') + '/another.mp4'), undefined)
+  assert.equal(previousProductId('my+012.mp4'), undefined)
+})
+
+test('a shared directory keeps groups separate across selections, renames only selected files and undoes in place', async () => {
+  const dest = testDestination()
+  const media = ['10.mp4','2.mp4','3.mp4','left.mp4','notes.txt']
+  for (const name of media) dest.files.set(name, file(name, name))
+  const untouched = dest.files.get('left.mp4')
+  dest.folder.values = async function* () {
+    for (const name of dest.files.keys()) yield { kind: 'file', ...await this.getFileHandle(name) }
+  }
+  let q = queue()
+  const listing = await listMedia(dest.folder)
+  assert.deepEqual(folderItems(listing,q).map(r => r.path), ['test/2.mp4','test/3.mp4','test/10.mp4','test/left.mp4'])
+  async function add(source, name, id, path) {
+    const inputs = await selectedMedia(source, ['test/' + path])
+    const {added} = await collectFiles(q, inputs, noop)
+    q = stage({...q, draft: {...group(name,id,[]), sources:added}}, day)
+  }
+  await add(listing,product,productId,'10.mp4')
+  const reopened = await listMedia({...dest.folder, isSameEntry: async h => h === dest.folder},q)
+  assert.equal(reopened.root, dest.folder)
+  await add(reopened,second,secondId,'2.mp4')
+  assert.deepEqual(folderItems(reopened,q).map(r => r.usedBy), [second,undefined,product,undefined])
+  await add(reopened,product,productId,'3.mp4')
+  const {approval} = await review(q)
+  const plan = await prepareRename(q,approval,noop,() => assert.fail('asked for the same directory again'))
+  assert.deepEqual(plan.pairs.map(p => [p.from,p.id,p.to]), [
+    ['test/10.mp4',productId,filename(group(),1,'.mp4')],
+    ['test/2.mp4',secondId,filename(group(second,secondId),1,'.mp4')],
+    ['test/3.mp4',productId,filename(group(),2,'.mp4')],
+  ])
+  const result = await plan.apply(q,noop)
+  assert.equal(result.completed,3)
+  for (const pair of plan.pairs) assert.equal('test/' + await dest.files.get(pair.to).text(),pair.from)
+  assert.equal(dest.files.get('left.mp4'),untouched)
+  assert.deepEqual(dest.removed,['10.mp4','2.mp4','3.mp4'])
+  const reverse = await prepareUndo(result.session,result.undo,noop)
+  assert.equal((await reverse.apply(result.session,noop)).completed,3)
+  for (const name of media) assert.equal(await dest.files.get(name).text(),name)
+})
+
+test('dragged files reuse an authorized parent, otherwise ask once and verify file identity before writing', async () => {
+  const dest = testDestination()
+  const f = file('clip.mp4')
+  dest.files.set(f.name,f)
+  const handle = {kind:'file', ...await dest.folder.getFileHandle(f.name)}
+  const data = {files:[f],items:[{kind:'file',getAsFileSystemHandle:async () => handle}]}
+  dest.folder.resolve = async h => h === handle ? [f.name] : null
+  const [bound] = await droppedMedia(data,dest.folder)
+  assert.equal(bound.path,'test/clip.mp4')
+  assert.equal(bound.origin.root,dest.folder)
+  const q = queue(group(product,productId,await droppedMedia(data)))
+  const {approval} = await review(q)
+  let picks = 0
+  const plan = await prepareRename(q,approval,noop,async start => {
+    assert.equal(start,handle)
+    picks++
+    return dest.folder
+  })
+  assert.equal(picks,1)
+  dest.folder.requestPermission = async () => 'denied'
+  await assert.rejects(plan.apply(q,noop), /写入权限/)
+  handle.isSameEntry = async () => false
+  await assert.rejects(prepareRename(q,approval,noop,async () => dest.folder),/原文件不同/)
+  assert.deepEqual(dest.writes,[])
+  assert.deepEqual(dest.removed,[])
+})
+
 function originalFolder(q) {
   const dest = testDestination()
   for (const g of q.groups) for (const s of g.sources) dest.files.set(s.name,s.file)

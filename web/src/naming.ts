@@ -1,11 +1,13 @@
 import { fingerprint, readableFile, sameBytes } from './namingFiles'
 
-// The queue deliberately owns only immutable File references. Its tab-local
-// recovery record has metadata only and can never authorize an export.
+// Only the live tab has file and directory handles. Recovery records never
+// grant access to the user's filesystem.
 export const namingType = '广义新视频'
 export const storageKey = 'frame-food.naming.session.v1'
 export const acceptMedia = 'video/*,image/*,.mkv,.mov,.m4v,.mts,.m2ts,.avi,.flv,.ts,.wmv,.mpg,.mpeg,.rmvb,.heic,.heif,.avif'
-export type Source = { name: string; size: number; modified: number; path: string; file?: File; fingerprint?: string }
+type Origin = { handle: FileSystemFileHandle; root?: FileSystemDirectoryHandle }
+export type MediaInput = File | { file: File; path: string; origin: Origin }
+export type Source = { name: string; size: number; modified: number; path: string; file?: File; fingerprint?: string; origin?: Origin }
 export type Group = { product: string; creator: string; id: string; date: string; sources: Source[] }
 export type Session = { type: '' | typeof namingType; groups: Group[]; draft: Group; editing: number | null; skippedDuplicates?: number }
 export type Row = { group: number; source: Source; sequence: number; name: string }
@@ -26,11 +28,18 @@ export function beijingDay(time = Date.now()) {
   return new Date(time + 8 * 3600000).toISOString().slice(0, 10).replace(/-/g, '')
 }
 
-export function mediaSource(file: File): Source {
-  return { name: file.name, size: file.size, modified: file.lastModified, path: file.webkitRelativePath || '', file }
+export function mediaSource(input: MediaInput): Source & { file: File } {
+  const file = 'file' in input ? input.file : input
+  const location = 'file' in input ? { path: input.path, origin: input.origin } : { path: file.webkitRelativePath || '' }
+  return { name: file.name, size: file.size, modified: file.lastModified, ...location, file }
 }
 
-export async function collectFiles(session: Session, files: File[], progress: (n: number) => void) {
+// A previous ID is only a filter and a safety hint. Never assign a group from a filename.
+export function previousProductId(path: string) {
+  return /-\d{8}-\d{2,}\+(\d+)\.[^./]+$/.exec(path)?.[1]
+}
+
+export async function collectFiles(session: Session, files: MediaInput[], progress: (n: number) => void) {
   const known = new Map<string, Source>()
   // While editing, the draft replaces the old version of that group.
   for (const g of [...session.groups.filter((_, i) => i !== session.editing), session.draft]) {
@@ -41,7 +50,9 @@ export async function collectFiles(session: Session, files: File[], progress: (n
   const added: Source[] = []
   const duplicates: string[] = []
   const invalid: string[] = []
-  for (const [index, file] of files.entries()) {
+  for (const [index, input] of files.entries()) {
+    const source = mediaSource(input)
+    const file = source.file
     try {
       if (!file.size || !supportedMedia(file.name)) throw new Error()
       const key = await fingerprint(file)
@@ -49,7 +60,7 @@ export async function collectFiles(session: Session, files: File[], progress: (n
       if (original?.file && await sameBytes(original.file, file)) {
         duplicates.push(`「${file.name}」与「${original.name}」内容相同`)
       } else {
-        const source = { ...mediaSource(file), fingerprint: key }
+        source.fingerprint = key
         known.set(key, source)
         added.push(source)
       }
@@ -293,7 +304,7 @@ export function checkSummary(report: Inspection) {
 export function remember(session: Session) {
   try {
     if (!session.type) sessionStorage.removeItem(storageKey)
-    else sessionStorage.setItem(storageKey, JSON.stringify(session, (key, value) => key === 'file' ? undefined : value))
+    else sessionStorage.setItem(storageKey, JSON.stringify(session, (key, value) => key === 'file' || key === 'origin' ? undefined : value))
     return true
   } catch {
     try { sessionStorage.removeItem(storageKey) } catch { /* storage disabled */ }
@@ -305,7 +316,7 @@ export function restore(): Session {
   try {
     const raw = sessionStorage.getItem(storageKey)
     if (!raw) return emptySession()
-    const value: Session = JSON.parse(raw, (key, v) => key === 'file' ? undefined : v)
+    const value: Session = JSON.parse(raw, (key, v) => key === 'file' || key === 'origin' ? undefined : v)
     if (value.type !== namingType || !Array.isArray(value.groups)
       || (value.skippedDuplicates !== undefined && (!Number.isSafeInteger(value.skippedDuplicates) || value.skippedDuplicates < 0))
       || (value.editing !== null && (!Number.isInteger(value.editing) || !value.groups[value.editing]))) return emptySession()
@@ -321,7 +332,7 @@ export function restore(): Session {
 
 // Each selection may fill at most one position. Old drafts lack fingerprints:
 // do not guess between equally plausible originals, even if only one is selected.
-export async function matchSources(sources: Source[], files: File[], progress?: (n: number) => void) {
+export async function matchSources(sources: Source[], files: MediaInput[], progress?: (n: number) => void) {
   const byName = new Map<string, Source[]>()
   for (const src of sources) {
     const list = byName.get(src.name) ?? []
@@ -329,7 +340,9 @@ export async function matchSources(sources: Source[], files: File[], progress?: 
     byName.set(src.name, list)
   }
   const matches = new Map<Source, Source[]>()
-  for (const [index, file] of files.entries()) {
+  for (const [index, input] of files.entries()) {
+    const selected = mediaSource(input)
+    const file = selected.file
     const same = byName.get(file.name)?.filter(src => src.size === file.size) || []
     if (same.some(src => !src.file)) {
       try {
@@ -337,14 +350,14 @@ export async function matchSources(sources: Source[], files: File[], progress?: 
         let candidates = same.filter(s => s.fingerprint === key)
         if (!candidates.length) {
           candidates = same.filter(s => !s.fingerprint && s.modified === file.lastModified)
-          const path = file.webkitRelativePath || ''
+          const path = selected.path
           if (path && candidates.some(s => s.path)) candidates = candidates.filter(s => s.path === path)
         }
         if (candidates.length === 1 && !candidates[0].file) {
           const original = candidates[0]
           const options = matches.get(original) ?? []
           // A re-linked file may now live in a different subdirectory.
-          options.push({ ...mediaSource(file), fingerprint: key })
+          options.push({ ...selected, fingerprint: key })
           matches.set(original, options)
         }
       } catch { /* Leave the unreadable original unlinked. */ }
@@ -357,7 +370,7 @@ export async function matchSources(sources: Source[], files: File[], progress?: 
   })
 }
 
-export async function relink(session: Session, files: File[], progress?: (n: number) => void) {
+export async function relink(session: Session, files: MediaInput[], progress?: (n: number) => void) {
   const { editing, groups, draft } = session
   const originals = [...groups.filter((_, i) => i !== editing), draft].flatMap(g => g.sources)
   const linked = await matchSources(originals, files, progress)

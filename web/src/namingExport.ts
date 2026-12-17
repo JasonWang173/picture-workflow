@@ -1,4 +1,4 @@
-import { beijingDay, buildPlan, matchSources, validatePlan, type Approved, type Row, type Session, type Source } from './naming'
+import { beijingDay, buildPlan, matchSources, validatePlan, type Approved, type MediaInput, type Row, type Session, type Source } from './naming'
 import { readableFile, sameBytes } from './namingFiles'
 
 type DirectoryPicker = (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>
@@ -43,7 +43,7 @@ export class PartialExportError extends Error {
   }
 }
 
-export async function reconnectFailures(retry: Retry, files: File[], progress: (n: number) => void) {
+export async function reconnectFailures(retry: Retry, files: MediaInput[], progress: (n: number) => void) {
   // A replacement must match the content that passed inspection, including audio and metadata.
   const expected = retry.failures.map(f => ({ ...f.row.source, file: undefined }))
   const linked = await matchSources(expected, files, progress)
