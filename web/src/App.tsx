@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, Fragment, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { ChangeEvent, DragEvent, Fragment, KeyboardEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { CompositionTask, type SubmissionProgress } from './compositionRequest'
 import { ProcessingProgress, type BatchProgress } from './ProcessingProgress'
 import { TemplatePreviewCarousel, type TemplatePreview } from './TemplatePreviewCarousel'
@@ -15,6 +15,8 @@ import { checkArchiveResponse, updateArchiveRecords, type ArchiveEntry } from '.
 import { followTask, taskResponse, TaskRequestError, loadRecentComposition, autoRestoreComposition, saveRecentComposition, forgetRecentComposition,
   loadRecentExport, saveRecentExport, forgetRecentExport, type RecentComposition, type RecentExport } from './taskRecovery'
 import { ExportProgress, type ExportState } from './ExportProgress'
+
+const NamingTool = lazy(() => import('./NamingTool'))
 
 type Mode = 'auto' | 'overlay' | 'cutout' | 'template_replace'
 type TemplateMode = 'auto' | 'overlay' | 'cutout'
@@ -573,6 +575,7 @@ function App() {
   const [account, setAccount] = useState<Account | null>()
   const [accountOpen, setAccountOpen] = useState(false)
   const [converterOpen, setConverterOpen] = useState(false)
+  const [namingOpen, setNamingOpen] = useState<boolean | null>(null)
   const [resultAction, setResultAction] = useState('')
   const [resultNotice, setResultNotice] = useState('')
   const [batchImages, setBatchImages] = useState<BatchImage[]>([])
@@ -1197,6 +1200,7 @@ function App() {
           <span>FRAME<span>/</span>FOOD</span>
         </a>
         <div className="topbar-right">
+          <button className="toolbar-button" type="button" onClick={() => setNamingOpen(true)}>命名器</button>
           <button className="toolbar-button" type="button" onClick={() => setConverterOpen(true)}>照片格式转换</button>
           <button className="toolbar-button archive-entry" type="button" onClick={() => setArchiveOpen(true)}>合成空间站</button>
           <AccountControls account={account ?? null} setAccount={setAccount} open={accountOpen} setOpen={setAccountOpen} />
@@ -1353,7 +1357,7 @@ function App() {
                 </div>}
               </div>
             ) : (
-              <IdleHistoryWall paused={!!lightbox || accountOpen || archiveOpen || converterOpen || pickerOpen || slotEditorOpen} onPreview={setLightbox} />
+              <IdleHistoryWall paused={!!lightbox || accountOpen || archiveOpen || converterOpen || !!namingOpen || pickerOpen || slotEditorOpen} onPreview={setLightbox} />
             )}
           </div>
           {resultUrl ? (
@@ -1407,10 +1411,13 @@ function App() {
           onClose={() => setSlotEditorOpen(false)}
         />
       )}
+      {namingOpen !== null && <Suspense fallback={null}>
+        <NamingTool open={namingOpen} onClose={() => setNamingOpen(false)} />
+      </Suspense>}
       {converterOpen && <PhotoConverter onClose={() => setConverterOpen(false)} />}
       {archiveOpen && <CompositionArchive onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}
       {lightbox && (
-        <div className={`lightbox ${pickerOpen || archiveOpen ? 'is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
+        <div className={`lightbox image-lightbox${pickerOpen || archiveOpen ? ' is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
           <div className="lightbox-panel">
             <div className={`lightbox-bar${lightbox.liveTemplate ? ' live-template-bar' : ''}`}>
               <div><span className="section-label">{lightbox.kind === 'template' ? 'TEMPLATE PREVIEW' : 'DETAIL PREVIEW'}</span><strong>{lightbox.name}</strong></div>

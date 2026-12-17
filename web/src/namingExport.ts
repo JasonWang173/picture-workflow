@@ -1,0 +1,141 @@
+import { beijingDay, buildPlan, matchSources, validatePlan, type Approved, type Row, type Session, type Source } from './naming'
+import { readableFile, sameBytes } from './namingFiles'
+
+type DirectoryPicker = (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>
+export function pickTarget() {
+  const browser = window as Window & { showDirectoryPicker?: DirectoryPicker }
+  if (!browser.showDirectoryPicker) throw new Error('当前浏览器无法直接写入文件夹。请使用电脑端 Chrome 或 Edge，在本地地址或 HTTPS 页面打开。')
+  return browser.showDirectoryPicker({ mode: 'readwrite' })
+}
+
+function missing(error: unknown) {
+  return error instanceof Error && error.name === 'NotFoundError'
+}
+
+// Every export gets a fresh, flat destination so no original or previous
+// export ever has to be renamed, truncated or removed.
+async function newFolder(parent: FileSystemDirectoryHandle) {
+  const now = Date.now()
+  const time = new Date(now + 8 * 3600000).toISOString().slice(11, 19).replace(/:/g, '')
+  const base = `广义新视频-${beijingDay(now)}-${time}`
+  for (let n = 1; ; n++) {
+    const name = n === 1 ? base : `${base}（${n}）`
+    try {
+      await parent.getDirectoryHandle(name)
+    } catch (error) {
+      if (missing(error)) return parent.getDirectoryHandle(name, { create: true })
+      if (!(error instanceof Error && error.name === 'TypeMismatchError')) throw error
+    }
+  }
+}
+
+type Failure = { row: Row; reason: string }
+export type Retry = {
+  approval: Approved
+  folder: FileSystemDirectoryHandle
+  verify: boolean
+  failures: Failure[]
+}
+
+export class PartialExportError extends Error {
+  constructor(public retry: Retry) {
+    const { folder, approval, failures } = retry
+    super(`「${folder.name}」已导出 ${approval.rows.length - failures.length} 个文件，还有 ${failures.length} 个失败。`)
+  }
+}
+
+export async function reconnectFailures(retry: Retry, files: File[], progress: (n: number) => void) {
+  // A replacement must match the content that passed inspection, including audio and metadata.
+  const expected = retry.failures.map(f => ({ ...f.row.source, file: undefined }))
+  const linked = await matchSources(expected, files, progress)
+  const replacements = new Map<Source, Source>()
+  const failures = retry.failures.map((item, i) => {
+    if (!linked[i].file || !item.row.source.fingerprint) return item
+    replacements.set(item.row.source, linked[i])
+    return { row: { ...item.row, source: linked[i] }, reason: '已重新关联，等待重试' }
+  })
+  if (!replacements.size) return { retry, matched: 0 }
+  // Keep the updated references in the queue too. Names, positions and bytes
+  // are unchanged, so the already approved list and successful files stay valid.
+  const replace = (s: Source) => replacements.get(s) ?? s
+  const original = retry.approval.session
+  const groups = original.groups.map(g => ({ ...g, sources: g.sources.map(replace) }))
+  const rows = retry.approval.rows.map(row => ({ ...row, source: replace(row.source) }))
+  const approval = { session: { ...original, groups }, rows }
+  return { retry: { ...retry, approval, failures }, matched: replacements.size }
+}
+
+class FileProblem extends Error {}
+
+async function writeOriginal(dir: FileSystemDirectoryHandle, name: string, src: Source, verify: boolean) {
+  // Check again after the native picker, before creating even an empty file.
+  const source = await readableFile(src).catch(() => { throw new FileProblem('原文件已失效，请重新关联') })
+  try {
+    await dir.getFileHandle(name)
+    throw new FileProblem('目标已存在，未覆盖。请核对并移走同名文件后重试')
+  } catch (error) {
+    if (!missing(error)) throw error
+  }
+  const target = await dir.getFileHandle(name, { create: true })
+  let stream: FileSystemWritableFileStream | undefined
+  let written: File | undefined
+  try {
+    stream = await target.createWritable()
+    await stream.write(source)
+    await stream.close()
+    stream = undefined
+    written = await target.getFile()
+    if (written.size !== source.size) throw new FileProblem('写入大小不一致')
+    if (verify && !(await sameBytes(source, written))) throw new FileProblem('逐字节校验不一致')
+  } catch (error) {
+    await stream?.abort().catch(() => {})
+    // Only clean up this attempt's own placeholder or failed verification.
+    // If another program changed the entry, leave it for manual inspection.
+    try {
+      const current = await dir.getFileHandle(name)
+      const file = await current.getFile()
+      if (!await target.isSameEntry(current) || (written
+        ? file.size !== written.size || file.lastModified !== written.lastModified
+        : file.size !== 0)) throw new Error()
+      await dir.removeEntry(name)
+    } catch (cleanup) {
+      if (!missing(cleanup)) throw new FileProblem('写入失败，无法安全清理，请检查目标文件')
+    }
+    throw error
+  }
+}
+
+export async function exportApproved(session: Session, approval: Approved | null, progress: (count: number) => void,
+  pick: () => Promise<FileSystemDirectoryHandle> = pickTarget, verify = false, retry?: Retry) {
+  if (!approval || approval.session !== session || !approval.rows.length || (retry && retry.approval !== approval))
+    throw new Error('请先重新检查全部命名')
+  const plan = buildPlan(session.groups)
+  const current = plan.flat()
+  if (validatePlan(session, plan).length || current.length !== approval.rows.length ||
+    current.some((row, i) => row.name !== approval.rows[i].name || row.source !== approval.rows[i].source)) {
+    throw new Error('文件清单已改变，请重新检查')
+  }
+  // A retry can only select rows from the freshly validated plan, never
+  // supply a different destination name or source.
+  let jobs = current
+  if (retry) {
+    const remaining = new Map(retry.failures.map(({ row }) => [row.name, row.source]))
+    jobs = current.filter(row => remaining.get(row.name) === row.source)
+    if (!jobs.length || jobs.length !== retry.failures.length) throw new Error('重试清单已改变，请重新检查')
+  }
+  // The folder handle and the original plan are kept only in this tab.
+  const folder = retry?.folder ?? await newFolder(await pick())
+  const checkBytes = retry?.verify ?? verify
+  const failures: Failure[] = []
+  for (const [i, row] of jobs.entries()) {
+    try {
+      await writeOriginal(folder, row.name, row.source, checkBytes)
+    } catch (error) {
+      const reason = error instanceof FileProblem ? error.message : '写入失败，请检查原文件、磁盘空间和写入权限'
+      failures.push({ row, reason })
+    }
+    progress(i + 1)
+  }
+  if (failures.length) throw new PartialExportError({ approval, folder, verify: checkBytes, failures })
+  return folder.name
+}

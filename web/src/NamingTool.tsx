@@ -1,0 +1,427 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  acceptMedia, beijingDay, blankGroup, buildPlan, collectFiles, emptySession, extension, fieldProblems, filename,
+  inspect, namingType, pending, previewRows, relink, remember, restore, serial,
+  stage, type Group, type Inspection, type Row, type Session,
+} from './naming'
+import { exportApproved, PartialExportError, reconnectFailures, type Retry } from './namingExport'
+
+function sizeLabel(bytes: number) {
+  if (bytes < 1024) return bytes + ' B'
+  const i = Math.min(4, Math.floor(Math.log(bytes) / Math.log(1024)))
+  return (bytes / 1024 ** i).toFixed(1) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i]
+}
+
+function TagIcon() {
+  return <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round">
+    <path d="M3 4h9l9 9-8 8-10-10z"/><circle cx="8" cy="9" r="1.4" />
+  </svg>
+}
+
+function Names({ rows, remove }: { rows: Row[]; remove?: (index: number) => void }) {
+  return <ol className="nm-names">{rows.map((row, index) =>
+    <li key={index}>
+      <b>{serial(row.sequence)}</b>
+      <div><small>{row.source.file ? '' : '待关联 · '}{row.source.name}</small><span>{row.name}</span></div>
+      {remove && <button type="button" aria-label={`移除 ${row.source.name}`} onClick={() => remove(index)}>×</button>}
+    </li>)}</ol>
+}
+
+function GroupDetails({ rows }: { rows: Row[] }) {
+  const [expanded, setExpanded] = useState(false)
+  if (!rows.length) return null
+  return <details onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>{rows.length} 个文件 · 序号 {serial(rows[0].sequence)}{rows.length > 1 && '–' + serial(rows[rows.length - 1].sequence)} · 查看明细</summary>
+    {expanded && <Names rows={rows} />}
+  </details>
+}
+
+function CheckReport({ report }: { report: Inspection }) {
+  const { issues, products, count, readable, duplicates, skipped } = report
+  const checks = [
+    ['format', '命名格式', '字符、分隔符与原后缀正确'],
+    ['product', '商品 ID', '对应一致'],
+    ['sequence', '文件序号', '连续无缺失'],
+    ['duplicate', '重复文件', `${duplicates} 个`],
+    ['readable', '原文件可读', `${readable} / ${count}`],
+  ] as const
+  const failed = new Set(issues.map(issue => issue.kind))
+  if (failed.has('id')) {
+    failed.add('format')
+    failed.add('product')
+  }
+  return <section className="nm-report" aria-label="命名检查报告">
+    <header><strong>命名检查报告</strong><span>{products} 个商品 · {count} 个文件</span></header>
+    <dl>{checks.map(([kind, label, detail]) => {
+      const bad = failed.has(kind)
+      const incomplete = !bad && kind === 'duplicate' && readable !== count
+      return <div key={kind} className={bad || incomplete ? 'nm-problem' : ''}>
+        <dt>{label}</dt>
+        <dd>{incomplete ? '未检查完整' : bad ? (kind === 'duplicate' || kind === 'readable' ? detail : '需核对') : '✓ ' + detail}</dd>
+      </div>
+    })}</dl>
+    {!!skipped && <p>本次添加时已跳过 {skipped} 个内容完全相同的副本。</p>}
+    <small>仅检查清单内的商品名与 ID 对应关系，首次填写请对照商品资料。</small>
+  </section>
+}
+
+function nextDayDelay() {
+  return 86400000 - (Date.now() + 8 * 3600000) % 86400000 + 30
+}
+
+export default function NamingTool({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [session, setSession] = useState<Session>(restore)
+  const [today, setToday] = useState(beijingDay)
+  const [busy, setBusy] = useState('')
+  const [progress, setProgress] = useState(0)
+  const [progressTotal, setProgressTotal] = useState(0)
+  const [report, setReport] = useState<Inspection | null>(null)
+  const [retry, setRetry] = useState<Retry>()
+  const [verify, setVerify] = useState(false)
+  const retryFiles = useRef<HTMLInputElement>(null)
+  const approval = report?.approval ?? null
+  const issues = report?.issues ?? []
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [memoryOK, setMemoryOK] = useState(true)
+  const [drag, setDrag] = useState(false)
+  const modal = useRef<HTMLDialogElement>(null)
+  const productInput = useRef<HTMLInputElement>(null)
+  const pickFiles = useRef<HTMLInputElement>(null)
+  const pickFolder = useRef<HTMLInputElement>(null)
+  const matchFiles = useRef<HTMLInputElement>(null)
+  const matchFolder = useRef<HTMLInputElement>(null)
+  const { groups, draft, editing } = session
+  const saved = useMemo(() => buildPlan(groups), [groups])
+  const history = useMemo(() => new Map(groups.map(g => [g.product, g.id])), [groups])
+
+  useEffect(() => {
+    if (!open) return
+    const dialog = modal.current!
+    const overflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    dialog.showModal()
+    let timer: number
+    const syncDay = () => {
+      setToday(beijingDay())
+      window.clearTimeout(timer)
+      timer = window.setTimeout(syncDay, nextDayDelay())
+    }
+    syncDay()
+    document.addEventListener('visibilitychange', syncDay)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', syncDay)
+      document.body.style.overflow = overflow
+      dialog.close()
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!busy) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [busy])
+
+  useEffect(() => {
+    if (open && report) modal.current?.querySelector(retry ? '.nm-failures' : '.nm-report')?.scrollIntoView({ block: 'nearest' })
+  }, [report, open, retry])
+
+  if (!open) return null
+
+  const count = groups.reduce((sum, g) => sum + g.sources.length, 0)
+  const bytes = groups.reduce((sum, g) => g.sources.reduce((total, s) => total + s.size, sum), 0)
+  const missing = [...groups, draft].some(g => g.sources.some(s => !s.file))
+  const day = draft.date || today
+  const previous = groups.slice(0, editing ?? groups.length).reduce((n, g) => n + (draft.id === g.id ? g.sources.length : 0), 0)
+  const current = { ...draft, date: day }
+  const problems = fieldProblems(draft)
+  const errorInFields = problems[0]?.message
+  const invalid = problems.filter(p => draft[p.field])
+  function fieldState(field: 'product' | 'creator' | 'id') {
+    return invalid.some(p => p.field === field)
+      ? { 'aria-invalid': true, 'aria-describedby': 'nm-error-' + field } : {}
+  }
+  const hasInput = pending(session)
+  const hasPreview = !!(draft.product && draft.creator && draft.id)
+  const checked = approval?.session === session
+  const draftRows = previewRows(current, editing ?? groups.length, previous)
+  const quantity = `${history.size} 个商品 · ${count} 个文件 · ${sizeLabel(bytes)}`
+
+  function change(next: Session) {
+    if (busy) return
+    setReport(null)
+    setRetry(undefined)
+    setError('')
+    setNotice('')
+    setSession(next)
+    setMemoryOK(remember(next))
+  }
+
+  function update(values: Partial<Group>) {
+    change({ ...session, draft: { ...draft, ...values } })
+  }
+
+  function focusProduct() {
+    window.requestAnimationFrame(() => {
+      productInput.current?.focus()
+      productInput.current?.scrollIntoView({ block: 'nearest' })
+    })
+  }
+
+  function start(action: string, total: number) {
+    setBusy(action)
+    setProgress(0)
+    setProgressTotal(total)
+    setNotice('')
+    setError('')
+  }
+
+  async function addFiles(files: File[]) {
+    if (busy || !files.length) return
+    if (!session.type || errorInFields) {
+      setError(session.type ? errorInFields : '请先选择命名类型')
+      return
+    }
+    start('核对文件内容', files.length)
+    try {
+      const { added, duplicates, invalid } = await collectFiles(session, files, setProgress)
+      if (added.length || duplicates.length) change({
+        ...session, draft: { ...draft, sources: [...draft.sources, ...added] },
+        skippedDuplicates: (session.skippedDuplicates ?? 0) + duplicates.length,
+      })
+      if (duplicates.length) setNotice(`已添加 ${added.length} 个，跳过 ${duplicates.length} 个完全重复的文件。${duplicates[0]}。`)
+      if (invalid.length) setError(`未添加 ${invalid.length} 个空文件、不可读或不支持的文件（${invalid[0]}）。导入文件夹请点「选择文件夹」。`)
+    } catch { setError('读取文件失败，请重新选择。') }
+    finally { setBusy('') }
+  }
+
+  function stageGroup() {
+    if (errorInFields || !draft.sources.length) return
+    const next = stage(session)
+    change(next)
+    setNotice(`已${editing === null ? '暂存' : '更新'}「${draft.product}」的 ${draft.sources.length} 个文件。可继续添加商品或检查全部命名。`)
+    focusProduct()
+  }
+
+  async function reconnect(input: HTMLInputElement) {
+    const files = Array.from(input.files || [])
+    input.value = ''
+    if (busy || !files.length) return
+    start('核对原文件', files.length)
+    try {
+      if (retry) {
+        const result = await reconnectFailures(retry, files, setProgress)
+        if (result.matched && report) {
+          const approved = result.retry.approval
+          setSession(approved.session)
+          setMemoryOK(remember(approved.session))
+          setReport({ ...report, approval: approved })
+        }
+        setRetry(result.retry)
+        setNotice(`已重新关联 ${result.matched} 个失败项。仅接受文件名与内容一致的原文件。`)
+      } else {
+        const next = await relink(session, files, setProgress)
+        change(next)
+        const left = [...next.groups.filter((_, i) => i !== next.editing), next.draft]
+          .reduce((n, g) => n + g.sources.filter(s => !s.file).length, 0)
+        setNotice(left ? `仍有 ${left} 个文件待关联。无法唯一匹配时请编辑该组，移除失效项后重新添加。` : '原文件已关联，请重新检查命名。')
+      }
+    } catch { setError('关联失败，请重新选择原文件。') }
+    finally { setBusy('') }
+  }
+
+  function editGroup(index: number) {
+    if (hasInput && !window.confirm('有尚未暂存的修改。放弃这些修改并编辑所选商品？')) return
+    change({ ...session, editing: index, draft: groups[index] })
+    focusProduct()
+  }
+
+  function removeGroup(index: number) {
+    if (!window.confirm(`从清单移除第 ${index + 1} 组「${groups[index].product}」？原文件不受影响。`)) return
+    change({ ...session, groups: groups.filter((_, n) => n !== index) })
+  }
+
+  async function checkAll() {
+    if (busy || !count || hasInput) return
+    if (retry && !window.confirm('重新检查将结束本次失败重试。再次导出会新建文件夹并导出全部文件。继续吗？')) return
+    start('检查', count)
+    setRetry(undefined)
+    setReport(null)
+    try {
+      setReport(await inspect(session, setProgress))
+    } catch {
+      setError('检查中断，请确认原文件仍可访问后重试。')
+    } finally { setBusy('') }
+  }
+
+  async function exportFiles() {
+    if (!checked || busy) return
+    start(verify ? '导出并逐字节校验' : '导出', retry?.failures.length ?? count)
+    try {
+      const folder = await exportApproved(session, approval, setProgress, undefined, verify, retry)
+      setRetry(undefined)
+      setNotice(`已导出 ${count} 个文件至「${folder}」。${verify ? '逐字节校验全部一致。' : '文件大小核对一致。'}原文件已保留。`)
+    } catch (reason) {
+      if (reason instanceof PartialExportError) {
+        setRetry(reason.retry)
+        setError(reason.message)
+      } else if (reason instanceof Error && reason.name === 'AbortError') {
+        setNotice('已取消选择保存位置，清单仍保留。')
+      } else {
+        setError(reason instanceof Error ? reason.message : '无法写入文件夹，请检查权限。')
+        setReport(null)
+        setRetry(undefined)
+      }
+    } finally { setBusy('') }
+  }
+
+  const close = () => { if (!busy) { setDrag(false); onClose() } }
+  return <dialog ref={modal} className={`nm-dialog${session.type ? '' : ' nm-intro'}`}
+    aria-labelledby="nm-title" onCancel={e => { e.preventDefault(); close() }}
+    onDragOver={e => { e.preventDefault(); if (!busy) setDrag(true) }}
+    onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrag(false) }}
+    onDrop={e => { e.preventDefault(); setDrag(false); addFiles(Array.from(e.dataTransfer.files)) }}>
+    <header className="nm-header">
+      <span className="nm-mark"><TagIcon /></span>
+      <h2 id="nm-title">命名器</h2>
+      <span className="nm-local">仅在本机处理</span>
+      <button type="button" className="nm-close" onClick={close} disabled={!!busy} aria-label="关闭命名器">×</button>
+    </header>
+    {!session.type ? <div className="nm-choose">
+      <h3>选择命名类型</h3>
+      <button className="nm-rule" onClick={() => { change({ ...session, type: namingType }); focusProduct() }}>
+        <span><strong>{namingType}</strong><small>按商品分别编号，保留文件原格式</small></span>
+        <b aria-hidden="true">→</b>
+      </button>
+      <p>填写商品名称、创作者和商品 ID 后，即可预览完整文件名。</p>
+      {error && <p role="alert">{error}</p>}
+    </div> : <>
+      <div className="nm-body">
+        <fieldset className="nm-editor" disabled={!!busy}>
+          <div className="nm-section"><h3>{editing === null ? '添加商品' : `编辑第 ${editing + 1} 组`}</h3>
+            <span className="nm-rule-name">{namingType}</span>
+          </div>
+          <div className="nm-fields" onPaste={event => {
+            // Single-line inputs silently strip CR/LF before onChange.
+            const text = event.clipboardData.getData('text/plain')
+            const at = text.search(/[\r\n]/)
+            if (at === -1) return
+            event.preventDefault()
+            setError(`粘贴内容第 ${Array.from(text.slice(0, at)).length + 1} 位有换行符，未粘贴。请复制单行文字。`)
+          }}>
+            <label>商品名称
+              <input ref={productInput} list="nm-products" value={draft.product} placeholder="例如 洁柔抽纸" autoComplete="off" {...fieldState('product')}
+                onChange={e => {
+                  const product = e.target.value
+                  const known = history.get(product)
+                  const old = history.get(draft.product)
+                  update({ product, id: known ?? (draft.id === old ? '' : draft.id) })
+                }} />
+              <datalist id="nm-products">{[...history].map(([name, id]) => <option key={name} value={name}>{id}</option>)}</datalist>
+            </label>
+            <label>创作者<input value={draft.creator} placeholder="例如 lh" autoComplete="off" {...fieldState('creator')}
+              onChange={e => update({ creator: e.target.value })}/></label>
+            <label>商品 ID<input value={draft.id} inputMode="numeric" placeholder="输入商品数字 ID" autoComplete="off" {...fieldState('id')}
+              onChange={e => update({ id: e.target.value })}/></label>
+          </div>
+          <div className="nm-guidance" aria-live="polite">
+            {invalid.length ? invalid.map(p =>
+              <p key={p.field} id={'nm-error-' + p.field} className="nm-field-error">{p.message}</p>)
+              : <small>{hasInput && errorInFields ? errorInFields : '请勿输入空格或符号，商品 ID 仅用数字 0–9。'}</small>}
+          </div>
+          <div className="nm-preview">
+            <div><span>命名预览</span><small>北京时间 · {day}</small></div>
+            <strong aria-live="polite">{hasPreview ? filename(current, previous + 1,
+              extension(draft.sources[0]?.name || '示例.mp4')) : '填写上方三项信息后显示完整文件名'}</strong>
+            <small>{draft.sources.length ? '按添加顺序编号，保留每个文件的原后缀' : '暂以 .mp4 为例，添加文件后以原后缀为准'}</small>
+          </div>
+          <div className={`nm-drop${drag ? ' is-dragging' : ''}`}>
+            <strong>拖入视频或图片</strong>
+            <div>
+              <button type="button" disabled={!!errorInFields} onClick={() => pickFiles.current?.click()}>选择文件</button>
+              <button type="button" disabled={!!errorInFields} onClick={() => pickFolder.current?.click()}>选择文件夹</button>
+            </div>
+            <input ref={pickFiles} type="file" multiple hidden accept={acceptMedia}
+              onChange={e => { addFiles(Array.from(e.target.files || [])); e.target.value = '' }} />
+            <input ref={pickFolder} type="file" multiple hidden {...{ webkitdirectory: '', directory: '' }}
+              onChange={e => { addFiles(Array.from(e.target.files || [])); e.target.value = '' }} />
+          </div>
+          {draftRows.length > 0 && <><p className="nm-subtitle">本组 {draftRows.length} 个文件 · 原名与新名称</p>
+            <Names rows={draftRows} remove={index => update({ sources: draft.sources.filter((_, n) => n !== index) })} /></>}
+          <div className="nm-actions">
+            {hasInput && <button onClick={() => {
+              if (draft.sources.length && !window.confirm('放弃本组未暂存的修改？')) return
+              change({ ...session, editing: null, draft: blankGroup(editing === null ? draft.creator : groups[editing].creator) })
+            }}>{editing === null ? '清除本组' : '取消编辑'}</button>}
+            <button className="nm-stage" disabled={!!errorInFields || !draft.sources.length} onClick={stageGroup}>
+              {editing === null ? '确认命名并暂存' : '保存修改'}</button>
+          </div>
+        </fieldset>
+        <section className="nm-queue" aria-label="待导出清单">
+          <div className="nm-section">
+            <h3>待导出清单 <span>{groups.length} 组</span></h3>
+            <button className="nm-plain" disabled={!!busy} onClick={() => {
+              if (window.confirm('清空本次任务？暂存的命名、文件关联和未保存的输入都会移除，电脑里的文件不会删除。')) change(emptySession())
+            }}>清空本次任务</button>
+          </div>
+          {retry && <section className="nm-failures" aria-label="导出失败明细">
+            <strong>待重试 · {retry.failures.length} 个文件</strong>
+            <small>成功项已保留在「{retry.folder.name}」。修改清单或刷新会结束本次重试。</small>
+            <ol>{retry.failures.map(({ row, reason }) => <li key={row.name}>
+              <b>第 {row.group + 1} 组 · {row.source.name}</b><span>{reason}</span>
+            </li>)}</ol>
+            <button disabled={!!busy} onClick={() => retryFiles.current?.click()}>重新关联失败的原文件</button>
+            <input ref={retryFiles} type="file" multiple hidden accept={acceptMedia} onChange={e => void reconnect(e.target)} />
+          </section>}
+          {report && <CheckReport report={report} />}
+          {missing && <div className="nm-relink">
+            <span>清单已恢复。请重新选择原文件，系统会核对文件内容并按原顺序关联。</span>
+            <button disabled={!!busy} onClick={() => matchFiles.current?.click()}>重新关联原文件</button>
+            <button disabled={!!busy} onClick={() => matchFolder.current?.click()}>关联文件夹</button>
+            <input hidden type="file" multiple ref={matchFiles} accept={acceptMedia} onChange={e => reconnect(e.target)} />
+            <input hidden type="file" multiple ref={matchFolder} {...{ webkitdirectory: '', directory: '' }} onChange={e => reconnect(e.target)} />
+          </div>}
+          {!groups.length ? <div className="nm-empty">
+            <span aria-hidden="true"><TagIcon /></span>
+            <strong>暂存的商品将显示在这里</strong>
+            <p>每个商品从 01 开始编号，同一商品继续编号。<br />全部暂存后，检查命名再一起导出。</p>
+          </div> : <div className="nm-groups">{groups.map((g, index) => {
+            const rows = saved[index]
+            const messages = issues.filter(i => i.group === index)
+            return <article className={`nm-group${messages.length ? ' nm-invalid' : ''}${editing === index ? ' nm-editing' : ''}`} key={index}>
+              <div className="nm-group-head">
+                <b>{serial(index + 1)}</b>
+                <div><strong>{g.product}</strong><small>{g.creator} · ID {g.id} · {g.date}</small></div>
+                <button className="nm-plain" disabled={!!busy || index === editing} onClick={() => editGroup(index)}>{editing === index ? '编辑中' : '编辑'}</button>
+                <button className="nm-plain" disabled={!!busy || editing !== null} onClick={() => removeGroup(index)}>移除</button>
+              </div>
+              {messages.map(m => <p key={m.message} className="nm-field-error">{m.message}</p>)}
+              <GroupDetails rows={rows} />
+            </article>
+          })}</div>}
+        </section>
+      </div>
+      <footer className="nm-footer">
+        <div aria-live="polite">
+          {!memoryOK && <p role="alert">浏览器无法保存本次清单，刷新网页将丢失文件关联。</p>}
+          {error && <p role="alert">{error}</p>}
+          {notice && <p className="nm-notice">{notice}</p>}
+          {busy && <div className="nm-progress"><span>正在{busy} {progress} / {progressTotal}</span><progress value={progress} max={progressTotal}/></div>}
+          {!busy && checked && !retry && !notice && <p className="nm-notice">✓ 检查通过 · {count} / {count} 个文件，可手动确认导出。</p>}
+          {!busy && !!issues.length && <p role="alert">检查未通过 · {issues.length} 项问题。{issues[0].group >= 0 && `第 ${issues[0].group + 1} 组 · `}{issues[0].message}</p>}
+        </div>
+        <div className="nm-bottom">
+          <div><strong>{quantity}</strong>
+            <small>{hasInput ? '有未暂存的内容，请先保存或清除本组' : retry ? '仅重试失败项，原文件夹和序号不变' : '全部文件将放入同一个新文件夹'}</small>
+            <label className="nm-verify"><input type="checkbox" checked={verify} disabled={!!busy || !!retry}
+              onChange={e => setVerify(e.target.checked)} />导出后逐字节校验 <small>更耗时</small></label>
+          </div>
+          <button disabled={!!busy || !count || hasInput} className="nm-check" onClick={() => void checkAll()}>检查全部命名</button>
+          <button disabled={!!busy || !checked} className="nm-export" onClick={() => void exportFiles()}>{retry ? `仅重试失败项（${retry.failures.length}）` : '确认一键导出'}</button>
+        </div>
+      </footer>
+    </>}
+  </dialog>
+}

@@ -1,0 +1,384 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { build } from 'rolldown'
+
+async function load(name) {
+  const result = await build({
+    input: fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url)),
+    write: false, platform: 'node', output: { format: 'esm' },
+  })
+  const js = result.output.find(item => item.type === 'chunk').code
+  return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`)
+}
+const { emptySession, blankGroup, namingType, stage, fieldError, beijingDay, filename, mediaSource,
+  supportedMedia, buildPlan, validatePlan, inspect, remember, restore, relink, storageKey, collectFiles } = await load('naming')
+const { exportApproved, PartialExportError, reconnectFailures } = await load('namingExport')
+const day = '20261215'
+const product = '洁柔抽纸'
+const productId = '100221822321'
+const second = '立白大师洗衣粉'
+const secondId = '100215481299'
+const file = (name, bytes = 'original') => new File([bytes], name, { lastModified: 98765 })
+const group = (name = product, id = productId, files = [file('one.mp4')]) =>
+  ({ product: name, creator: 'lh', id, date: day, sources: files.map(mediaSource) })
+const queue = (...groups) => ({ ...emptySession(), type: namingType, groups, draft: blankGroup('lh') })
+const review = session => inspect(session, () => {})
+
+test('exact original format, arbitrary-length IDs, numbering, original extension and case', () => {
+  assert.equal(filename(group(), 15, '.mp4'), '信息流-初心-洁柔抽纸-福利价-AN-lh-20261215-15+100221822321.mp4')
+  const files = Array.from({ length: 120 }, (_, i) => file(`part.${i}.MOV`))
+  const [a, b, again] = buildPlan([group(product, productId, files), group(second, secondId), group()])
+  assert.match(a[0].name, /-01\+100221822321\.MOV$/)
+  assert.match(a[99].name, /-100\+/)
+  assert.match(b[0].name, /-01\+100215481299\.mp4$/)
+  assert.match(again[0].name, /-121\+/)
+  const id = '00098765432100123456789'
+  assert.equal(filename(group(second, id), 1, '.JpG'), `信息流-初心-立白大师洗衣粉-福利价-AN-lh-20261215-01+${id}.JpG`)
+  for (const path of ['noextension', '.jpg', 'x.mp4.exe', 'x.', 'x.pdf']) assert.equal(supportedMedia(path), false)
+})
+
+test('Beijing midnight, leap day, 31-day months and edits preserve the staged date', () => {
+  for (const [at, expected] of [['2026-12-31T15:59:59Z','20261231'], ['2026-12-31T16:00:00Z','20270101'],
+    ['2028-02-28T16:00:00Z','20280229'], ['2026-02-28T16:00:00Z','20260301']]) {
+    assert.equal(beijingDay(Date.parse(at)), expected)
+  }
+  const first = stage({ ...queue(), draft: group() }, day)
+  assert.equal(first.draft.creator, 'lh')
+  assert.equal(first.draft.product, '')
+  const next = stage({ ...first, draft: group(second, secondId) }, '20261216')
+  const edited = stage({ ...next, editing: 0, draft: group('新名称', productId) }, '20261217')
+  assert.deepEqual(edited.groups.map(g => g.date), [day, '20261216'])
+  assert.equal(edited.groups[0].product, '新名称')
+})
+
+test('missing or invalid fields and impossible Windows filenames cannot pass', async () => {
+  for (const fields of [{product:' a'}, {creator:' '}, {creator:'a/b'}, {product:'ab\u200bc'},
+    {id:'1.234'}, {id:'123 '}, {product:'a  b'}, {product:'x?*'}]) {
+    assert.ok(fieldError({ ...group(), ...fields }))
+  }
+  for (const changes of [{date:'20260229'}, {product:'商'.repeat(90)}, {sources:[]},
+    {sources:[mediaSource(file('empty.mp4',''))]}, {sources:[mediaSource(file('bad.exe'))]}]) {
+    assert.equal((await review(queue({ ...group(), ...changes }))).approval, null)
+  }
+  assert.equal((await review(queue())).approval, null)
+})
+
+test('only literal Han characters, ASCII letters and digits are allowed, and IDs are ASCII digits only', async () => {
+  for (const char of [' ', '\t', '\n', '\r', '\u00a0', '\u3000', '\u202f', '\u200b', '\u200d', '\u2060',
+    '\ufeff', '\ufe0f', '\u202e', '\u3164', '·', '•', '・', '，', '。', '.', ',', '—', '-', '_', '+', '＋', '－',
+    '（', ')', '【', '】', '\u0301', '/', '\\', ':', '９', 'Ａ', '✋']) {
+    for (const key of ['product','creator','id']) {
+      const g = { ...group(), [key]: '1' + char + '2' }
+      assert.match(fieldError(g), /第 2 位/, JSON.stringify([key, char]))
+      assert.throws(()=> stage({ ...queue(), draft:g }, day), /第 2 位/)
+      assert.ok(validatePlan(queue(g)).length)
+    }
+  }
+  assert.match(fieldError(group('洁柔 抽纸')), /第 3 位的空格/)
+  assert.match(fieldError(group('洁柔·抽纸')), /第 3 位的间隔号「·」/)
+  assert.match(fieldError(group('洁柔\u200b抽纸')), /零宽空格/)
+  assert.match(fieldError(group('𠮷·抽纸')), /第 2 位/)
+  for (const id of ['１２３', '١٢٣', '01a', '1E2', '一二三', '1.0']) assert.match(fieldError(group(product, id)), /商品 ID/)
+  const q = queue({ ...group('洁柔A4纸','00123456',[file('旧 文件·名-v2.MOV')]),creator:'Lh小李2' })
+  assert.equal((await review(q)).approval.rows[0].name,'信息流-初心-洁柔A4纸-福利价-AN-Lh小李2-20261215-01+00123456.MOV')
+})
+
+test('restored invalid inputs report every affected field and block export even if generated names match the fields', async () => {
+  const q = queue({ ...group('洁·柔 纸', '1６3'), creator:'l\u200bh' })
+  const { approval,issues } = await review(q)
+  assert.equal(approval,null)
+  assert.equal(issues.length,3)
+  assert.match(issues[0].message,/第 2 位的间隔号「·」.*第 4 位的空格/)
+  assert.match(issues[1].message,/创作者.*零宽空格/)
+  assert.match(issues[2].message,/商品 ID.*第 2 位.*６/)
+  let opened = false
+  await assert.rejects(exportApproved(q,{ session:q,rows:buildPlan(q.groups).flat() },()=>{},async()=>{opened=true}),/重新检查/)
+  assert.equal(opened,false)
+})
+
+test('the final name is checked literally, including fixed tokens, separators, date, padding and case of the source suffix', () => {
+  const q = queue(group())
+  for (const [token,replacement] of [['信息流','信息'],['初心','初 心'],['-','－'],['福利价','福利价·'],['AN','an'],
+    ['lh','lH'],[day,'20261216'],['-01+','-1+'],['+','＋'],[productId,'001'],['.mp4','.MP4'],['.mp4','.mp4 ']]) {
+    const plan = buildPlan(q.groups)
+    plan[0][0].name = plan[0][0].name.replace(token,replacement)
+    assert.match(validatePlan(q,plan)[0].message,/序号 01 的文件名第 \d+ 位/)
+  }
+  assert.ok(validatePlan(queue(group('纸Ab'),group('纸AB'))).some(e=>e.kind==='product'))
+})
+
+test('checker detects changes in IDs, product associations, creator, sequence, order and naming format', () => {
+  for (const bad of [group(second, productId), group(product, secondId), { ...group(), creator:'xy' }]) {
+    assert.equal(validatePlan(queue(group(),bad))[0].group, 1)
+  }
+  const q = queue(group(product, productId, [file('1.mp4'),file('2.mp4')]))
+  const plan = buildPlan(q.groups)
+  assert.deepEqual(validatePlan(q, plan), [])
+  plan[0][1].name = plan[0][0].name
+  assert.equal(validatePlan(q, plan).length, 2)
+  assert.ok(validatePlan(q,[buildPlan(q.groups)[0].reverse()]).length)
+  for (const value of ['-03+', '-1+', '-01-', '-01 +']) {
+    const rows = buildPlan(q.groups)
+    rows[0][0].name = rows[0][0].name.replace('-01+', value)
+    assert.ok(validatePlan(q, rows).length)
+  }
+})
+
+test('a stale source or an unsaved change blocks approval and even opening a destination picker', async () => {
+  const q = queue(group())
+  const { approval } = await review(q)
+  assert.ok(approval)
+  const pending = { ...q, draft: group() }
+  assert.equal((await review(pending)).approval, null)
+  let opened = 0
+  const pick = () => { ++opened; throw Error() }
+  for (const previous of [null, approval]) {
+    await assert.rejects(exportApproved(pending, previous, () => {}, pick), /检查/)
+  }
+  q.groups[0].product = second
+  await assert.rejects(exportApproved(q, approval, () => {}, pick), /检查/)
+  assert.equal(opened, 0)
+  const unreadable = queue(group())
+  unreadable.groups[0].sources[0].file.slice = () => { throw new Error('missing') }
+  const result = await review(unreadable)
+  assert.match(result.issues[0].message, /无法读取/)
+  assert.equal(result.approval, null)
+})
+
+test('refresh stores metadata only, rejects changed files and restores original order, never approval', async () => {
+  const entries = new Map()
+  globalThis.sessionStorage = { setItem:(k,v) => entries.set(k,v), getItem:k => entries.get(k), removeItem:k => entries.delete(k) }
+  try {
+    const files = [file('first.mov'), file('second.MP4', 'distinct')]
+    const q = queue(group(product, productId, files))
+    assert.ok(remember(q))
+    assert.doesNotMatch(entries.get(storageKey), /"file"|original|approval/)
+    const restored = restore()
+    assert.equal((await review(restored)).approval, null)
+    assert.equal((await review(await relink(restored, [files[1], file('first.mov','changed')]))).approval, null)
+    const ordered = (await review(await relink(restored, files.slice().reverse()))).approval.rows
+    assert.deepEqual(ordered.map(r=>r.source.file), files)
+    const twin = restored.groups[0].sources[0]
+    restored.groups[0].sources = [{ ...twin, path:'a/first.mov' },{ ...twin, path:'b/first.mov' }]
+    assert.equal((await review(await relink(restored,files))).approval, null)
+    assert.ok(remember(emptySession()))
+    assert.equal(entries.size,0)
+    entries.set(storageKey, '{"groups":null}')
+    assert.deepEqual(restore(),emptySession())
+  } finally { delete globalThis.sessionStorage }
+})
+
+function folderStore() {
+  const folders = new Map()
+  const absent = () => { throw new DOMException('missing','NotFoundError') }
+  return { folders, async getDirectoryHandle(name, options) {
+    if (folders.has(name)) return folders.get(name)
+    if (!options?.create) absent()
+    const files = new Map()
+    const folder = { name, files, async getFileHandle(path, opts) {
+      if (!opts?.create && !files.has(path)) absent()
+      return { async createWritable() {
+        let data
+        return {
+          async write(blob) { data = Buffer.from(await blob.arrayBuffer()) },
+          async close() { files.set(path, data) },
+          async abort() {},
+        }
+      }, async getFile() { return { size: files.get(path).length } } }
+    }}
+    folders.set(name,folder)
+    return folder
+  }}
+}
+test('single flat directory, identical binary hashes, original extension, no overwriting previous exports', async () => {
+  const data = [randomBytes(128 * 1024),randomBytes(255),randomBytes(101)]
+  const q = queue(group(product, productId, [file('v.MOV',data[0]),file('v.mp4',data[1])]),
+    group(second,secondId,[file('a.JPEG',data[2])]))
+  const { approval } = await review(q)
+  const parent = folderStore()
+  const updates = []
+  const folder = await exportApproved(q,approval,n=>updates.push(n),async()=>parent)
+  assert.deepEqual(updates,[1,2,3])
+  const files = parent.folders.get(folder).files
+  assert.deepEqual([...files.keys()], [
+    '信息流-初心-洁柔抽纸-福利价-AN-lh-20261215-01+100221822321.MOV',
+    '信息流-初心-洁柔抽纸-福利价-AN-lh-20261215-02+100221822321.mp4',
+    '信息流-初心-立白大师洗衣粉-福利价-AN-lh-20261215-01+100215481299.JPEG',
+  ])
+  const hash = bytes=>createHash('sha256').update(bytes).digest('hex')
+  assert.deepEqual([...files.values()].map(hash),data.map(hash))
+  assert.notEqual(await exportApproved(q,approval,()=>{},async()=>parent),folder)
+  assert.equal(parent.folders.size,2)
+})
+
+test('unwritable target fails safely and reports the number already exported', async () => {
+  const q = queue(group())
+  const { approval } = await review(q)
+  const pick = async () => ({async getDirectoryHandle(name, opts) {
+    if (!opts) throw new DOMException('missing','NotFoundError')
+    return { name, getFileHandle() { throw new DOMException('denied','NotAllowedError') } }
+  }})
+  await assert.rejects(exportApproved(q, approval, ()=>{}, pick), /已导出 0 个文件/)
+})
+
+test('only identical bytes are skipped, including renamed copies across groups', async () => {
+  const reference = Buffer.alloc(8 * 1024 * 1024 + 1, 7)
+  const variants = [0, 4 * 1024 * 1024, reference.length - 1].map(position => {
+    const copy = Buffer.from(reference)
+    copy[position]++
+    return file('same.mov', copy)
+  })
+  const original = file('same.mov', reference)
+  const clone = file('renamed.mp4', reference)
+  const batch = await collectFiles(queue(), [original, clone, ...variants], () => {})
+  assert.equal(batch.duplicates.length, 1)
+  assert.deepEqual(batch.added.map(src => src.file), [original, ...variants])
+  const first = { ...group(), sources: batch.added }
+  const q = queue(first)
+  assert.equal((await collectFiles(q, [clone], () => {})).added.length, 0)
+  assert.equal((await collectFiles({ ...q, editing: 0, draft: group() }, [clone], () => {})).added.length, 1)
+  const report = await review({ ...q, skippedDuplicates: 1 })
+  assert.ok(report.approval)
+  assert.equal(report.skipped, 1)
+  assert.equal(report.duplicates, 0)
+  assert.equal(report.readable, 4)
+  assert.deepEqual(report.approval.rows.map(r => r.sequence), [1, 2, 3, 4])
+})
+
+test('report counts products, continuous sequence, unreadable and duplicate files independently', async () => {
+  const broken = file('missing.png', 'unavailable')
+  broken.slice = () => { throw new Error() }
+  const q = queue(group(), group(second, secondId, [file('duplicate.mov'), broken]), group(product, productId, [file('different.png', 'different')]))
+  const result = await review(q)
+  assert.equal(result.products, 2)
+  assert.equal(result.count, 4)
+  assert.equal(result.readable, 3)
+  assert.equal(result.duplicates, 1)
+  assert.deepEqual(result.issues.map(x=>x.kind), ['duplicate','readable'])
+  assert.equal(result.approval, null)
+  assert.ok((await review(queue(group(),group(second,productId)))).issues.some(e=>e.kind==='product'))
+})
+
+test('relink identical metadata by full contents even in reverse, never one selection for two entries', async () => {
+  const a = file('sample.MOV','abc')
+  const b = file('sample.MOV','abd')
+  const { added } = await collectFiles(queue(), [a, b], () => {})
+  const lost = queue({ ...group(), sources: added.map(({file,...rest})=>rest) })
+  const partial = await relink(lost, [b])
+  assert.deepEqual(partial.groups[0].sources.map(s=>s.file),[undefined,b])
+  assert.equal((await review(partial)).approval, null)
+  const complete = await relink(lost, [b,a])
+  assert.deepEqual(complete.groups[0].sources.map(s=>s.file), [a,b])
+  assert.ok((await review(complete)).approval)
+  assert.ok((await relink(lost,[file(a.name,'xyz')])).groups[0].sources.every(s=>!s.file))
+  const legacy = queue({ ...group(), sources: added.map(({file,fingerprint,...rest})=>rest) })
+  assert.ok((await relink(legacy,[b])).groups[0].sources.every(s=>!s.file))
+  assert.ok((await relink(legacy,[b,a])).groups[0].sources.every(s=>!s.file))
+})
+
+function testDestination() {
+  const files = new Map(), writes = [], removed = []
+  const faults = new Map()
+  const folder = {
+    name:'test',
+    async removeEntry(name) { removed.push(name); files.delete(name) },
+    async getFileHandle(name,options) {
+      if (!files.has(name)) {
+        if (!options?.create) throw new DOMException('missing','NotFoundError')
+        files.set(name, file(name,''))
+      }
+      return {
+        name,
+        async isSameEntry(handle) { return name === handle.name },
+        async getFile() { return files.get(name) },
+        async createWritable() {
+          writes.push(name)
+          const problem = faults.get(name)
+          if (problem === 'denied') throw new DOMException('denied','NotAllowedError')
+          let data
+          return {
+            async write(blob) {
+              if (problem === 'write') throw new Error()
+              data = Buffer.from(await blob.arrayBuffer())
+              if (problem === 'corrupt') data[data.length - 1] ^= 1
+            },
+            async close() { files.set(name, file(name, data)) },
+            async abort() {},
+          }
+        },
+      }
+    }
+  }
+  const pick = async () => ({ async getDirectoryHandle(name,opts) {
+    if (!opts?.create) throw new DOMException('missing','NotFoundError')
+    return folder
+  } })
+  return { folder, pick, files, writes, removed, faults }
+}
+
+test('failed write and byte mismatch are cleaned up, retry writes only those files under the same names', async () => {
+  const q = queue(group(product,productId,[file('a.mp4','a'),file('b.mp4','b'),file('c.mp4','c'),file('d.mp4','d'),file('e.mp4','e')]))
+  const { approval } = await review(q)
+  const [a,b,c,d,e] = approval.rows.map(r=>r.name)
+  const dest = testDestination()
+  dest.faults.set(b,'denied')
+  dest.faults.set(c,'write')
+  dest.faults.set(d,'corrupt')
+  const error = await exportApproved(q,approval,()=>{},dest.pick,true).catch(e=>e)
+  assert.ok(error instanceof PartialExportError)
+  assert.equal(error.retry.folder,dest.folder)
+  assert.deepEqual(error.retry.failures.map(f=>f.row.name),[b,c,d])
+  assert.match(error.retry.failures[2].reason,/逐字节/)
+  assert.deepEqual([...dest.files.keys()],[a,e])
+  assert.deepEqual(dest.removed,[b,c,d])
+  const tampered = { ...error.retry, failures: error.retry.failures.map(f => ({ ...f, row: { ...f.row, name:f.row.name + '·' } })) }
+  await assert.rejects(exportApproved(q,approval,()=>{},dest.pick,true,tampered), /重试清单已改变/)
+  dest.faults.clear()
+  const updates=[]
+  const noPicker = () => { throw Error('unexpected picker') }
+  await assert.rejects(exportApproved({...q},approval,()=>{},noPicker,true,error.retry), /重新检查/)
+  const folder = await exportApproved(q,approval,n=>updates.push(n),noPicker,true,error.retry)
+  assert.equal(folder,dest.folder.name)
+  assert.deepEqual(updates,[1,2,3])
+  assert.deepEqual(dest.writes,[a,b,c,d,e,b,c,d])
+  assert.equal(await dest.files.get(d).text(),'d')
+})
+
+test('a moved source leaves no placeholder, retry accepts only original bytes and preserves previous successes', async () => {
+  const files = [file('a.mp4','abc'),file('b.mp4','def')]
+  const { added } = await collectFiles(queue(), files, () => {})
+  const q = queue({ ...group(), sources:added })
+  const { approval } = await review(q)
+  const dest = testDestination()
+  files[0].slice = () => { throw new Error('moved') }
+  const error = await exportApproved(q,approval,()=>{},dest.pick,true).catch(e=>e)
+  assert.ok(error instanceof PartialExportError)
+  assert.equal(dest.files.size,1)
+  assert.equal(dest.writes.length,1)
+  assert.equal(dest.removed.length,0)
+  const wrong = await reconnectFailures(error.retry,[file('a.mp4','abx')],()=>{})
+  assert.equal(wrong.matched,0)
+  const recovered = await reconnectFailures(wrong.retry,[file('a.mp4','abc')],()=>{})
+  assert.equal(recovered.matched,1)
+  const updated = recovered.retry.approval
+  await exportApproved(updated.session,updated,()=>{},dest.pick,true,recovered.retry)
+  assert.ok((await review(updated.session)).approval)
+  assert.equal(await dest.files.get(approval.rows[0].name).text(),'abc')
+  assert.equal(dest.writes.length,2)
+})
+
+test('neither failure cleanup nor retry overwrites an unrelated existing target', async () => {
+  const q = queue(group())
+  const { approval } = await review(q)
+  const dest = testDestination()
+  const name = approval.rows[0].name
+  dest.files.set(name, file(name,'someone else'))
+  const failure = await exportApproved(q,approval,()=>{},dest.pick).catch(e=>e)
+  assert.ok(failure instanceof PartialExportError)
+  await assert.rejects(exportApproved(q,approval,()=>{},dest.pick,false,failure.retry),PartialExportError)
+  assert.deepEqual(dest.writes,[])
+  assert.deepEqual(dest.removed,[])
+  assert.equal(await dest.files.get(name).text(),'someone else')
+})
