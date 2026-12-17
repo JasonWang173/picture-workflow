@@ -13,7 +13,7 @@ async function load(name) {
   return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`)
 }
 const { emptySession, blankGroup, namingType, stage, fieldError, beijingDay, filename, mediaSource,
-  supportedMedia, buildPlan, validatePlan, inspect, remember, restore, relink, storageKey, collectFiles } = await load('naming')
+  supportedMedia, buildPlan, validatePlan, inspect, checkSummary, remember, restore, relink, storageKey, collectFiles } = await load('naming')
 const { exportApproved, PartialExportError, reconnectFailures } = await load('namingExport')
 const day = '20261215'
 const product = '洁柔抽纸'
@@ -110,9 +110,12 @@ test('the final name is checked literally, including fixed tokens, separators, d
 })
 
 test('checker detects changes in IDs, product associations, creator, sequence, order and naming format', () => {
-  for (const bad of [group(second, productId), group(product, secondId), { ...group(), creator:'xy' }]) {
-    assert.equal(validatePlan(queue(group(),bad))[0].group, 1)
+  for (const bad of [group(second, productId), group(product, secondId)]) {
+    const conflicts = validatePlan(queue(group(),bad,group()))
+    assert.deepEqual(conflicts.map(i=>i.group),[0,1,2])
+    assert.ok(conflicts.every(i=>i.kind==='product' && i.sequence===undefined))
   }
+  assert.equal(validatePlan(queue(group(),{ ...group(), creator:'xy' }))[0].group, 1)
   const q = queue(group(product, productId, [file('1.mp4'),file('2.mp4')]))
   const plan = buildPlan(q.groups)
   assert.deepEqual(validatePlan(q, plan), [])
@@ -257,8 +260,37 @@ test('report counts products, continuous sequence, unreadable and duplicate file
   assert.equal(result.readable, 3)
   assert.equal(result.duplicates, 1)
   assert.deepEqual(result.issues.map(x=>x.kind), ['duplicate','readable'])
+  assert.deepEqual(result.issues.map(x=>[x.group,x.sequence]), [[1,1],[1,2]])
+  assert.deepEqual(checkSummary(result).filter(i=>i.bad).map(i=>i.label),['重复文件','文件可读性'])
   assert.equal(result.approval, null)
   assert.ok((await review(queue(group(),group(second,productId)))).issues.some(e=>e.kind==='product'))
+})
+
+test('review covers all 156 files in order and uses actual totals for the seven checks', async () => {
+  const q = queue(...Array.from({length:8}, (_,i)=>group('商品'+i, String(800+i),
+    Array.from({length:i<4 ? 20 : 19}, (_,j)=>file(j+'.MP4',i+'-'+j)))))
+  const steps = []
+  const result = await inspect(q, (n,issues) => {
+    assert.equal(issues.length,0)
+    steps.push(n)
+  })
+  assert.deepEqual(steps,Array.from({length:156},(_,i)=>i+1))
+  assert.deepEqual(result.approval.rows,buildPlan(q.groups).flat())
+  assert.deepEqual(checkSummary(result).map(i=>[i.label,i.value,i.bad]),[
+    ['商品数量','8 个',false],['文件总数','156 个',false],['命名格式','全部正确',false],
+    ['商品 ID','对应一致',false],['文件序号','连续无缺失',false],['重复文件','0 个',false],
+    ['文件可读性','全部正常',false],
+  ])
+})
+
+test('review pinpoints missing files in continued groups and never claims a complete duplicate check', async () => {
+  const q = queue(group(),group(product, productId,[file('1.mov','x'),file('2.mov','y'),file('3.mov','z')]))
+  delete q.groups[1].sources[0].file
+  delete q.groups[1].sources[2].file
+  const result = await review(q)
+  assert.equal(result.approval,null)
+  assert.deepEqual(result.issues.map(i=>[i.group,i.sequence]),[[1,2],[1,4]])
+  assert.deepEqual(checkSummary(result).filter(i=>i.bad).map(i=>i.value),['未检查完整','2 / 4 正常'])
 })
 
 test('relink identical metadata by full contents even in reverse, never one selection for two entries', async () => {

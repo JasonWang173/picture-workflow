@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   acceptMedia, beijingDay, blankGroup, buildPlan, collectFiles, emptySession, extension, fieldProblems, filename,
   inspect, namingType, pending, previewRows, relink, remember, restore, serial,
-  stage, type Group, type Inspection, type Row, type Session,
+  stage, type Group, type Inspection, type Issue, type Row, type Session,
 } from './naming'
+import NamingCheck, { CheckReport } from './NamingCheck'
 import { exportApproved, PartialExportError, reconnectFailures, type Retry } from './namingExport'
 
 function sizeLabel(bytes: number) {
@@ -36,35 +37,6 @@ function GroupDetails({ rows }: { rows: Row[] }) {
   </details>
 }
 
-function CheckReport({ report }: { report: Inspection }) {
-  const { issues, products, count, readable, duplicates, skipped } = report
-  const checks = [
-    ['format', '命名格式', '字符、分隔符与原后缀正确'],
-    ['product', '商品 ID', '对应一致'],
-    ['sequence', '文件序号', '连续无缺失'],
-    ['duplicate', '重复文件', `${duplicates} 个`],
-    ['readable', '原文件可读', `${readable} / ${count}`],
-  ] as const
-  const failed = new Set(issues.map(issue => issue.kind))
-  if (failed.has('id')) {
-    failed.add('format')
-    failed.add('product')
-  }
-  return <section className="nm-report" aria-label="命名检查报告">
-    <header><strong>命名检查报告</strong><span>{products} 个商品 · {count} 个文件</span></header>
-    <dl>{checks.map(([kind, label, detail]) => {
-      const bad = failed.has(kind)
-      const incomplete = !bad && kind === 'duplicate' && readable !== count
-      return <div key={kind} className={bad || incomplete ? 'nm-problem' : ''}>
-        <dt>{label}</dt>
-        <dd>{incomplete ? '未检查完整' : bad ? (kind === 'duplicate' || kind === 'readable' ? detail : '需核对') : '✓ ' + detail}</dd>
-      </div>
-    })}</dl>
-    {!!skipped && <p>本次添加时已跳过 {skipped} 个内容完全相同的副本。</p>}
-    <small>仅检查清单内的商品名与 ID 对应关系，首次填写请对照商品资料。</small>
-  </section>
-}
-
 function nextDayDelay() {
   return 86400000 - (Date.now() + 8 * 3600000) % 86400000 + 30
 }
@@ -76,6 +48,8 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
   const [progress, setProgress] = useState(0)
   const [progressTotal, setProgressTotal] = useState(0)
   const [report, setReport] = useState<Inspection | null>(null)
+  const [reviewOpen, setReviewOpen] = useState(false)
+  const [liveIssues, setLiveIssues] = useState<Issue[]>([])
   const [retry, setRetry] = useState<Retry>()
   const [verify, setVerify] = useState(false)
   const retryFiles = useRef<HTMLInputElement>(null)
@@ -125,8 +99,8 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
   }, [busy])
 
   useEffect(() => {
-    if (open && report) modal.current?.querySelector(retry ? '.nm-failures' : '.nm-report')?.scrollIntoView({ block: 'nearest' })
-  }, [report, open, retry])
+    if (open && report && !reviewOpen) modal.current?.querySelector(retry ? '.nm-failures' : '.nm-report')?.scrollIntoView({ block: 'nearest' })
+  }, [report, open, retry, reviewOpen])
 
   if (!open) return null
 
@@ -151,6 +125,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
 
   function change(next: Session) {
     if (busy) return
+    setReviewOpen(false)
     setReport(null)
     setRetry(undefined)
     setError('')
@@ -249,15 +224,29 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
     start('检查', count)
     setRetry(undefined)
     setReport(null)
+    setLiveIssues([])
+    setReviewOpen(true)
+    let lastUpdate = 0
     try {
-      setReport(await inspect(session, setProgress))
+      const result = await inspect(session, (done, issues) => {
+        // Publish completed rows together to avoid re-rendering a long list for each file.
+        const now = performance.now()
+        if (done !== 1 && now - lastUpdate < 50) return
+        lastUpdate = now
+        setProgress(done)
+        setLiveIssues(issues.slice())
+      })
+      setProgress(result.count)
+      setReport(result)
     } catch {
+      setReviewOpen(false)
       setError('检查中断，请确认原文件仍可访问后重试。')
     } finally { setBusy('') }
   }
 
   async function exportFiles() {
     if (!checked || busy) return
+    setReviewOpen(false)
     start(verify ? '导出并逐字节校验' : '导出', retry?.failures.length ?? count)
     try {
       const folder = await exportApproved(session, approval, setProgress, undefined, verify, retry)
@@ -375,7 +364,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
             <button disabled={!!busy} onClick={() => retryFiles.current?.click()}>重新关联失败的原文件</button>
             <input ref={retryFiles} type="file" multiple hidden accept={acceptMedia} onChange={e => void reconnect(e.target)} />
           </section>}
-          {report && <CheckReport report={report} />}
+          {report && <CheckReport report={report} onDetails={!retry && !busy ? () => setReviewOpen(true) : undefined} />}
           {missing && <div className="nm-relink">
             <span>清单已恢复。请重新选择原文件，系统会核对文件内容并按原顺序关联。</span>
             <button disabled={!!busy} onClick={() => matchFiles.current?.click()}>重新关联原文件</button>
@@ -397,7 +386,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
                 <button className="nm-plain" disabled={!!busy || index === editing} onClick={() => editGroup(index)}>{editing === index ? '编辑中' : '编辑'}</button>
                 <button className="nm-plain" disabled={!!busy || editing !== null} onClick={() => removeGroup(index)}>移除</button>
               </div>
-              {messages.map(m => <p key={m.message} className="nm-field-error">{m.message}</p>)}
+              {[...new Set(messages.map(m => m.message))].map(message => <p key={message} className="nm-field-error">{message}</p>)}
               <GroupDetails rows={rows} />
             </article>
           })}</div>}
@@ -409,7 +398,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
           {error && <p role="alert">{error}</p>}
           {notice && <p className="nm-notice">{notice}</p>}
           {busy && <div className="nm-progress"><span>正在{busy} {progress} / {progressTotal}</span><progress value={progress} max={progressTotal}/></div>}
-          {!busy && checked && !retry && !notice && <p className="nm-notice">✓ 检查通过 · {count} / {count} 个文件，可手动确认导出。</p>}
+          {!busy && checked && !retry && !notice && <p className="nm-notice">✓ 检查通过，可以导出</p>}
           {!busy && !!issues.length && <p role="alert">检查未通过 · {issues.length} 项问题。{issues[0].group >= 0 && `第 ${issues[0].group + 1} 组 · `}{issues[0].message}</p>}
         </div>
         <div className="nm-bottom">
@@ -418,10 +407,14 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
             <label className="nm-verify"><input type="checkbox" checked={verify} disabled={!!busy || !!retry}
               onChange={e => setVerify(e.target.checked)} />导出后逐字节校验 <small>更耗时</small></label>
           </div>
-          <button disabled={!!busy || !count || hasInput} className="nm-check" onClick={() => void checkAll()}>检查全部命名</button>
+          {busy === '检查' ? <button className="nm-check" onClick={() => setReviewOpen(true)}>查看检查进度</button>
+            : <button disabled={!!busy || !count || hasInput} className="nm-check" onClick={() => void checkAll()}>检查全部命名</button>}
           <button disabled={!!busy || !checked} className="nm-export" onClick={() => void exportFiles()}>{retry ? `仅重试失败项（${retry.failures.length}）` : '确认一键导出'}</button>
         </div>
       </footer>
+      {reviewOpen && <NamingCheck groups={groups} plan={saved} count={count}
+        done={report?.count ?? progress} issues={report?.issues ?? liveIssues} report={report}
+        verify={verify} onVerify={setVerify} onClose={() => setReviewOpen(false)} onExport={() => void exportFiles()} />}
     </>}
   </dialog>
 }

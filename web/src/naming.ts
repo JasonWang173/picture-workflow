@@ -9,7 +9,8 @@ export type Source = { name: string; size: number; modified: number; path: strin
 export type Group = { product: string; creator: string; id: string; date: string; sources: Source[] }
 export type Session = { type: '' | typeof namingType; groups: Group[]; draft: Group; editing: number | null; skippedDuplicates?: number }
 export type Row = { group: number; source: Source; sequence: number; name: string }
-export type Issue = { group: number; message: string; kind: 'format' | 'id' | 'product' | 'sequence' | 'duplicate' | 'readable' }
+// A missing sequence denotes a problem with the entire group.
+export type Issue = { group: number; sequence?: number; message: string; kind: 'format' | 'id' | 'product' | 'sequence' | 'duplicate' | 'readable' }
 export type Approved = { session: Session; rows: Row[] }
 export type Inspection = Awaited<ReturnType<typeof inspect>>
 
@@ -184,9 +185,9 @@ function validDay(day: string) {
 export function validatePlan(session: Session, plan = buildPlan(session.groups)): Issue[] {
   const issues: Issue[] = []
   const seen = new Set<string>()
-  function flag(group: number, message: string, kind: Issue['kind'] = 'format') {
-    const key = `${group}-${message}`
-    if (!seen.has(key)) issues.push({ group, message, kind })
+  function flag(group: number, message: string, kind: Issue['kind'] = 'format', sequence?: number) {
+    const key = `${group}-${sequence}-${message}`
+    if (!seen.has(key)) issues.push({ group, sequence, message, kind })
     seen.add(key)
   }
   if (session.type !== namingType || !session.groups.length || pending(session)) {
@@ -195,6 +196,8 @@ export function validatePlan(session: Session, plan = buildPlan(session.groups))
   if (session.groups.length !== plan.length) flag(-1, '待导出商品组数不符', 'sequence')
   const byId = new Map<string, string>()
   const byName = new Map<string, string>()
+  const conflictingIds = new Set<string>()
+  const conflictingNames = new Set<string>()
   const counts = new Map<string, number>()
   const names = new Set<string>()
   const encoder = new TextEncoder()
@@ -206,8 +209,8 @@ export function validatePlan(session: Session, plan = buildPlan(session.groups))
     if (!g.sources.length || plan[i]?.length !== g.sources.length) flag(i, '待导出文件数量不符', 'sequence')
     if (g.creator !== session.groups[0].creator) flag(i, '创作者与第 1 组不一致，请核对')
     const product = g.product.toLowerCase()
-    if (byId.has(g.id) && byId.get(g.id) !== g.product) flag(i, '同一个商品 ID 对应了不同商品名称或大小写', 'product')
-    if (byName.has(product) && byName.get(product) !== g.id) flag(i, '同一个商品名称对应了不同 ID', 'product')
+    if (byId.has(g.id) && byId.get(g.id) !== g.product) conflictingIds.add(g.id)
+    if (byName.has(product) && byName.get(product) !== g.id) conflictingNames.add(product)
     byName.set(product, g.id)
     byId.set(g.id, g.product)
     for (const [position, row] of (plan[i] || []).entries()) {
@@ -217,23 +220,28 @@ export function validatePlan(session: Session, plan = buildPlan(session.groups))
       counts.set(g.id, pos)
       const src = row.source
       const suffix = extension(src.name)
-      if (!supportedMedia(src.name) || !src.size) flag(i, '包含空文件或不支持的扩展名')
-      if (!src.file) flag(i, '需要重新关联原文件', 'readable')
+      if (!supportedMedia(src.name) || !src.size) flag(i, '空文件或不支持的扩展名', 'format', row.sequence)
+      if (!src.file) flag(i, '需要重新关联原文件', 'readable', row.sequence)
       const expected = ['信息流', '初心', g.product, '福利价', 'AN', g.creator, g.date, String(pos).padStart(2, '0')].join('-')
         + '+' + g.id + suffix
       if (row.group !== i || src !== g.sources[position] || row.sequence !== pos)
-        flag(i, '文件顺序或序号异常', 'sequence')
-      if (row.name !== expected) flag(i, nameMismatch(row.name, expected, pos))
+        flag(i, '文件顺序或序号异常', 'sequence', row.sequence)
+      if (row.name !== expected) flag(i, nameMismatch(row.name, expected, pos), 'format', row.sequence)
       const key = row.name.normalize('NFC').toLowerCase()
-      if (names.has(key)) flag(i, '存在重名文件', 'format')
+      if (names.has(key)) flag(i, '存在重名文件', 'format', row.sequence)
       names.add(key)
-      if (encoder.encode(row.name).length > 255) flag(i, '文件名过长，请缩短商品名称或创作者')
+      if (encoder.encode(row.name).length > 255) flag(i, '文件名过长，请缩短商品名称或创作者', 'format', row.sequence)
     }
+  })
+  // Surface both sides of a conflict, including any earlier batches of this product.
+  session.groups.forEach((g, i) => {
+    if (conflictingIds.has(g.id)) flag(i, '同一个商品 ID 对应了不同商品名称或大小写', 'product')
+    if (conflictingNames.has(g.product.toLowerCase())) flag(i, '同一个商品名称对应了不同 ID', 'product')
   })
   return issues
 }
 
-export async function inspect(session: Session, progress: (done: number) => void) {
+export async function inspect(session: Session, progress: (done: number, issues: readonly Issue[]) => void) {
   const plan = buildPlan(session.groups)
   const issues = validatePlan(session, plan)
   const rows = plan.flat()
@@ -245,24 +253,41 @@ export async function inspect(session: Session, progress: (done: number) => void
       try {
         const key = await fingerprint(await readableFile(src))
         if (src.fingerprint && src.fingerprint !== key) throw new Error()
-        readable++
         const first = seen.get(key)
         if (first && await sameBytes(first.source.file!, src.file)) {
           duplicates++
-          issues.push({ group: row.group, kind: 'duplicate',
+          issues.push({ group: row.group, sequence: row.sequence, kind: 'duplicate',
             message: `序号 ${serial(row.sequence)}「${src.name}」与第 ${first.group + 1} 组序号 ${serial(first.sequence)} 内容重复` })
         } else seen.set(key, row)
+        readable++
       } catch {
-        issues.push({ group: row.group, kind: 'readable', message: `无法读取或核对序号 ${serial(row.sequence)}「${src.name}」，请重新添加` })
+        issues.push({ group: row.group, sequence: row.sequence, kind: 'readable', message: `无法读取或核对序号 ${serial(row.sequence)}「${src.name}」，请重新添加` })
       }
     }
-    if (index % 32 === 0 || index === rows.length - 1) progress(index + 1)
+    progress(index + 1, issues)
   }
   return {
     issues, approval: issues.length ? null : { session, rows },
     products: new Set(session.groups.map(g => g.id)).size, count: rows.length,
     readable, duplicates, skipped: session.skippedDuplicates ?? 0,
   }
+}
+
+export function checkSummary(report: Inspection) {
+  const { issues, count, products, readable, duplicates } = report
+  const failed = new Set(issues.map(issue => issue.kind))
+  const incomplete = readable !== count
+  const invalidFormat = failed.has('format') || failed.has('id')
+  const invalidProduct = failed.has('product') || failed.has('id')
+  return [
+    { label: '商品数量', value: `${products} 个`, bad: !products },
+    { label: '文件总数', value: `${count} 个`, bad: !count },
+    { label: '命名格式', value: invalidFormat ? '需核对' : '全部正确', bad: invalidFormat },
+    { label: '商品 ID', value: invalidProduct ? '需核对' : '对应一致', bad: invalidProduct },
+    { label: '文件序号', value: failed.has('sequence') ? '需核对' : '连续无缺失', bad: failed.has('sequence') },
+    { label: '重复文件', value: incomplete ? (duplicates ? `至少 ${duplicates} 个` : '未检查完整') : `${duplicates} 个`, bad: incomplete || duplicates > 0 },
+    { label: '文件可读性', value: incomplete ? `${readable} / ${count} 正常` : '全部正常', bad: incomplete },
+  ]
 }
 
 export function remember(session: Session) {

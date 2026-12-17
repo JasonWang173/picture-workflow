@@ -1,0 +1,107 @@
+import { useLayoutEffect, useMemo, useRef } from 'react'
+import { checkSummary, serial, type Group, type Inspection, type Issue, type Row } from './naming'
+
+export function CheckReport({ report, onDetails }: { report: Inspection; onDetails?: () => void }) {
+  return <section className="nm-report" aria-label="命名检查报告">
+    <header><strong>检查汇总</strong>
+      {onDetails && <button type="button" className="nm-plain" onClick={onDetails}>查看全部文件名</button>}
+    </header>
+    <dl>{checkSummary(report).map(({ label, value, bad }) =>
+      <div key={label} className={bad ? 'nm-problem' : ''}>
+        <dt><b aria-hidden="true">{bad ? '!' : '✓'}</b>{label}</dt>
+        <dd>{value}</dd>
+      </div>
+    )}</dl>
+    {!!report.skipped && <p>添加时已跳过 {report.skipped} 个完全相同的副本。</p>}
+    <small>商品 ID 仅核对清单内的对应关系，首次填写请对照商品资料。</small>
+  </section>
+}
+
+type CheckProps = {
+  groups: Group[]
+  plan: Row[][]
+  count: number
+  done: number
+  issues: Issue[]
+  report: Inspection | null
+  verify: boolean
+  onVerify: (checked: boolean) => void
+  onClose: () => void
+  onExport: () => void
+}
+
+export default function NamingCheck({
+  groups, plan, count, done, issues, report, verify, onVerify, onClose, onExport,
+}: CheckProps) {
+  const modal = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const dialog = modal.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+
+  const problems = useMemo(() => {
+    const map = new Map<string, string[]>()
+    for (const issue of issues) {
+      const key = issue.sequence === undefined ? String(issue.group) : issue.group + '-' + issue.sequence
+      const messages = map.get(key) ?? []
+      messages.push(issue.message)
+      map.set(key, messages)
+    }
+    return map
+  }, [issues])
+
+  const approved = !!report?.approval
+  const status = !report ? '正在检查命名' : approved ? '检查通过，可以导出' : '检查未通过，请修改后重新检查'
+  let position = 0
+  return <dialog ref={modal} className="nm-review" aria-labelledby="nm-review-title"
+    onCancel={e => { e.preventDefault(); e.stopPropagation(); onClose() }}
+    onDragOver={e => { e.preventDefault(); e.stopPropagation() }}
+    onDrop={e => { e.preventDefault(); e.stopPropagation() }}>
+    <header className="nm-review-header">
+      <h2 id="nm-review-title">命名检查</h2>
+      <span>已检查 {done} / {count} 个文件</span>
+      <button type="button" className="nm-close" aria-label="关闭命名检查" onClick={onClose}>×</button>
+    </header>
+    <progress className="nm-review-progress" aria-label="命名检查进度" value={done} max={count} />
+    <div className="nm-review-body">
+      <div className="nm-review-list" role="region" aria-label="全部导出文件名" tabIndex={0}>
+        {plan.map((rows, index) => {
+          const groupIssues = problems.get(String(index))
+          return <section key={index}>
+            <h3><span>{serial(index + 1)}</span>{groups[index].product}<small>{rows.length} 个文件</small></h3>
+            {groupIssues?.map(message => <p className="nm-review-error" key={message}>{message}</p>)}
+            <ol>{rows.map(row => {
+              const number = ++position
+              const errors = problems.get(index + '-' + row.sequence)
+              const failed = !!groupIssues || !!errors
+              const pending = number > done
+              const label = pending ? '待检查' : failed ? '需核对' : '检查通过'
+              return <li key={row.sequence} className={pending ? 'is-pending' : failed ? 'is-failed' : 'is-passed'}>
+                <span className="nm-review-name">{row.name}</span>
+                <b role="img" aria-label={label}>{pending ? '·' : failed ? '!' : '✓'}</b>
+                {!pending && errors?.map(message => <p key={message}>{message}</p>)}
+              </li>
+            })}</ol>
+          </section>
+        })}
+      </div>
+      <aside className="nm-review-summary">
+        {report ? <CheckReport report={report} /> : <p>正在逐个核对文件，完成后显示检查汇总。</p>}
+      </aside>
+    </div>
+    <footer className="nm-review-footer">
+      <div className="nm-review-decision">
+        <strong className={report && !approved ? 'nm-problem' : ''} role="status">{status}</strong>
+        {report && !approved
+          ? <button type="button" className="nm-plain" onClick={() => {
+            modal.current?.querySelector('.nm-review-error, .is-failed')?.scrollIntoView({ block: 'center' })
+          }}>定位首个问题</button>
+          : <label className="nm-verify"><input type="checkbox" checked={verify}
+            onChange={e => onVerify(e.target.checked)} />导出后逐字节校验</label>}
+      </div>
+      <button type="button" onClick={onClose}>{report ? '返回清单' : '后台检查'}</button>
+      <button type="button" className="nm-export" disabled={!approved} onClick={onExport}>确认一键导出</button>
+    </footer>
+  </dialog>
+}
