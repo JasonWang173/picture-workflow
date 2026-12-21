@@ -317,6 +317,135 @@ class StudioEngineTest(unittest.TestCase):
         for q in quadrants:
             self.assertGreater(int(q.max()), 120, "Tiled watermark missing in quadrant")
 
+    def test_ratio_crop_zoom_contain_stretch_and_output_bounds(self):
+        from food_compositor.studio_engine import _apply_geometry, _ratio_dimensions
+
+        src = _make_split_photo(600, 400).convert("RGBA")
+        rc = default_recipe()["resize_crop"]
+        rc.update(enabled=True, mode="ratio", ratio="3:4")
+        cropped = _apply_geometry(src, rc)
+        self.assertEqual(cropped.size, (300, 400))
+        self.assertEqual(cropped.getpixel((0, 0)), src.getpixel((150, 0)))
+        self.assertEqual(_apply_geometry(src, {**rc, "rotate": 90}).size, (400, 533))
+        for offset, color in [(-100, (220, 30, 30)), (100, (20, 40, 220))]:
+            zoomed = _apply_geometry(src, {**rc, "zoom_pct": 200, "offset_x_pct": offset})
+            self.assertEqual(zoomed.getpixel((150, 200))[:3], color)
+        same = {**rc, "ratio": "3:2"}
+        self.assertEqual(_apply_geometry(src, {**same, "zoom_pct": 200}).getpixel((0, 0))[:3], (220, 30, 30))
+        padded = _apply_geometry(src, {**same, "fit": "contain", "image_pct": 50, "background_color": "transparent"})
+        self.assertEqual(padded.getchannel("A").getbbox(), (150, 100, 450, 300))
+        stretched = _apply_geometry(src, {**rc, "fit": "stretch"})
+        self.assertEqual(stretched.size, (300, 400))
+        self.assertEqual(stretched.getpixel((12, 10))[:3], (30, 210, 60))
+        for size in [(6000, 4000), (8, 800), (1703, 5731), (24000, 1000)]:
+            for ratio in ("16:9", "1:1", "4:3", "9:16"):
+                w, h = _ratio_dimensions(*size, ratio)
+                self.assertTrue(min(w, h) >= 64 and max(w, h) <= 4096 and w * h <= 8_000_000)
+        for values in ({"ratio": "0:1"}, {"image_pct": 0}, {"zoom_pct": 401}):
+            with self.assertRaises(ValueError):
+                validate_recipe({"resize_crop": values})
+
+    def test_text_and_image_watermark_stagger_and_per_image_override(self):
+        from food_compositor.studio_engine import _tile_stamp
+
+        stamp = Image.new("RGBA", (13, 9), "red")
+        for shift in (0, 25, 50, 100):
+            canvas = Image.new("RGBA", (180, 120))
+            _tile_stamp(canvas, stamp, {"tile_spacing_pct": 2, "tile_stagger_pct": shift})
+            self.assertEqual(canvas.getpixel((36 - 21 * shift // 100, 13))[3], 255)
+            self.assertEqual(canvas.getpixel((35 - 21 * shift // 100, 13))[3], 0)
+        photo = _encode_image(Image.new("RGBA", (600, 400)))
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        recipe["texts"] = [{
+            "id": "mark", "content": "样片", "font_id": "noto-sans-sc-regular", "tile_enabled": True,
+            "rotation": -25, "opacity": 0.4, "tile_spacing_pct": 10, "tile_stagger_pct": 50,
+        }]
+
+        def alpha(**patch_values):
+            data, _ = render_studio_image(photo, recipe, override={"texts": {"mark": patch_values}},
+                                          font_specs=self.font_specs, fallback_font=self.fallback_font)
+            return np.asarray(Image.open(io.BytesIO(data)).getchannel("A"))
+
+        tiled = alpha()
+        self.assertLessEqual(tiled.max(), 102)
+        self.assertGreater(np.count_nonzero(tiled), 8 * np.count_nonzero(alpha(tile_enabled=False)))
+        straight = alpha(tile_stagger_pct=0)
+        self.assertFalse(np.array_equal(tiled, straight))
+        self.assertTrue(np.array_equal(tiled[:20], straight[:20]))
+        with self.assertRaises(ValueError):
+            alpha(tile_stagger_pct=-1)
+
+    def test_glyph_stroke_scales_with_font_and_rotates_without_a_background(self):
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        recipe["texts"] = [{
+            "id": "title", "content": "双击编辑文字", "font_id": "noto-sans-sc-regular",
+            "font_size_pct": 10, "anchor": "center", "offset_y_pct": 0, "color": "#FFFFFF",
+            "stroke_enabled": True, "stroke_color": "#000000", "stroke_size": 5,
+        }]
+
+        def render(scale=1, **changes):
+            src = _encode_image(Image.new("RGBA", (1200 * scale, 800 * scale), (0, 0, 0, 0)))
+            data, _ = render_studio_image(src, recipe, override={"texts": {"title": changes}},
+                                          font_specs=self.font_specs, fallback_font=self.fallback_font)
+            image = np.asarray(Image.open(io.BytesIO(data)).convert("RGBA"))
+            visible = image[:, :, 3] >= 128
+            white = visible & (image[:, :, 0] >= 128)
+            y, x = np.where(visible)
+            self.assertTrue(white.any())
+            self.assertFalse(visible[y.min(), x.min()])  # no text rectangle
+            return int(np.ptp(x)), int(np.ptp(y)), int((visible & ~white).sum()), int(image[:, :, 3].max())
+
+        plain = render(stroke_size=0)
+        thin = render()
+        thick = render(stroke_size=10)
+        double = render(2)
+        self.assertEqual(plain[2], 0)
+        self.assertGreater(thin[2], 0)
+        self.assertGreater(thick[2], thin[2] * 1.5)
+        self.assertAlmostEqual(thin[0] - plain[0], 3, delta=1)
+        self.assertAlmostEqual(double[0] - render(2, stroke_size=0)[0], 6, delta=1)
+        rotated = render(rotation=90, opacity=0.5)
+        self.assertAlmostEqual(rotated[1], thin[0], delta=2)
+        self.assertAlmostEqual(rotated[0], thin[1], delta=2)
+        self.assertEqual(rotated[3], 128)
+        self.assertEqual(render(opacity=0.5, bg_enabled=True, shadow_enabled=True)[3], 128)
+        corner = render(rotation=22, anchor="bottom_right", offset_x_pct=-4, offset_y_pct=-5)
+        centered = render(rotation=22)
+        self.assertEqual(corner[:3], centered[:3])
+        self.assertNotIn("stroke_size", validate_recipe({"texts": [{"stroke_width_pct": 0.2}]})["texts"][0])
+        for field, value in [("stroke_size", -1), ("stroke_size", 101), ("rotation", 181)]:
+            with self.assertRaises(ValueError):
+                merge_recipe_override(recipe, {"texts": {"title": {field: value}}})
+
+    def test_current_image_layers_are_local_and_checked_after_merge(self):
+        recipe = default_recipe()
+        recipe["texts"] = [{"id": "main", "content": "共享文字"}]
+        patch = {
+            "resize_crop": {"enabled": True, "mode": "custom", "width": 700, "height": 450},
+            "texts": {
+                "main": {"enabled": False},
+                "local": {"added": True, "content": "只改这张", "stroke_size": 12, "rotation": -30},
+            },
+            "watermarks": {"logo": {"added": True, "source_type": "temp", "asset_key": "wm-local", "mode": "tile"}},
+        }
+        effective = merge_recipe_override(recipe, patch)
+        self.assertEqual(effective["resize_crop"]["width"], 700)
+        self.assertFalse(effective["texts"][0]["enabled"])
+        self.assertEqual(effective["texts"][1]["stroke_size"], 12)
+        self.assertEqual(effective["watermarks"][0]["asset_key"], "wm-local")
+        self.assertEqual(len(recipe["texts"]), 1)
+        self.assertEqual(recipe["watermarks"], [])
+        for invalid in [
+            {"texts": {"main": {"added": True}}},
+            {"watermarks": {"logo": {"added": True, "asset_key": "../bad"}}},
+            {"resize_crop": {"mode": "custom", "enabled": True, "width": 4096, "height": 4096}},
+            {"texts": {f"other{i}": {"added": True} for i in range(24)}},
+        ]:
+            with self.assertRaises(ValueError):
+                merge_recipe_override(recipe, invalid)
+
     def test_chinese_text_stroke_shadow_pill_wrap_and_shrink(self):
         bg_bytes = _encode_image(Image.new("RGB", (1000, 700), (40, 80, 120)), "PNG")
         font_id = self.store.default_font_id()
@@ -692,6 +821,27 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(out_resp.status_code, 200)
         out_arr = np.asarray(Image.open(io.BytesIO(out_resp.content)).convert("RGB"))
         self.assertGreater(int(out_arr[200, 300].min()), 240)
+
+    def test_start_sequence_preview_matches_server_and_rejects_invalid_input(self):
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="ratio", ratio="3:4")
+        payload = {"recipe": recipe, "expected_count": 2, "name_prefix": "门店", "naming_mode": "sequence"}
+        for bad in (True, 0, -2, 1.1, 1000000, "2"):
+            response = self.client.post("/api/studio/batches", json={**payload, "sequence_start": bad})
+            self.assertEqual(response.status_code, 400)
+        created = self.client.post("/api/studio/batches", json={**payload, "sequence_start": 999})
+        self.assertEqual(created.status_code, 201, created.text)
+        batch_id = created.json()["batch_id"]
+        for idx in (2, 1):
+            response = self.client.put(f"/api/studio/batches/{batch_id}/items/{idx}",
+                                       files={"file": ("test.png", _encode_image(_make_split_photo(600, 400)), "image/png")})
+            self.assertEqual(response.status_code, 200, response.text)
+        self.client.post(f"/api/studio/batches/{batch_id}/start")
+        status = self._wait_batch_done(batch_id)
+        self.assertEqual(status["sequence_start"], 999)
+        self.assertEqual({item["index"]: item["output_name"] for item in status["items"]},
+                         {1: "门店_0999.jpg", 2: "门店_1000.jpg"})
+        self.assertTrue(all((item["width"], item["height"]) == (300, 400) for item in status["items"]))
 
     def test_streaming_batch_retry_zip_and_save_to_shared_templates(self):
         recipe = default_recipe()

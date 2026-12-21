@@ -82,6 +82,7 @@ export interface StudioBatchStatus {
   cancelled: number
   name_prefix: string
   naming_mode: 'original' | 'sequence'
+  sequence_start?: number
   created_at: string | null
   finished_at: string | null
   error: string | null
@@ -289,6 +290,7 @@ export async function createStudioBatch(params: {
   expectedCount: number
   namePrefix?: string
   namingMode?: 'original' | 'sequence'
+  sequenceStart?: number
   autoProcess?: boolean
   signal?: AbortSignal
 }): Promise<StudioBatchStatus> {
@@ -300,6 +302,7 @@ export async function createStudioBatch(params: {
       expected_count: params.expectedCount,
       name_prefix: params.namePrefix || '',
       naming_mode: params.namingMode || 'original',
+      sequence_start: params.sequenceStart ?? 1,
       auto_process: params.autoProcess ?? true,
     }),
     signal: params.signal,
@@ -442,6 +445,7 @@ export async function runStreamingStudioBatch(params: {
   tempWatermarks?: Map<string, File>
   namePrefix?: string
   namingMode?: 'original' | 'sequence'
+  sequenceStart?: number
   concurrency?: number
   signal?: AbortSignal
   onBatchCreated?: (batchId: string) => void
@@ -456,6 +460,7 @@ export async function runStreamingStudioBatch(params: {
     expectedCount: items.length,
     namePrefix,
     namingMode,
+    sequenceStart: params.sequenceStart,
     autoProcess: true,
     signal,
   })
@@ -779,4 +784,20 @@ export async function saveStudioBatchToTemplates(
     }),
   })
   return readJson(response, '存入共享模板库失败')
+}
+
+/** Mirror _build_output_filename. The server determines actual transparency after decode. */
+export function previewStudioFilename(
+  name: string, index: number, total: number, prefix: string, mode: 'original' | 'sequence',
+  sequenceStart: number, format: 'jpeg' | 'png' | 'original',
+): string {
+  const clean = (s: string) => s.replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '_').replace(/^[ ._]+|[ ._]+$/g, '')
+  const width = Math.max(3, String(sequenceStart + Math.max(total, 1) - 1).length)
+  const seq = String(sequenceStart + index - 1).padStart(width, '0')
+  const head = [...clean(prefix.trim())].slice(0, 40).join('')
+  const base = name.split(/[\\/]/).pop() || ''
+  const stem = [...clean(base.lastIndexOf('.') > 0 ? base.slice(0, base.lastIndexOf('.')) : base)]
+    .slice(0, 60).join('').replace(/[ ._]+$/, '') || 'img_' + seq
+  const ext = format === 'png' || (format === 'original' && /\.png$/i.test(name)) ? '.png' : '.jpg'
+  return [head, seq, mode === 'original' ? stem : ''].filter(Boolean).join('_') + ext
 }

@@ -576,7 +576,14 @@ function App() {
   const [account, setAccount] = useState<Account | null>()
   const [accountOpen, setAccountOpen] = useState(false)
   const [converterOpen, setConverterOpen] = useState(false)
-  const [studioOpen, setStudioOpen] = useState(false)
+  const [studioOpen, setStudioOpen] = useState(() =>
+    typeof window !== 'undefined' && window.location.hash === '#template-studio')
+  const closeStudio = () => {
+    setStudioOpen(false)
+    if (window.location.hash === '#template-studio') {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    }
+  }
   const [namingOpen, setNamingOpen] = useState<boolean | null>(null)
   const [resultAction, setResultAction] = useState('')
   const [resultNotice, setResultNotice] = useState('')
@@ -1421,7 +1428,7 @@ function App() {
       </Suspense>}
       {studioOpen && <Suspense fallback={null}>
         <TemplateStudio
-          onClose={() => setStudioOpen(false)}
+          onClose={closeStudio}
           onSavedToTemplates={async (savedTemplates, { jumpToCompose }) => {
             const refreshed = await loadTemplates(true)
             if (jumpToCompose && savedTemplates.length > 0) {
@@ -1432,7 +1439,7 @@ function App() {
                   warning: '已存入共享模板库，但自动载入到海报合成队列失败，请返回后手动刷新并选择模板',
                 }
               }
-              setStudioOpen(false)
+              closeStudio()
               if (!refreshed) {
                 flashNotice(`已带入 ${savedTemplates.length} 个模板，但刷新模板库列表失败，请手动刷新`)
                 return {

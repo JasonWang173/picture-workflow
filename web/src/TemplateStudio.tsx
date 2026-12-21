@@ -1,7 +1,16 @@
 import {
+  ArrowLeft, BookmarkPlus, ChevronDown, Crop, Download, Eye, EyeOff, FileOutput, FolderOpen,
+  Grid2X2, ImagePlus, Images, Layers3, LayoutGrid, Minimize2, PanelLeft, Redo2, RotateCw,
+  ScanLine, SplitSquareHorizontal, Stamp, Trash2, Type, Undo2, ZoomIn, ZoomOut,
+} from 'lucide-react'
+import { StudioWatermarkPanel } from './StudioWatermarkPanel'
+import { CropFrame, CropPanel } from './StudioCrop'
+import { NumberBox, Slider, StudioTextPanel, TextTools } from './StudioTextPanel'
+import {
   useCallback,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -21,7 +30,7 @@ import {
   type StudioFontInfo,
 } from './studioCanvas'
 import {
-  ANCHOR_GRID,
+  clamp,
   canRedo,
   canUndo,
   countEnabledFeatures,
@@ -33,8 +42,9 @@ import {
   isGeometryActive,
   mergeRecipeOverride,
   normalizeRecipe,
-  patchImageOverride,
-  PRESET_OPTIONS,
+  editStudio,
+  removeStudioLayer,
+  type StudioEditState,
   pushHistory,
   redoHistory,
   replaceHistoryPresent,
@@ -42,14 +52,14 @@ import {
   undoHistory,
   type AnchorPoint,
   type ImageOverride,
-  type RotateAngle,
   type StudioHistory,
   type StudioRecipe,
-  type TextLayer,
+  type TextOverride,
   type WatermarkLayer,
 } from './studioRecipe'
 import {
   cancelStudioBatch,
+  previewStudioFilename,
   canExportToLocalFolder,
   createStudioRecipe,
   deleteStudioLogo,
@@ -78,7 +88,12 @@ import {
   type StudioRecipeRecord,
 } from './studioRequest'
 
-type CategoryTab = 'all' | 'recipes' | 'adjust' | 'add' | 'file'
+const tools = [
+  ['all', '全部', LayoutGrid], ['recipes', '配方', Layers3], ['resize_crop', '裁剪', Crop],
+  ['texts', '文字', Type], ['watermarks', '水印', Stamp], ['compression', '输出', FileOutput],
+] as const
+type CategoryTab = typeof tools[number][0]
+type TextHandle = 'nw' | 'ne' | 'sw' | 'se' | 'rotate'
 type ExportIntent = 'zip' | 'folder' | 'templates_and_compose' | 'batch_only'
 
 interface StudioQueueImage {
@@ -86,11 +101,6 @@ interface StudioQueueImage {
   file: File
   url: string
   name: string
-}
-
-interface StudioEditState {
-  recipe: StudioRecipe
-  overrides: Record<string, ImageOverride>
 }
 
 export interface TemplateStudioProps {
@@ -101,8 +111,6 @@ export interface TemplateStudioProps {
   ) => Promise<{ ok?: boolean; warning?: string } | void> | { ok?: boolean; warning?: string } | void
 }
 
-const QUICK_TEXT_COLORS = ['#FFFFFF', '#111111', '#F46532', '#FFDD33', '#E63946', '#95B87D']
-const QUICK_BG_COLORS = ['#FFFFFF', '#000000', '#161816', '#F5EFE3', 'transparent']
 const QUICK_TARGET_KBS = [150, 200, 300, 500]
 
 function isSupportedStudioFile(file: File): boolean {
@@ -126,6 +134,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const [defaultFontId, setDefaultFontId] = useState('')
   const [fontTick, setFontTick] = useState(0)
   const [logos, setLogos] = useState<StudioLogoRecord[]>([])
+  const [recipeQuery, setRecipeQuery] = useState('')
   const [recipes, setRecipes] = useState<StudioRecipeRecord[]>([])
   const [activeRecipeId, setActiveRecipeId] = useState<string | null>(null)
   const [logoImagesTick, setLogoImagesTick] = useState(0)
@@ -136,6 +145,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // ---- Image queue ----
   const [queue, setQueue] = useState<StudioQueueImage[]>([])
   const queueRef = useRef<StudioQueueImage[]>([])
+  const activeThumb = useRef<HTMLDivElement | null>(null)
   const [selectedUid, setSelectedUid] = useState<string | null>(null)
   const [loadedImage, setLoadedImage] = useState<HTMLImageElement | null>(null)
 
@@ -152,14 +162,20 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   )
 
   // ---- UI state ----
+  const sliderDrag = useRef<'start' | 'moving' | null>(null)
+  const [cropEditing, setCropEditing] = useState(true)
   const [category, setCategory] = useState<CategoryTab>('all')
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     recipes: false,
-    resize_crop: true,
+    resize_crop: false,
     watermarks: false,
-    texts: false,
-    compression: true,
+    texts: true,
+    compression: false,
   })
+  const [drawerOpen, setDrawerOpen] = useState(true)
+  const [handlesHidden, setHandlesHidden] = useState(false)
+  const [layerBox, setLayerBox] = useState<CanvasHitBox | null>(null)
+  const [inlineEdit, setInlineEdit] = useState<{ id: string; value: string } | null>(null)
   const [activeWmId, setActiveWmId] = useState<string | null>(null)
   const [activeTxtId, setActiveTxtId] = useState<string | null>(null)
   const [selectedCanvasLayer, setSelectedCanvasLayer] = useState<{ kind: 'watermark' | 'text'; id: string } | null>(null)
@@ -174,6 +190,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // ---- Server precision preview ----
   const [previewBusy, setPreviewBusy] = useState(false)
   const [serverPreview, setServerPreview] = useState<StudioPreviewResult | null>(null)
+  const previewRequest = useRef<AbortController | null>(null)
   const serverPreviewRef = useRef<StudioPreviewResult | null>(null)
 
   // ---- Save Recipe modal ----
@@ -187,6 +204,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // ---- Save All confirmation modal & Batch execution ----
   const [saveAllOpen, setSaveAllOpen] = useState(false)
   const [namePrefix, setNamePrefix] = useState('')
+  const [sequenceStart, setSequenceStart] = useState(1)
   const [namingMode, setNamingMode] = useState<'original' | 'sequence'>('original')
   const [exportIntent, setExportIntent] = useState<ExportIntent>('zip')
   const [batchRunning, setBatchRunning] = useState(false)
@@ -202,6 +220,16 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const batchLaunchItemsRef = useRef<Map<number, { uid: string; override: ImageOverride | undefined }>>(new Map())
 
   // ---- Canvas & Drag Refs ----
+  const canvasArea = useRef<HTMLDivElement | null>(null)
+  const [areaSize, setAreaSize] = useState({ width: 1, height: 1 })
+  useLayoutEffect(() => {
+    if (!canvasArea.current) return
+    const observer = new ResizeObserver(([entry]) => {
+      setAreaSize({ width: entry.contentRect.width, height: entry.contentRect.height })
+    })
+    observer.observe(canvasArea.current)
+    return () => observer.disconnect()
+  }, [])
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const hitBoxesRef = useRef<CanvasHitBox[]>([])
   const placementRef = useRef<ImagePlacement | null>(null)
@@ -209,6 +237,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     kind: 'watermark' | 'text' | 'crop'
     id?: string
     anchor?: AnchorPoint
+    handle?: TextHandle
+    startScalePct?: number
+    rotation?: number
+    moved: boolean
     elemW: number
     elemH: number
     startPointerX: number
@@ -223,7 +255,12 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const folderInputRef = useRef<HTMLInputElement | null>(null)
   const logoUploadRef = useRef<HTMLInputElement | null>(null)
+  const replaceWatermarkId = useRef<string | null>(null)
   const tempWmUploadRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    activeThumb.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [selectedUid])
 
   useEffect(() => {
     queueRef.current = queue
@@ -236,6 +273,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // Clean up object URLs & active abort controller on unmount
   useEffect(() => {
     return () => {
+      previewRequest.current?.abort()
       batchAbortRef.current?.abort()
       queueRef.current.forEach((item) => URL.revokeObjectURL(item.url))
       for (const url of tempWatermarkUrlsRef.current.values()) URL.revokeObjectURL(url)
@@ -258,13 +296,6 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         setDefaultFontId(fontData.default_font_id)
         setLogos(logoList)
         setRecipes(recipeList)
-        // Preload default font via FontFace so canvas matches backend immediately.
-        const defFont = fontData.fonts.find((f) => f.id === fontData.default_font_id) || fontData.fonts[0]
-        if (defFont) {
-          void ensureStudioFontLoaded(defFont).then((ok) => {
-            if (ok) setFontTick((t) => t + 1)
-          })
-        }
       } catch (err) {
         if (!controller.signal.aborted) {
           setError(err instanceof Error ? err.message : '模板工坊数据加载失败')
@@ -274,22 +305,20 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     return () => controller.abort()
   }, [])
 
-  // Ensure any font referenced by text layers is loaded into browser FontFace
+  // A drag changes the layer list every frame. Only repaint for fonts we
+  // have not already loaded, even when several layers share one typeface.
+  const requestedFonts = useRef(new Set<string>())
   useEffect(() => {
-    if (!fonts.length) return
-    const needed = new Set<string>()
-    for (const t of effectiveRecipe.texts) {
-      if (t.enabled && t.font_id) needed.add(t.font_id)
+    for (const layer of effectiveRecipe.texts) {
+      if (!layer.enabled) continue
+      const info = fonts.find(font => font.id === layer.font_id) || fonts.find(font => font.id === defaultFontId)
+      if (!info || requestedFonts.current.has(info.id)) continue
+      requestedFonts.current.add(info.id)
+      void ensureStudioFontLoaded(info).then(ok => {
+        if (ok) setFontTick(v => v + 1)
+        else setError('预览字体加载失败，请通过成品预览确认实际字形')
+      })
     }
-    if (defaultFontId) needed.add(defaultFontId)
-    needed.forEach((fid) => {
-      const info = fonts.find((f) => f.id === fid)
-      if (info) {
-        void ensureStudioFontLoaded(info).then((ok) => {
-          if (ok) setFontTick((v) => v + 1)
-        })
-      }
-    })
   }, [effectiveRecipe.texts, fonts, defaultFontId])
 
   // Ensure any referenced public logo image is loaded for canvas compositing
@@ -344,32 +373,47 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     }
   }, [selectedItem])
 
-  // Clear stale server preview whenever recipe, override, or selected image changes
+  // An older precision render must never cover a newer edit.
   useEffect(() => {
+    previewRequest.current?.abort()
+    setPreviewBusy(false)
+    setShowOriginal(false)
     setServerPreview((prev) => {
       if (prev) URL.revokeObjectURL(prev.url)
       return null
     })
   }, [effectiveRecipe, selectedUid])
 
-  // Render live Canvas preview
   useEffect(() => {
-    if (!canvasRef.current || !loadedImage || serverPreview || batchViewOpen) return
+    if (!notice) return
+    const timeout = window.setTimeout(() => setNotice(''), 3500)
+    return () => window.clearTimeout(timeout)
+  }, [notice])
+
+  // Keep selection geometry and the canvas in the same paint.
+  const crop = effectiveRecipe.resize_crop
+  const showCropFrame = cropEditing && category === 'resize_crop' && crop.enabled && crop.fit === 'cover'
+    && !showOriginal && !serverPreview && !batchViewOpen && !!loadedImage && !['original', 'percent'].includes(crop.mode)
+  useLayoutEffect(() => {
+    if (!canvasRef.current || !loadedImage || serverPreview || batchViewOpen || showCropFrame) return
     const result = renderStudioPreviewCanvas({
       canvas: canvasRef.current,
       source: loadedImage,
+      sourceType: selectedItem?.file.type,
       recipe: effectiveRecipe,
       logoImages: logoImagesRef.current,
       fonts,
       defaultFontId,
       showGuides,
       showOriginal,
-      activeLayer: selectedCanvasLayer,
     })
+    setLayerBox(result.hitBoxes.find((box) => box.kind === selectedCanvasLayer?.kind && box.id === selectedCanvasLayer.id) ?? null)
     hitBoxesRef.current = result.hitBoxes
     placementRef.current = result.placement
   }, [
     loadedImage,
+    selectedItem,
+    showCropFrame,
     effectiveRecipe,
     fonts,
     defaultFontId,
@@ -384,7 +428,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
 
   // ---- State Mutation Helpers (Respecting Per-Image Mode & Undo/Redo) ----
   const commitEdit = useCallback((updater: (prev: StudioEditState) => StudioEditState) => {
-    setHistory((h) => pushHistory(h, updater(h.present)))
+    // One undo step for a whole slider drag, even if it fires many input events.
+    const combine = sliderDrag.current === 'moving'
+    if (sliderDrag.current) sliderDrag.current = 'moving'
+    setHistory(h => combine ? replaceHistoryPresent(h, updater(h.present)) : pushHistory(h, updater(h.present)))
   }, [])
 
   const mutateBaseRecipe = useCallback(
@@ -397,83 +444,75 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     [commitEdit],
   )
 
-  const updateResizeCrop = useCallback(
-    (patch: Partial<StudioRecipe['resize_crop']>) => {
-      const overrideKeys = ['offset_x_pct', 'offset_y_pct', 'rotate', 'flip_horizontal', 'flip_vertical', 'fit', 'background_color'] as const
-      const isOverrideOnly =
-        perImageMode &&
-        selectedUid &&
-        Object.keys(patch).every((k) => (overrideKeys as readonly string[]).includes(k))
-      if (isOverrideOnly && selectedUid) {
-        commitEdit((prev) => {
-          const nextOverride = patchImageOverride(prev.overrides[selectedUid], {
-            resize_crop: patch as ImageOverride['resize_crop'],
-          })
-          const overrides = { ...prev.overrides }
-          if (nextOverride) overrides[selectedUid] = nextOverride
-          else delete overrides[selectedUid]
-          return { ...prev, overrides }
-        })
-      } else {
-        mutateBaseRecipe((r) => ({ ...r, resize_crop: { ...r.resize_crop, ...patch } }))
-      }
-    },
-    [perImageMode, selectedUid, commitEdit, mutateBaseRecipe],
-  )
+  const edit = (prev: StudioEditState, patch: ImageOverride) => editStudio(prev, selectedUid, perImageMode, patch)
+  const updateResizeCrop = (resize_crop: Partial<StudioRecipe['resize_crop']>) =>
+    commitEdit(prev => edit(prev, { resize_crop }))
+  const updateWatermarkLayer = (id: string, patch: Partial<WatermarkLayer>) =>
+    commitEdit(prev => edit(prev, { watermarks: { [id]: patch } }))
+  const updateTextLayer = (id: string, patch: TextOverride) => {
+    setHandlesHidden(false)
+    commitEdit(prev => edit(prev, { texts: { [id]: patch } }))
+  }
 
-  const updateWatermarkLayer = useCallback(
-    (id: string, patch: Partial<WatermarkLayer>) => {
-      const overrideKeys = ['enabled', 'anchor', 'offset_x_pct', 'offset_y_pct', 'scale_pct', 'opacity', 'rotation'] as const
-      const isOverrideOnly =
-        perImageMode &&
-        selectedUid &&
-        Object.keys(patch).every((k) => (overrideKeys as readonly string[]).includes(k))
-      if (isOverrideOnly && selectedUid) {
-        commitEdit((prev) => {
-          const nextOverride = patchImageOverride(prev.overrides[selectedUid], {
-            watermarks: { [id]: patch as Record<string, never> },
-          })
-          const overrides = { ...prev.overrides }
-          if (nextOverride) overrides[selectedUid] = nextOverride
-          else delete overrides[selectedUid]
-          return { ...prev, overrides }
-        })
-      } else {
-        mutateBaseRecipe((r) => ({
-          ...r,
-          watermarks: r.watermarks.map((w) => (w.id === id ? { ...w, ...patch } : w)),
-        }))
-      }
-    },
-    [perImageMode, selectedUid, commitEdit, mutateBaseRecipe],
-  )
+  const canAdd = (kind: 'texts' | 'watermarks') => {
+    const limit = kind === 'texts' ? 24 : 16
+    const shared = baseRecipe[kind].length
+    if (perImageMode) return effectiveRecipe[kind].length < limit
+    return shared < limit && queue.every(item =>
+      shared + Object.values(editState.overrides[item.uid]?.[kind] ?? {}).filter(layer => layer.added).length < limit)
+  }
+  const addWatermark = (wm: WatermarkLayer) => {
+    if (!canAdd('watermarks')) {
+      setError('每张图片最多可添加 16 个水印')
+      return
+    }
+    const { id, ...values } = wm
+    commitEdit(prev => edit(prev, { watermarks: { [id]: { ...values, added: true } } }))
+    setActiveWmId(id)
+    setHandlesHidden(false)
+    setSelectedCanvasLayer({ kind: 'watermark', id })
+    setOpenSections(prev => ({ ...prev, watermarks: true }))
+    setShowOriginal(false)
+  }
 
-  const updateTextLayer = useCallback(
-    (id: string, patch: Partial<TextLayer>) => {
-      const overrideKeys = ['enabled', 'content', 'anchor', 'offset_x_pct', 'offset_y_pct', 'font_size_pct', 'color', 'opacity'] as const
-      const isOverrideOnly =
-        perImageMode &&
-        selectedUid &&
-        Object.keys(patch).every((k) => (overrideKeys as readonly string[]).includes(k))
-      if (isOverrideOnly && selectedUid) {
-        commitEdit((prev) => {
-          const nextOverride = patchImageOverride(prev.overrides[selectedUid], {
-            texts: { [id]: patch as Record<string, never> },
-          })
-          const overrides = { ...prev.overrides }
-          if (nextOverride) overrides[selectedUid] = nextOverride
-          else delete overrides[selectedUid]
-          return { ...prev, overrides }
-        })
-      } else {
-        mutateBaseRecipe((r) => ({
-          ...r,
-          texts: r.texts.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-        }))
-      }
-    },
-    [perImageMode, selectedUid, commitEdit, mutateBaseRecipe],
-  )
+  const selectWatermark = (id: string) => {
+    setHandlesHidden(false)
+    setActiveWmId(id)
+    setSelectedCanvasLayer({ kind: 'watermark', id })
+    setShowOriginal(false)
+    setBatchViewOpen(false)
+  }
+
+  const selectText = (id: string) => {
+    setActiveTxtId(id)
+    setHandlesHidden(false)
+    setSelectedCanvasLayer({ kind: 'text', id })
+    setShowOriginal(false)
+    setBatchViewOpen(false)
+    setOpenSections((prev) => ({ ...prev, texts: true }))
+    if (category !== 'all') setCategory('texts')
+  }
+
+  const addText = (style: TextOverride = {}) => {
+    if (!canAdd('texts')) {
+      setError('每张图片最多可添加 24 个文字图层')
+      return
+    }
+    const regular = fonts.find((f) => f.id === 'noto-sans-sc-regular')
+    const layer = createDefaultText({
+      font_id: regular?.id || defaultFontId || 'noto-sans-sc-regular',
+      offset_y_pct: (effectiveRecipe.texts.length % 4) * 12,
+      ...style,
+    })
+    const { id, ...values } = layer
+    commitEdit(prev => edit(prev, { texts: { [id]: { ...values, added: true } } }))
+    selectText(layer.id)
+  }
+
+  const removeText = (id: string) => {
+    commitEdit(prev => removeStudioLayer(prev, selectedUid, perImageMode, 'texts', id))
+    if (selectedCanvasLayer?.id === id) setSelectedCanvasLayer(null)
+  }
 
   const resetCurrentImageOverride = useCallback(() => {
     if (!selectedUid || !editState.overrides[selectedUid]) return
@@ -493,6 +532,13 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
 
+      if (saveAllOpen || saveRecipeOpen) {
+        if (event.key === 'Escape' && !event.isComposing) {
+          setSaveAllOpen(false)
+          setSaveRecipeOpen(false)
+        }
+        return
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !isEditable) {
         event.preventDefault()
         if (event.shiftKey) setHistory((h) => redoHistory(h))
@@ -504,7 +550,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         setHistory((h) => redoHistory(h))
         return
       }
-      if (!isEditable && !saveAllOpen && !saveRecipeOpen && queue.length > 1) {
+      if (!isEditable && queue.length > 1) {
         if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
           event.preventDefault()
           const idx = queue.findIndex((item) => item.uid === selectedUid)
@@ -539,7 +585,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     setSelectedUid((prev) => prev || additions[0].uid)
     setBatchViewOpen(false)
     setError('')
-    setNotice(`已导入 ${additions.length} 张图片`)
+    setNotice('')
   }, [])
 
   const handleFileInput = (event: ChangeEvent<HTMLInputElement>) => {
@@ -556,20 +602,22 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   }
 
   const removeQueueItem = (uid: string) => {
-    setQueue((prev) => {
-      const target = prev.find((i) => i.uid === uid)
-      if (target) URL.revokeObjectURL(target.url)
-      const next = prev.filter((i) => i.uid !== uid)
-      if (selectedUid === uid) {
-        setSelectedUid(next[0]?.uid || null)
-      }
-      return next
-    })
+    const index = queue.findIndex(item => item.uid === uid)
+    if (index < 0) return
+    URL.revokeObjectURL(queue[index].url)
+    const next = queue.filter(item => item.uid !== uid)
+    setQueue(next)
+    if (selectedUid === uid) setSelectedUid(next[Math.min(index, next.length - 1)]?.uid ?? null)
+    if (!next.length) {
+      setPerImageMode(false)
+      setBatchViewOpen(false)
+    }
   }
 
   const clearQueue = () => {
     queue.forEach((item) => URL.revokeObjectURL(item.url))
     setQueue([])
+    setPerImageMode(false)
     setSelectedUid(null)
     setLoadedImage(null)
     setBatchViewOpen(false)
@@ -578,7 +626,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   }
 
   // ---- Canvas Direct Manipulation (Drag Watermark / Text / Crop) ----
-  const pointerToLogical = (event: ReactPointerEvent<HTMLCanvasElement>): { x: number; y: number } | null => {
+  const pointerToLogical = (event: { clientX: number; clientY: number }): { x: number; y: number } | null => {
     const canvas = canvasRef.current
     const placement = placementRef.current
     if (!canvas || !placement) return null
@@ -591,7 +639,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   }
 
   const handleCanvasPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (showOriginal || serverPreview) return
+    if (showOriginal || serverPreview || !event.isPrimary || event.button !== 0) return
     const pt = pointerToLogical(event)
     const placement = placementRef.current
     if (!pt || !placement) return
@@ -599,20 +647,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     const hit = hitTestCanvas(hitBoxesRef.current, pt.x, pt.y)
     if (hit) {
       event.currentTarget.setPointerCapture(event.pointerId)
-      setSelectedCanvasLayer({ kind: hit.kind, id: hit.id })
-      if (hit.kind === 'watermark') {
-        setActiveWmId(hit.id)
-        setOpenSections((s) => ({ ...s, watermarks: true }))
-      } else {
-        setActiveTxtId(hit.id)
-        setOpenSections((s) => ({ ...s, texts: true }))
-      }
-      // Snapshot pre-drag state once for Undo.
-      setHistory((h) => pushHistory(h, h.present))
+      // Keep the canvas at its current size until the pointer is released.
+      if (hit.kind === 'text' && inspecting) selectText(hit.id)
       dragStateRef.current = {
+        moved: false,
         kind: hit.kind,
         id: hit.id,
         anchor: hit.anchor,
+        rotation: hit.rotation,
         elemW: hit.w,
         elemH: hit.h,
         startPointerX: pt.x,
@@ -628,9 +670,9 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     // Background drag -> crop offset adjustment when cover/contain has slack
     if (effectiveRecipe.resize_crop.enabled && (placement.slackX > 0 || placement.slackY > 0)) {
       event.currentTarget.setPointerCapture(event.pointerId)
-      setSelectedCanvasLayer(null)
-      setHistory((h) => pushHistory(h, h.present))
+      setHandlesHidden(true)
       dragStateRef.current = {
+        moved: false,
         kind: 'crop',
         elemW: placement.canvasW,
         elemH: placement.canvasH,
@@ -642,7 +684,23 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         startOffsetY: effectiveRecipe.resize_crop.offset_y_pct,
       }
     } else {
-      setSelectedCanvasLayer(null)
+      setHandlesHidden(true)
+      if (selectedCanvasLayer?.kind === 'watermark') setSelectedCanvasLayer(null)
+    }
+  }
+
+  const startLayerTransform = (event: ReactPointerEvent<HTMLButtonElement>, handle: TextHandle) => {
+    const layer = layerBox?.kind === 'text' ? activeTxt : activeWm
+    if (!layerBox || !layer || !canvasRef.current || !event.isPrimary || event.button !== 0) return
+    event.preventDefault()
+    const pt = pointerToLogical(event)
+    if (!pt) return
+    canvasRef.current.setPointerCapture(event.pointerId)
+    dragStateRef.current = {
+      moved: false, handle, id: layer.id, kind: layerBox.kind, anchor: layer.anchor,
+      startScalePct: 'font_size_pct' in layer ? layer.font_size_pct : layer.scale_pct, rotation: layer.rotation,
+      elemW: layerBox.w, elemH: layerBox.h, startElemX: layerBox.x, startElemY: layerBox.y,
+      startPointerX: pt.x, startPointerY: pt.y, startOffsetX: 0, startOffsetY: 0,
     }
   }
 
@@ -655,21 +713,53 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     const dx = pt.x - drag.startPointerX
     const dy = pt.y - drag.startPointerY
 
+    if (!drag.moved) {
+      if (Math.hypot(dx, dy) < 1) return
+      drag.moved = true
+      setHistory((h) => pushHistory(h, { ...h.present }))
+    }
+
+    if (drag.handle && drag.id && drag.anchor && drag.startScalePct) {
+      const cx = drag.startElemX + drag.elemW / 2
+      const cy = drag.startElemY + drag.elemH / 2
+      const angle = drag.rotation ?? 0
+      let patch: TextOverride
+      if (drag.handle === 'rotate') {
+        const delta = Math.atan2(pt.y - cy, pt.x - cx) - Math.atan2(drag.startPointerY - cy, drag.startPointerX - cx)
+        const rotation = Math.round(angle + delta * 180 / Math.PI)
+        patch = { rotation: (rotation + 540) % 360 - 180 }
+      } else {
+        // Project the pointer onto the original diagonal. Keep the opposite corner fixed.
+        const rad = angle * Math.PI / 180
+        const w = drag.handle.endsWith('e') ? drag.elemW : -drag.elemW
+        const h = drag.handle.startsWith('s') ? drag.elemH : -drag.elemH
+        const vx = Math.cos(rad) * w - Math.sin(rad) * h
+        const vy = Math.sin(rad) * w + Math.cos(rad) * h
+        const factor = 1 + (dx * vx + dy * vy) / (w * w + h * h)
+        const fontPct = drag.kind === 'watermark'
+          ? clamp(drag.startScalePct * factor, 1, 100)
+          : clamp(drag.startScalePct * factor, 0.8, 30)
+        const scale = fontPct / drag.startScalePct
+        const newW = drag.elemW * scale
+        const newH = drag.elemH * scale
+        patch = {
+          font_size_pct: fontPct,
+          ...inverseAnchorOffset(placement.canvasW, placement.canvasH, newW, newH, drag.anchor,
+            cx + vx * (scale - 1) / 2 - newW / 2, cy + vy * (scale - 1) / 2 - newH / 2, angle),
+        }
+      }
+      const id = drag.id
+      const { font_size_pct, ...common } = patch
+      const changes = drag.kind === 'watermark'
+        ? { watermarks: { [id]: font_size_pct ? { ...common, scale_pct: font_size_pct } : common } }
+        : { texts: { [id]: patch } }
+      setHistory(h => replaceHistoryPresent(h, edit(h.present, changes)))
+      return
+    }
+
     if (drag.kind === 'crop') {
       const nextOffsets = applyCropDragDelta(placement, drag.startOffsetX, drag.startOffsetY, dx, dy)
-      setHistory((h) => {
-        const prev = h.present
-        if (perImageMode && selectedUid) {
-          const nextOverride = patchImageOverride(prev.overrides[selectedUid], { resize_crop: nextOffsets })
-          const overrides = { ...prev.overrides }
-          if (nextOverride) overrides[selectedUid] = nextOverride
-          return replaceHistoryPresent(h, { ...prev, overrides })
-        }
-        return replaceHistoryPresent(h, {
-          ...prev,
-          recipe: { ...prev.recipe, resize_crop: { ...prev.recipe.resize_crop, ...nextOffsets } },
-        })
-      })
+      setHistory(h => replaceHistoryPresent(h, edit(h.present, { resize_crop: nextOffsets })))
       return
     }
 
@@ -684,41 +774,27 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         drag.anchor,
         targetX,
         targetY,
+        drag.rotation,
       )
-      setHistory((h) => {
-        const prev = h.present
-        if (perImageMode && selectedUid) {
-          const key = drag.kind === 'watermark' ? 'watermarks' : 'texts'
-          const nextOverride = patchImageOverride(prev.overrides[selectedUid], {
-            [key]: { [drag.id!]: nextOffsets },
-          })
-          const overrides = { ...prev.overrides }
-          if (nextOverride) overrides[selectedUid] = nextOverride
-          return replaceHistoryPresent(h, { ...prev, overrides })
-        }
-        if (drag.kind === 'watermark') {
-          return replaceHistoryPresent(h, {
-            ...prev,
-            recipe: {
-              ...prev.recipe,
-              watermarks: prev.recipe.watermarks.map((w) => (w.id === drag.id ? { ...w, ...nextOffsets } : w)),
-            },
-          })
-        }
-        return replaceHistoryPresent(h, {
-          ...prev,
-          recipe: {
-            ...prev.recipe,
-            texts: prev.recipe.texts.map((t) => (t.id === drag.id ? { ...t, ...nextOffsets } : t)),
-          },
-        })
-      })
+      const key = drag.kind === 'watermark' ? 'watermarks' : 'texts'
+      const patch = { [key]: { [drag.id]: nextOffsets } }
+      setHistory(h => replaceHistoryPresent(h, edit(h.present, patch)))
     }
   }
 
   const handleCanvasPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (dragStateRef.current) {
+    const drag = dragStateRef.current
+    if (drag) {
       dragStateRef.current = null
+      if (!drag.handle && drag.id && event.type !== 'pointercancel') {
+        if (drag.kind === 'text') selectText(drag.id)
+        if (drag.kind === 'watermark') {
+          selectWatermark(drag.id)
+          setCategory('watermarks')
+          setDrawerOpen(true)
+          setOpenSections(s => ({ ...s, watermarks: true }))
+        }
+      }
       try {
         event.currentTarget.releasePointerCapture(event.pointerId)
       } catch {
@@ -737,12 +813,12 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       const created = await uploadStudioLogo(file, { name: file.name.replace(/\.[^.]+$/, '') })
       setLogos((prev) => [created, ...prev])
       // Auto-select on active watermark layer or add one if none exists
-      if (activeWmId) {
-        updateWatermarkLayer(activeWmId, { source_type: 'logo', logo_id: created.id, enabled: true })
+      if (activeWm) {
+        selectWatermark(activeWm.id)
+        updateWatermarkLayer(activeWm.id, { source_type: 'logo', asset_key: '', logo_id: created.id, enabled: true })
       } else {
         const wm = createDefaultWatermark({ source_type: 'logo', logo_id: created.id })
-        mutateBaseRecipe((r) => ({ ...r, watermarks: [...r.watermarks, wm] }))
-        setActiveWmId(wm.id)
+        addWatermark(wm)
       }
       setNotice(`已上传公共 Logo「${created.name}」`)
     } catch (err) {
@@ -754,6 +830,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
+    const replaceId = replaceWatermarkId.current
+    replaceWatermarkId.current = null
     const assetKey = `tmp-${Date.now().toString(36)}`
     const url = URL.createObjectURL(file)
     tempWatermarksRef.current.set(assetKey, file)
@@ -762,15 +840,18 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       const img = await loadHtmlImage(url)
       logoImagesRef.current.set(`temp:${assetKey}`, img)
       setLogoImagesTick((v) => v + 1)
-      if (activeWmId) {
-        updateWatermarkLayer(activeWmId, { source_type: 'temp', asset_key: assetKey, logo_id: '', enabled: true })
+      if (replaceId) {
+        selectWatermark(replaceId)
+        updateWatermarkLayer(replaceId, { source_type: 'temp', asset_key: assetKey, logo_id: '', enabled: true })
       } else {
         const wm = createDefaultWatermark({ source_type: 'temp', asset_key: assetKey })
-        mutateBaseRecipe((r) => ({ ...r, watermarks: [...r.watermarks, wm] }))
-        setActiveWmId(wm.id)
+        addWatermark(wm)
       }
-      setNotice(`已添加临时水印「${file.name}」（仅当前会话有效）`)
+      setNotice(`本次编辑使用「${file.name}」，存为团队配方请先存入公共 Logo 库`)
     } catch {
+      URL.revokeObjectURL(url)
+      tempWatermarkUrlsRef.current.delete(assetKey)
+      tempWatermarksRef.current.delete(assetKey)
       setError('临时水印读取失败，请选择有效的 PNG / WebP / JPG 图片')
     }
   }
@@ -808,14 +889,18 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // ---- Recipe Library Actions ----
   const applyRecipeRecord = (rec: StudioRecipeRecord) => {
     const normalized = normalizeRecipe(rec.recipe)
-    commitEdit((prev) => ({ ...prev, recipe: normalized }))
+    if (overrideCount && !window.confirm('套用配方会重置这批图片的单图微调，可以撤销。继续套用吗？')) return
+    commitEdit(() => ({ recipe: normalized, overrides: {} }))
+    setPerImageMode(false)
     setActiveRecipeId(rec.id)
     const missingLogoWm = normalized.watermarks.find(
       (w) => w.source_type === 'logo' && w.logo_id && !logos.some((l) => l.id === w.logo_id),
     )
     setActiveWmId(missingLogoWm?.id || normalized.watermarks[0]?.id || null)
     setActiveTxtId(normalized.texts[0]?.id || null)
+    setSelectedCanvasLayer(null)
     if (missingLogoWm) {
+      setCategory('watermarks')
       setOpenSections((prev) => ({ ...prev, watermarks: true }))
       setError(`配方「${rec.name}」引用的公共 Logo 已被删除，请在左侧「加水印」面板重新选择 Logo 或隐藏该图层`)
       setNotice('')
@@ -905,24 +990,31 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // ---- Server Precision Preview Verification ----
   const handleServerPrecisionPreview = async () => {
     if (!selectedItem || previewBusy) return
+    const controller = new AbortController()
+    previewRequest.current = controller
     setPreviewBusy(true)
     setError('')
     try {
       const result = await requestStudioPreview({
+        signal: controller.signal,
         file: selectedItem.file,
         recipe: baseRecipe,
         override: currentOverride,
         tempWatermarks: tempWatermarksRef.current,
       })
+      if (controller.signal.aborted) {
+        URL.revokeObjectURL(result.url)
+        return
+      }
       setServerPreview((prev) => {
         if (prev) URL.revokeObjectURL(prev.url)
         return result
       })
       setShowOriginal(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '服务端精准校验失败')
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '服务端精准校验失败')
     } finally {
-      setPreviewBusy(false)
+      if (previewRequest.current === controller) setPreviewBusy(false)
     }
   }
 
@@ -973,6 +1065,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         tempWatermarks: tempWatermarksRef.current,
         namePrefix: namePrefix.trim(),
         namingMode,
+        sequenceStart,
         signal: controller.signal,
         onBatchCreated: (id) => {
           batchIdRef.current = id
@@ -1135,7 +1228,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   }
 
   // ---- Derived UI metrics ----
-  const enabledFeatureCount = useMemo(() => countEnabledFeatures(baseRecipe), [baseRecipe])
+  const enabledFeatureCount = useMemo(() => countEnabledFeatures(effectiveRecipe), [effectiveRecipe])
   const recipeSummary = useMemo(() => summarizeRecipeFeatures(baseRecipe), [baseRecipe])
   const overrideCount = useMemo(
     () => queue.filter((q) => hasImageOverride(editState.overrides[q.uid])).length,
@@ -1149,6 +1242,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     () => effectiveRecipe.texts.find((t) => t.id === activeTxtId) || effectiveRecipe.texts[0] || null,
     [effectiveRecipe.texts, activeTxtId],
   )
+  const matchingRecipes = recipes.filter(r => [r.name, r.business_tag, r.description]
+    .some(field => field?.toLowerCase().includes(recipeQuery.trim().toLowerCase())))
   const activeRecipeName = recipes.find((r) => r.id === activeRecipeId)?.name || null
   const dimensionWarning = useMemo(() => {
     const rc = effectiveRecipe.resize_crop
@@ -1163,25 +1258,92 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     return !logos.some((l) => l.id === activeWm.logo_id)
   }, [activeWm, logos])
 
-  const toggleSection = (key: string) => setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }))
-  const showSection = (sec: 'recipes' | 'resize_crop' | 'watermarks' | 'texts' | 'compression' | 'phase2') => {
-    if (category === 'all') return true
-    if (category === 'recipes') return sec === 'recipes'
-    if (category === 'adjust') return sec === 'resize_crop'
-    if (category === 'add') return sec === 'watermarks' || sec === 'texts'
-    return sec === 'compression' || sec === 'phase2'
+  const showSection = (section: CategoryTab) => category === 'all' || category === section
+  const chooseTool = (tab: CategoryTab) => {
+    setDrawerOpen(true)
+    setCategory(tab)
+    if (tab === 'resize_crop') {
+      setCropEditing(true)
+      setShowOriginal(false)
+    }
+    setBatchViewOpen(false)
+    if (tab === 'texts' && activeTxt && !(window.matchMedia('(max-width: 1000px)').matches && selectedCanvasLayer?.kind === 'text')) {
+      setHandlesHidden(false)
+      setActiveTxtId(activeTxt.id)
+      setSelectedCanvasLayer({ kind: 'text', id: activeTxt.id })
+    } else if (tab === 'watermarks' && activeWm && !(window.matchMedia('(max-width: 1000px)').matches && selectedCanvasLayer?.kind === 'watermark')) {
+      selectWatermark(activeWm.id)
+    } else setSelectedCanvasLayer(null)
+    setOpenSections((prev) => ({ ...prev, [tab]: true }))
+  }
+  const toggleSection = (key: CategoryTab) => {
+    if (category !== 'all') setCategory('all')
+    setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
+  const { canvasW, canvasH } = resolveCanvasDimensions(
+    loadedImage?.naturalWidth || 1280, loadedImage?.naturalHeight || 720, effectiveRecipe.resize_crop,
+  )
+  const imageW = showOriginal && loadedImage ? loadedImage.naturalWidth : canvasW
+  const imageH = showOriginal && loadedImage ? loadedImage.naturalHeight : canvasH
+  const zoom = zoomPct === 'fit' ? Math.min(areaSize.width / imageW, areaSize.height / imageH, 1) : zoomPct / 100
+  const canvasStyle = { width: Math.max(1, Math.floor(imageW * zoom)), height: Math.max(1, Math.floor(imageH * zoom)) }
+  const inspecting = activeTxt && selectedCanvasLayer?.kind === 'text' && activeTxt.id === selectedCanvasLayer.id && !batchViewOpen
+  const inspectingWm = activeWm && selectedCanvasLayer?.kind === 'watermark' && activeWm.id === selectedCanvasLayer.id && !batchViewOpen
+  const openImageWatermark = (id: string | null = null) => {
+    replaceWatermarkId.current = id
+    tempWmUploadRef.current?.click()
+  }
+  const duplicateText = () => {
+    if (!activeTxt) return
+    const { id, ...style } = activeTxt
+    addText({ ...style, enabled: true, offset_y_pct: style.offset_y_pct > 30 ? style.offset_y_pct - 10 : style.offset_y_pct + 10 })
   }
 
-  const canvasStyle =
-    zoomPct === 'fit'
-      ? { maxWidth: '100%', maxHeight: 'calc(100dvh - 285px)', width: 'auto', height: 'auto' }
-      : { width: `${zoomPct}%`, maxWidth: 'none', height: 'auto' }
-
-  const activeWmEnabled = effectiveRecipe.watermarks.some((w) => w.enabled && (w.logo_id || w.asset_key))
+  const filenamePreview = previewStudioFilename(
+    selectedItem?.name || '示例.jpg', Math.max(1, queue.findIndex(item => item.uid === selectedUid) + 1),
+    queue.length, namePrefix, namingMode, sequenceStart, baseRecipe.compression.output_format,
+  )
+  const namingControls = <div className="studio-field studio-naming">
+    <div className="studio-field-row">
+      <strong>输出命名</strong>
+      <small className="studio-muted">按导入顺序编号</small>
+    </div>
+    <div className="studio-seg">
+      {([['original', '序号 + 原文件名'], ['sequence', '纯序号']] as const).map(([mode, label]) =>
+        <button key={mode} type="button" className={namingMode === mode ? 'is-active' : ''}
+          onClick={() => setNamingMode(mode)}>{label}</button>)}
+    </div>
+    <div className="studio-two-col">
+      <div className="studio-field">
+        <label>名称前缀</label>
+        <input className="studio-input" aria-label="名称前缀" placeholder="可选，如新品" maxLength={40}
+          value={namePrefix} onChange={e => setNamePrefix(e.target.value)} />
+      </div>
+      <div className="studio-field">
+        <label>起始序号</label>
+        <NumberBox label="起始序号" value={sequenceStart} min={1} max={999999} change={setSequenceStart} />
+      </div>
+    </div>
+    <div className="studio-size-note">示例 <strong>{filenamePreview}</strong></div>
+    {baseRecipe.compression.output_format === 'original' &&
+      <small className="studio-muted">PNG 和带透明通道的原图导出为 PNG，其余为 JPG。</small>}
+  </div>
+  const imageWmEnabled = effectiveRecipe.watermarks.some((w) => w.enabled && (w.logo_id || w.asset_key))
   const activeTxtEnabled = effectiveRecipe.texts.some((t) => t.enabled && t.content.trim().length > 0)
 
+  const tileTexts = effectiveRecipe.texts.filter(t => t.tile_enabled)
+  const activeWmEnabled = imageWmEnabled || tileTexts.some(t => t.enabled && t.content.trim())
+  const activeTools = tools.filter(([tab]) =>
+    (tab === 'resize_crop' && isGeometryActive(crop)) || (tab === 'watermarks' && imageWmEnabled)
+      || (tab === 'texts' && activeTxtEnabled) || (tab === 'compression' && baseRecipe.compression.enabled))
   return (
-    <div className="studio-shell" role="region" aria-label="模板工坊工作台">
+    <div className="studio-shell" role="region" aria-label="模板工坊工作台"
+      onPointerDownCapture={e => {
+        sliderDrag.current = e.target instanceof HTMLInputElement && e.target.type === 'range' ? 'start' : null
+      }}
+      onPointerUpCapture={() => { sliderDrag.current = null }}
+      onPointerCancelCapture={() => { sliderDrag.current = null }}
+      onLostPointerCapture={() => { sliderDrag.current = null }}>
       {/* Hidden file pickers */}
       <input ref={fileInputRef} type="file" accept="image/*,.heic,.heif,.avif,.tif,.tiff,.bmp,.webp" multiple onChange={handleFileInput} hidden />
       <input
@@ -1200,12 +1362,30 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       <header className="studio-topbar">
         <div className="studio-topbar-left">
           <button type="button" className="studio-back-btn" onClick={onClose}>
-            ← 返回海报合成
+            <ArrowLeft size={16} />海报合成
           </button>
           <h2 className="studio-title">
             模板工坊
-            <span className="studio-feature-badge">已选功能 {enabledFeatureCount}</span>
           </h2>
+          <details className="studio-active-tools"
+            onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false }}
+            onKeyDown={e => { if (e.key === 'Escape') e.currentTarget.open = false }}>
+            <summary className="studio-feature-badge">已选功能 {enabledFeatureCount}<ChevronDown size={13} /></summary>
+            <div>
+              {activeTools.length === 0 && <small>当前没有启用的编辑项</small>}
+              {activeTools.map(([tab, label, Icon]) => <button key={tab} type="button" onClick={e => {
+                const details = e.currentTarget.closest('details')
+                if (details) details.open = false
+                chooseTool(tab)
+              }}>
+                <Icon size={15} />{label}
+                <small>{tab === 'resize_crop' ? canvasW + ' × ' + canvasH :
+                  tab === 'compression' ? baseRecipe.compression.output_format.toUpperCase() :
+                    tab === 'texts' ? effectiveRecipe.texts.filter(t => t.enabled && t.content.trim()).length + ' 层' :
+                      effectiveRecipe.watermarks.filter(w => w.enabled && (w.asset_key || w.logo_id)).length + ' 层'}</small>
+              </button>)}
+            </div>
+          </details>
           {activeRecipeName && (
             <span className="studio-active-recipe-chip" title={`当前配方：${activeRecipeName}`}>
               配方：{activeRecipeName}
@@ -1221,7 +1401,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             onClick={() => setHistory((h) => undoHistory(h))}
             title="撤销 (Ctrl+Z)"
           >
-            ↶ 撤销
+            <Undo2 size={16} />撤销
           </button>
           <button
             type="button"
@@ -1230,10 +1410,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             onClick={() => setHistory((h) => redoHistory(h))}
             title="重做 (Ctrl+Shift+Z)"
           >
-            ↷ 重做
+            <Redo2 size={16} />重做
           </button>
           <button type="button" className="studio-btn" onClick={openSaveRecipeModal}>
-            存为配方
+            <BookmarkPlus size={16} />存为配方
           </button>
           <button
             type="button"
@@ -1241,46 +1421,36 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             disabled={!queue.length || batchRunning}
             onClick={() => setSaveAllOpen(true)}
           >
-            {batchRunning ? '批处理中…' : `保存全部${queue.length ? ` (${queue.length})` : ''} ▾`}
+            <Download size={16} />{batchRunning ? '批处理中…' : `保存全部${queue.length ? ` (${queue.length})` : ''}`}
           </button>
         </div>
       </header>
 
       {/* ---------------- Main Body ---------------- */}
-      <div className="studio-body">
-        {/* Narrow Category Rail */}
+      <div className={`studio-body ${drawerOpen ? '' : 'is-collapsed'} ${inspecting || inspectingWm ? 'has-inspector' : ''}`}>
         <nav className="studio-rail" aria-label="模板工坊功能分类">
-          {(
-            [
-              ['all', '⊞', '全部'],
-              ['recipes', '★', '配方'],
-              ['adjust', '✂', '调整'],
-              ['add', '✦', '添加'],
-              ['file', '⤓', '文件'],
-            ] as Array<[CategoryTab, string, string]>
-          ).map(([tab, icon, label]) => (
-            <button
-              key={tab}
-              type="button"
-              className={`studio-rail-btn ${category === tab ? 'is-active' : ''}`}
-              onClick={() => setCategory(tab)}
-              aria-pressed={category === tab}
-            >
-              <span aria-hidden="true">{icon}</span>
-              <span>{label}</span>
+          {tools.map(([tab, label, Icon]) => (
+            <button key={tab} type="button"
+              className={`studio-rail-btn ${category === tab && drawerOpen ? 'is-active' : ''}`}
+              onClick={() => chooseTool(tab)} aria-pressed={category === tab && drawerOpen}>
+              <Icon size={20} strokeWidth={1.8} />{label}
             </button>
           ))}
+          <button type="button" className="studio-rail-btn studio-collapse" aria-label={drawerOpen ? '收起工具栏' : '展开工具栏'}
+            onClick={() => setDrawerOpen((value) => !value)}><PanelLeft size={18} /></button>
         </nav>
-
-        {/* Left Accordion Drawer */}
-        <aside className="studio-drawer" aria-label="批处理参数面板">
+        <aside key={category} className="studio-drawer" aria-label="批处理参数面板">
+          {perImageMode && (showSection('recipes') || showSection('compression')) && (
+            <div className="studio-warning-box">套用配方和输出设置会应用到整批图片。</div>
+          )}
           {/* 1. 团队配方库 */}
           {showSection('recipes') && (
             <section className={`studio-section ${activeRecipeId ? 'is-enabled' : ''}`}>
-              <div className="studio-section-head" onClick={() => toggleSection('recipes')}>
-                <span className="studio-section-title">
-                  <i className="studio-section-dot" /> 团队配方库 ({recipes.length})
-                </span>
+              <div className="studio-section-head">
+                <button type="button" className="studio-section-title" aria-expanded={openSections.recipes} onClick={() => toggleSection('recipes')}>
+                  <Layers3 size={17} /> 团队配方 ({recipes.length})
+                  <ChevronDown size={15} />
+                </button>
                 <div className="studio-section-head-right">
                   <button
                     type="button"
@@ -1292,20 +1462,24 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                   >
                     + 新建
                   </button>
-                  <span>{openSections.recipes || category === 'recipes' ? '▾' : '▸'}</span>
+
                 </div>
               </div>
-              {(openSections.recipes || category === 'recipes') && (
+              {(openSections.recipes) && (
                 <div className="studio-section-body">
                   {recipes.length ? (
                     <div className="studio-recipe-list">
-                      {recipes.map((rec) => (
+                      <input type="search" className="studio-input" aria-label="搜索配方" placeholder="搜索名称、标签或说明"
+                        value={recipeQuery} onChange={e => setRecipeQuery(e.target.value)} />
+                      {!matchingRecipes.length && <small>没有找到匹配的配方</small>}
+                      {matchingRecipes.map((rec) => (
                         <div key={rec.id} className={`studio-recipe-card ${activeRecipeId === rec.id ? 'is-active' : ''}`}>
                           <div className="studio-recipe-card-top">
                             <strong title={rec.name}>{rec.name}</strong>
                             <span className="studio-value-tag">{rec.business_tag}</span>
                           </div>
                           {rec.description && <small>{rec.description}</small>}
+                          <small className="studio-recipe-tags">{summarizeRecipeFeatures(normalizeRecipe(rec.recipe)).featureLabels.join(' · ')}</small>
                           <div className="studio-recipe-actions">
                             <button type="button" className="studio-btn" onClick={() => applyRecipeRecord(rec)}>
                               一键套用
@@ -1321,27 +1495,28 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       ))}
                     </div>
                   ) : (
-                    <small style={{ color: '#848a80' }}>暂无团队配方，配置好参数后点击顶栏「存为配方」。</small>
+                    <small className="studio-muted">暂无团队配方，配置好参数后点击顶栏「存为配方」。</small>
                   )}
                 </div>
               )}
             </section>
           )}
 
-          {/* 2. 裁剪 / 旋转 / 改尺寸 */}
+          {/* 2. 裁剪与尺寸 */}
           {showSection('resize_crop') && (
             <section className={`studio-section ${isGeometryActive(effectiveRecipe.resize_crop) ? 'is-enabled' : ''}`}>
-              <div className="studio-section-head" onClick={() => toggleSection('resize_crop')}>
-                <span className="studio-section-title">
-                  <i className="studio-section-dot" /> 裁剪 / 旋转 / 改尺寸
-                </span>
+              <div className="studio-section-head">
+                <button type="button" className="studio-section-title" aria-expanded={openSections.resize_crop} onClick={() => toggleSection('resize_crop')}>
+                  <Crop size={17} /> 裁剪 / 旋转 / 改尺寸
+                  <ChevronDown size={15} />
+                </button>
                 <div className="studio-section-head-right" onClick={(e) => e.stopPropagation()}>
                   <label className="studio-mini-switch" aria-label="开启尺寸调整">
                     <input
                       type="checkbox"
                       checked={effectiveRecipe.resize_crop.enabled}
                       onChange={(e) => {
-                        updateResizeCrop({ enabled: e.target.checked })
+                        updateResizeCrop({ enabled: e.target.checked, mode: crop.mode === 'original' ? 'preset' : crop.mode })
                         if (e.target.checked) setOpenSections((s) => ({ ...s, resize_crop: true }))
                       }}
                     />
@@ -1349,225 +1524,20 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                   </label>
                 </div>
               </div>
-              {(openSections.resize_crop || category === 'adjust') && (
-                <div className="studio-section-body">
-                  {/* Quick rotate & flip always available */}
-                  <div className="studio-field">
-                    <div className="studio-field-row">
-                      <label>方向旋转与翻转</label>
-                      <span className="studio-value-tag">{effectiveRecipe.resize_crop.rotate}°</span>
-                    </div>
-                    <div className="studio-seg">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateResizeCrop({ rotate: (((effectiveRecipe.resize_crop.rotate + 270) % 360) as RotateAngle) })
-                        }
-                      >
-                        ↺ 左转90°
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateResizeCrop({ rotate: (((effectiveRecipe.resize_crop.rotate + 90) % 360) as RotateAngle) })
-                        }
-                      >
-                        ↻ 右转90°
-                      </button>
-                      <button
-                        type="button"
-                        className={effectiveRecipe.resize_crop.flip_horizontal ? 'is-active' : ''}
-                        onClick={() => updateResizeCrop({ flip_horizontal: !effectiveRecipe.resize_crop.flip_horizontal })}
-                      >
-                        ⇄ 水平
-                      </button>
-                      <button
-                        type="button"
-                        className={effectiveRecipe.resize_crop.flip_vertical ? 'is-active' : ''}
-                        onClick={() => updateResizeCrop({ flip_vertical: !effectiveRecipe.resize_crop.flip_vertical })}
-                      >
-                        ⇅ 垂直
-                      </button>
-                    </div>
-                  </div>
-
-                  {effectiveRecipe.resize_crop.enabled && (
-                    <>
-                      <div className="studio-field">
-                        <label>尺寸模式</label>
-                        <div className="studio-seg">
-                          {(
-                            [
-                              ['preset', '预设'],
-                              ['custom', '自定义'],
-                              ['percent', '百分比'],
-                              ['original', '原比例'],
-                            ] as const
-                          ).map(([mode, label]) => (
-                            <button
-                              key={mode}
-                              type="button"
-                              className={effectiveRecipe.resize_crop.mode === mode ? 'is-active' : ''}
-                              onClick={() => updateResizeCrop({ mode })}
-                            >
-                              {label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {effectiveRecipe.resize_crop.mode === 'preset' && (
-                        <div className="studio-preset-grid">
-                          {PRESET_OPTIONS.map((p) => (
-                            <button
-                              key={p.value}
-                              type="button"
-                              className={`studio-preset-btn ${effectiveRecipe.resize_crop.preset === p.value ? 'is-active' : ''}`}
-                              onClick={() => updateResizeCrop({ preset: p.value, width: p.width, height: p.height })}
-                            >
-                              <strong>{p.label}</strong>
-                              <small>{p.tag}</small>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-
-                      {effectiveRecipe.resize_crop.mode === 'custom' && (
-                        <div className="studio-two-col">
-                          <div className="studio-field">
-                            <label>宽度 (px)</label>
-                            <input
-                              type="number"
-                              min={64}
-                              max={4096}
-                              className="studio-input"
-                              value={effectiveRecipe.resize_crop.width}
-                              onChange={(e) => updateResizeCrop({ width: Math.max(64, Math.min(4096, Number(e.target.value) || 64)) })}
-                            />
-                          </div>
-                          <div className="studio-field">
-                            <label>高度 (px)</label>
-                            <input
-                              type="number"
-                              min={64}
-                              max={4096}
-                              className="studio-input"
-                              value={effectiveRecipe.resize_crop.height}
-                              onChange={(e) => updateResizeCrop({ height: Math.max(64, Math.min(4096, Number(e.target.value) || 64)) })}
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      {effectiveRecipe.resize_crop.mode === 'percent' && (
-                        <div className="studio-field">
-                          <div className="studio-field-row">
-                            <label>等比缩放</label>
-                            <span className="studio-value-tag">{effectiveRecipe.resize_crop.percent}%</span>
-                          </div>
-                          <input
-                            type="range"
-                            min={10}
-                            max={200}
-                            step={5}
-                            className="studio-range"
-                            value={effectiveRecipe.resize_crop.percent}
-                            onChange={(e) => updateResizeCrop({ percent: Number(e.target.value) })}
-                          />
-                        </div>
-                      )}
-
-                      {effectiveRecipe.resize_crop.mode !== 'original' && (
-                        <>
-                          <div className="studio-field">
-                            <label>适配方式</label>
-                            <div className="studio-seg">
-                              <button
-                                type="button"
-                                className={effectiveRecipe.resize_crop.fit === 'cover' ? 'is-active' : ''}
-                                onClick={() => updateResizeCrop({ fit: 'cover' })}
-                              >
-                                居中裁切 (填满)
-                              </button>
-                              <button
-                                type="button"
-                                className={effectiveRecipe.resize_crop.fit === 'contain' ? 'is-active' : ''}
-                                onClick={() => updateResizeCrop({ fit: 'contain' })}
-                              >
-                                等比留白 (完整)
-                              </button>
-                            </div>
-                          </div>
-
-                          {effectiveRecipe.resize_crop.fit === 'contain' && (
-                            <div className="studio-field">
-                              <label>留白背景色</label>
-                              <div className="studio-swatch-row">
-                                <input
-                                  type="color"
-                                  className="studio-color-input"
-                                  value={
-                                    effectiveRecipe.resize_crop.background_color === 'transparent'
-                                      ? '#FFFFFF'
-                                      : effectiveRecipe.resize_crop.background_color
-                                  }
-                                  onChange={(e) => updateResizeCrop({ background_color: e.target.value.toUpperCase() })}
-                                />
-                                {QUICK_BG_COLORS.map((col) => (
-                                  <button
-                                    key={col}
-                                    type="button"
-                                    className={`studio-swatch ${effectiveRecipe.resize_crop.background_color === col ? 'is-active' : ''}`}
-                                    style={
-                                      col === 'transparent'
-                                        ? { background: 'repeating-conic-gradient(#555 0% 25%, #222 0% 50%) 50%/8px 8px' }
-                                        : { background: col }
-                                    }
-                                    title={col === 'transparent' ? '透明底（PNG 保留）' : col}
-                                    onClick={() => updateResizeCrop({ background_color: col })}
-                                  />
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          <div className="studio-field">
-                            <div className="studio-field-row">
-                              <label>构图水平微调</label>
-                              <span className="studio-value-tag">{effectiveRecipe.resize_crop.offset_x_pct}%</span>
-                            </div>
-                            <input
-                              type="range"
-                              min={-100}
-                              max={100}
-                              step={1}
-                              className="studio-range"
-                              value={effectiveRecipe.resize_crop.offset_x_pct}
-                              onChange={(e) => updateResizeCrop({ offset_x_pct: Number(e.target.value) })}
-                            />
-                          </div>
-
-                          <div className="studio-field">
-                            <div className="studio-field-row">
-                              <label>构图垂直微调</label>
-                              <span className="studio-value-tag">{effectiveRecipe.resize_crop.offset_y_pct}%</span>
-                            </div>
-                            <input
-                              type="range"
-                              min={-100}
-                              max={100}
-                              step={1}
-                              className="studio-range"
-                              value={effectiveRecipe.resize_crop.offset_y_pct}
-                              onChange={(e) => updateResizeCrop({ offset_y_pct: Number(e.target.value) })}
-                            />
-                          </div>
-                        </>
-                      )}
-                      {dimensionWarning && <div className="studio-warning-box">{dimensionWarning}</div>}
-                    </>
-                  )}
-                </div>
+              {openSections.resize_crop && (
+                <CropPanel rc={crop} srcW={loadedImage?.naturalWidth ?? 0} srcH={loadedImage?.naturalHeight ?? 0}
+                  update={patch => {
+                    if (patch.mode && patch.mode !== 'original' && (patch.fit ?? crop.fit) === 'cover' && category !== 'resize_crop') {
+                      chooseTool('resize_crop')
+                    }
+                    if (patch.mode && (patch.fit || patch.ratio || patch.preset)) setCropEditing(true)
+                    updateResizeCrop(patch)
+                  }}
+                  editing={showCropFrame} toggle={() => {
+                    chooseTool('resize_crop')
+                    setCropEditing(!showCropFrame)
+                    if (serverPreview) { URL.revokeObjectURL(serverPreview.url); setServerPreview(null) }
+                  }} />
               )}
             </section>
           )}
@@ -1575,27 +1545,25 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           {/* 3. 加水印 */}
           {showSection('watermarks') && (
             <section className={`studio-section ${activeWmEnabled ? 'is-enabled' : ''}`}>
-              <div className="studio-section-head" onClick={() => toggleSection('watermarks')}>
-                <span className="studio-section-title">
-                  <i className="studio-section-dot" /> 加水印 ({effectiveRecipe.watermarks.length})
-                </span>
-                <div className="studio-section-head-right" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    type="button"
-                    className="studio-btn studio-btn-ghost"
-                    onClick={() => {
-                      const wm = createDefaultWatermark({ logo_id: logos[0]?.id || '' })
-                      mutateBaseRecipe((r) => ({ ...r, watermarks: [...r.watermarks, wm] }))
-                      setActiveWmId(wm.id)
-                      setOpenSections((s) => ({ ...s, watermarks: true }))
-                    }}
-                  >
-                    + 添加水印
-                  </button>
-                </div>
+              <div className="studio-section-head">
+                <button type="button" className="studio-section-title" aria-expanded={openSections.watermarks} onClick={() => toggleSection('watermarks')}>
+                  <Stamp size={17} /> 水印 ({effectiveRecipe.watermarks.length + tileTexts.length})
+                  <ChevronDown size={15} />
+                </button>
+                {!openSections.watermarks && <button type="button" className="studio-btn studio-btn-ghost"
+                  onClick={() => openImageWatermark()}>+ 添加水印</button>}
               </div>
-              {(openSections.watermarks || category === 'add') && (
+              {openSections.watermarks && (
                 <div className="studio-section-body">
+                  <div className="studio-two-col">
+                    <button type="button" className="studio-btn" onClick={() => openImageWatermark()}>
+                      <ImagePlus size={15} />图片水印
+                    </button>
+                    <button type="button" className="studio-btn" onClick={() => addText({
+                      content: '品牌水印', tile_enabled: true, font_size_pct: 4, opacity: .45,
+                      stroke_enabled: false, rotation: -25, offset_y_pct: 0,
+                    })}><Type size={15} />文字水印</button>
+                  </div>
                   {/* Public logo library picker */}
                   <div className="studio-field">
                     <div className="studio-field-row">
@@ -1603,9 +1571,6 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       <div style={{ display: 'flex', gap: 5 }}>
                         <button type="button" className="studio-btn studio-btn-ghost" onClick={() => logoUploadRef.current?.click()}>
                           + 存公共 Logo
-                        </button>
-                        <button type="button" className="studio-btn studio-btn-ghost" onClick={() => tempWmUploadRef.current?.click()}>
-                          + 临时水印
                         </button>
                       </div>
                     </div>
@@ -1617,11 +1582,11 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                             className={`studio-logo-tile ${activeWm?.source_type === 'logo' && activeWm.logo_id === logo.id ? 'is-active' : ''}`}
                             onClick={() => {
                               if (activeWm) {
-                                updateWatermarkLayer(activeWm.id, { source_type: 'logo', logo_id: logo.id, enabled: true })
+                                selectWatermark(activeWm.id)
+                                updateWatermarkLayer(activeWm.id, { source_type: 'logo', asset_key: '', logo_id: logo.id, enabled: true })
                               } else {
                                 const wm = createDefaultWatermark({ source_type: 'logo', logo_id: logo.id })
-                                mutateBaseRecipe((r) => ({ ...r, watermarks: [...r.watermarks, wm] }))
-                                setActiveWmId(wm.id)
+                                addWatermark(wm)
                               }
                             }}
                           >
@@ -1642,7 +1607,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                         ))}
                       </div>
                     ) : (
-                      <small style={{ color: '#7e847a' }}>公共 Logo 库为空，点击「+ 存公共 Logo」上传透明底 PNG 供团队复用。</small>
+                      <small className="studio-muted">公共 Logo 库为空，点击「+ 存公共 Logo」上传透明底 PNG 供团队复用。</small>
                     )}
                   </div>
 
@@ -1653,10 +1618,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                         <div
                           key={w.id}
                           className={`studio-layer-pill ${activeWm?.id === w.id ? 'is-active' : ''}`}
-                          onClick={() => {
-                            setActiveWmId(w.id)
-                            setSelectedCanvasLayer({ kind: 'watermark', id: w.id })
-                          }}
+                          onClick={() => selectWatermark(w.id)}
                         >
                           <span>
                             水印 {idx + 1} · {w.mode === 'tile' ? '平铺' : '单点'}
@@ -1668,26 +1630,25 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                           <div style={{ display: 'flex', gap: 4 }}>
                             <button
                               type="button"
-                              className="studio-btn studio-btn-ghost"
+                              className="studio-icon"
+                              aria-label={`${w.enabled ? '隐藏' : '显示'}水印 ${idx + 1}`}
                               onClick={(e) => {
                                 e.stopPropagation()
                                 updateWatermarkLayer(w.id, { enabled: !w.enabled })
                               }}
                             >
-                              {w.enabled ? '隐' : '显'}
+                              {w.enabled ? <Eye size={15} /> : <EyeOff size={15} />}
                             </button>
                             <button
                               type="button"
-                              className="studio-btn studio-btn-ghost"
+                              className="studio-icon"
+                              aria-label={`删除水印 ${idx + 1}`}
                               onClick={(e) => {
                                 e.stopPropagation()
-                                mutateBaseRecipe((r) => ({
-                                  ...r,
-                                  watermarks: r.watermarks.filter((item) => item.id !== w.id),
-                                }))
+                                commitEdit(prev => removeStudioLayer(prev, selectedUid, perImageMode, 'watermarks', w.id))
                               }}
                             >
-                              ×
+                              <Trash2 size={15} />
                             </button>
                           </div>
                         </div>
@@ -1695,142 +1656,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                     </div>
                   )}
 
-                  {/* Active watermark controls */}
-                  {activeWm && (
-                    <>
-                      {activeWmMissingLogo && (
-                        <div className="studio-warning-box">
-                          该水印引用的公共 Logo 已不存在或已被删除，请在上方重新选择 Logo，或点击右侧「隐」关闭该图层。
-                        </div>
-                      )}
-                      <div className="studio-field">
-                        <label>水印排布</label>
-                        <div className="studio-seg">
-                          <button
-                            type="button"
-                            className={activeWm.mode === 'single' ? 'is-active' : ''}
-                            onClick={() => updateWatermarkLayer(activeWm.id, { mode: 'single' })}
-                          >
-                            单点定位
-                          </button>
-                          <button
-                            type="button"
-                            className={activeWm.mode === 'tile' ? 'is-active' : ''}
-                            onClick={() => updateWatermarkLayer(activeWm.id, { mode: 'tile' })}
-                          >
-                            全屏平铺
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="studio-field">
-                        <div className="studio-field-row">
-                          <label>大小比例</label>
-                          <span className="studio-value-tag">{activeWm.scale_pct}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={4}
-                          max={70}
-                          step={0.5}
-                          className="studio-range"
-                          value={activeWm.scale_pct}
-                          onChange={(e) => updateWatermarkLayer(activeWm.id, { scale_pct: Number(e.target.value) })}
-                        />
-                      </div>
-
-                      <div className="studio-field">
-                        <div className="studio-field-row">
-                          <label>不透明度</label>
-                          <span className="studio-value-tag">{Math.round(activeWm.opacity * 100)}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={0.05}
-                          max={1}
-                          step={0.05}
-                          className="studio-range"
-                          value={activeWm.opacity}
-                          onChange={(e) => updateWatermarkLayer(activeWm.id, { opacity: Number(e.target.value) })}
-                        />
-                      </div>
-
-                      {activeWm.mode === 'single' ? (
-                        <>
-                          <div className="studio-field">
-                            <label>九宫格锚点（可直接在画布拖拽）</label>
-                            <div className="studio-anchor-grid">
-                              {ANCHOR_GRID.map((a) => (
-                                <button
-                                  key={a.value}
-                                  type="button"
-                                  className={`studio-anchor-btn ${activeWm.anchor === a.value ? 'is-active' : ''}`}
-                                  onClick={() =>
-                                    updateWatermarkLayer(activeWm.id, {
-                                      anchor: a.value,
-                                      offset_x_pct: a.value.includes('left') ? 3 : a.value.includes('right') ? -3 : 0,
-                                      offset_y_pct: a.value.includes('top') ? 3 : a.value.includes('bottom') ? -3 : 0,
-                                    })
-                                  }
-                                >
-                                  {a.label}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="studio-field">
-                            <div className="studio-field-row">
-                              <label>旋转角度</label>
-                              <span className="studio-value-tag">{activeWm.rotation}°</span>
-                            </div>
-                            <input
-                              type="range"
-                              min={-180}
-                              max={180}
-                              step={1}
-                              className="studio-range"
-                              value={activeWm.rotation}
-                              onChange={(e) => updateWatermarkLayer(activeWm.id, { rotation: Number(e.target.value) })}
-                            />
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <div className="studio-field">
-                            <div className="studio-field-row">
-                              <label>平铺角度</label>
-                              <span className="studio-value-tag">{activeWm.tile_angle}°</span>
-                            </div>
-                            <input
-                              type="range"
-                              min={-90}
-                              max={90}
-                              step={1}
-                              className="studio-range"
-                              value={activeWm.tile_angle}
-                              onChange={(e) => updateWatermarkLayer(activeWm.id, { tile_angle: Number(e.target.value) })}
-                            />
-                          </div>
-                          <div className="studio-field">
-                            <div className="studio-field-row">
-                              <label>平铺间距</label>
-                              <span className="studio-value-tag">{activeWm.tile_spacing_pct}%</span>
-                            </div>
-                            <input
-                              type="range"
-                              min={5}
-                              max={60}
-                              step={1}
-                              className="studio-range"
-                              value={activeWm.tile_spacing_pct}
-                              onChange={(e) => updateWatermarkLayer(activeWm.id, { tile_spacing_pct: Number(e.target.value) })}
-                            />
-                          </div>
-                        </>
-                      )}
-                    </>
-                  )}
+                  {tileTexts.map(t =>
+                    <button key={t.id} type="button" className="studio-btn" onClick={() => selectText(t.id)}>
+                      <Type size={14} />{t.content.slice(0, 14) || '文字水印'}
+                    </button>)}
                 </div>
               )}
             </section>
@@ -1839,301 +1668,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           {/* 4. 加文字 */}
           {showSection('texts') && (
             <section className={`studio-section ${activeTxtEnabled ? 'is-enabled' : ''}`}>
-              <div className="studio-section-head" onClick={() => toggleSection('texts')}>
-                <span className="studio-section-title">
-                  <i className="studio-section-dot" /> 加文字 ({effectiveRecipe.texts.length})
-                </span>
-                <div className="studio-section-head-right" onClick={(e) => e.stopPropagation()}>
-                  <button
-                    type="button"
-                    className="studio-btn studio-btn-ghost"
-                    onClick={() => {
-                      const txt = createDefaultText({ font_id: defaultFontId })
-                      mutateBaseRecipe((r) => ({ ...r, texts: [...r.texts, txt] }))
-                      setActiveTxtId(txt.id)
-                      setOpenSections((s) => ({ ...s, texts: true }))
-                    }}
-                  >
-                    + 添加文字
-                  </button>
-                </div>
-              </div>
-              {(openSections.texts || category === 'add') && (
-                <div className="studio-section-body">
-                  {effectiveRecipe.texts.length > 0 ? (
-                    <div className="studio-layer-list">
-                      {effectiveRecipe.texts.map((t, idx) => (
-                        <div
-                          key={t.id}
-                          className={`studio-layer-pill ${activeTxt?.id === t.id ? 'is-active' : ''}`}
-                          onClick={() => {
-                            setActiveTxtId(t.id)
-                            setSelectedCanvasLayer({ kind: 'text', id: t.id })
-                          }}
-                        >
-                          <span>
-                            文字 {idx + 1}：{t.content.slice(0, 12) || '(空)'}
-                          </span>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            <button
-                              type="button"
-                              className="studio-btn studio-btn-ghost"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                updateTextLayer(t.id, { enabled: !t.enabled })
-                              }}
-                            >
-                              {t.enabled ? '隐' : '显'}
-                            </button>
-                            <button
-                              type="button"
-                              className="studio-btn studio-btn-ghost"
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                mutateBaseRecipe((r) => ({
-                                  ...r,
-                                  texts: r.texts.filter((item) => item.id !== t.id),
-                                }))
-                              }}
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <small style={{ color: '#7e847a' }}>点击「+ 添加文字」可叠加多段中文标语、活动标签与圆角半透明底框。</small>
-                  )}
-
-                  {activeTxt && (
-                    <>
-                      <div className="studio-field">
-                        <label>文字内容</label>
-                        <textarea
-                          className="studio-textarea"
-                          value={activeTxt.content}
-                          placeholder="输入活动标语或菜品文案，支持换行"
-                          onChange={(e) => updateTextLayer(activeTxt.id, { content: e.target.value })}
-                        />
-                      </div>
-
-                      <div className="studio-field">
-                        <label>字体（前后端同源加载）</label>
-                        <select
-                          className="studio-select"
-                          value={activeTxt.font_id || defaultFontId}
-                          onChange={(e) => updateTextLayer(activeTxt.id, { font_id: e.target.value })}
-                        >
-                          {fonts.map((f) => (
-                            <option key={f.id} value={f.id}>
-                              {f.display_name} ({f.weight})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="studio-field">
-                        <div className="studio-field-row">
-                          <label>字号比例</label>
-                          <span className="studio-value-tag">{activeTxt.font_size_pct}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={1.5}
-                          max={16}
-                          step={0.2}
-                          className="studio-range"
-                          value={activeTxt.font_size_pct}
-                          onChange={(e) => updateTextLayer(activeTxt.id, { font_size_pct: Number(e.target.value) })}
-                        />
-                      </div>
-
-                      <div className="studio-field">
-                        <label>文字颜色</label>
-                        <div className="studio-swatch-row">
-                          <input
-                            type="color"
-                            className="studio-color-input"
-                            value={activeTxt.color}
-                            onChange={(e) => updateTextLayer(activeTxt.id, { color: e.target.value.toUpperCase() })}
-                          />
-                          {QUICK_TEXT_COLORS.map((col) => (
-                            <button
-                              key={col}
-                              type="button"
-                              className={`studio-swatch ${activeTxt.color === col ? 'is-active' : ''}`}
-                              style={{ background: col }}
-                              onClick={() => updateTextLayer(activeTxt.id, { color: col })}
-                            />
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="studio-two-col">
-                        <div className="studio-field">
-                          <label>对齐方式</label>
-                          <div className="studio-seg">
-                            {(['left', 'center', 'right'] as const).map((al) => (
-                              <button
-                                key={al}
-                                type="button"
-                                className={activeTxt.align === al ? 'is-active' : ''}
-                                onClick={() => updateTextLayer(activeTxt.id, { align: al })}
-                              >
-                                {al === 'left' ? '左' : al === 'center' ? '中' : '右'}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="studio-field">
-                          <label>超宽防截断</label>
-                          <div className="studio-seg">
-                            <button
-                              type="button"
-                              className={activeTxt.overflow_mode === 'wrap' ? 'is-active' : ''}
-                              onClick={() => updateTextLayer(activeTxt.id, { overflow_mode: 'wrap' })}
-                            >
-                              折行
-                            </button>
-                            <button
-                              type="button"
-                              className={activeTxt.overflow_mode === 'shrink' ? 'is-active' : ''}
-                              onClick={() => updateTextLayer(activeTxt.id, { overflow_mode: 'shrink' })}
-                            >
-                              微缩
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="studio-field">
-                        <label>九宫格锚点（可直接在画布拖拽）</label>
-                        <div className="studio-anchor-grid">
-                          {ANCHOR_GRID.map((a) => (
-                            <button
-                              key={a.value}
-                              type="button"
-                              className={`studio-anchor-btn ${activeTxt.anchor === a.value ? 'is-active' : ''}`}
-                              onClick={() =>
-                                updateTextLayer(activeTxt.id, {
-                                  anchor: a.value,
-                                  offset_x_pct: a.value.includes('left') ? 4 : a.value.includes('right') ? -4 : 0,
-                                  offset_y_pct: a.value.includes('top') ? 5 : a.value.includes('bottom') ? -5 : 0,
-                                })
-                              }
-                            >
-                              {a.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="studio-field">
-                        <div className="studio-field-row">
-                          <label>最大宽度</label>
-                          <span className="studio-value-tag">{activeTxt.max_width_pct}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          min={20}
-                          max={98}
-                          step={2}
-                          className="studio-range"
-                          value={activeTxt.max_width_pct}
-                          onChange={(e) => updateTextLayer(activeTxt.id, { max_width_pct: Number(e.target.value) })}
-                        />
-                      </div>
-
-                      {/* Stroke / Shadow / Background Pill */}
-                      <div className="studio-field-row">
-                        <label>文字描边</label>
-                        <label className="studio-mini-switch">
-                          <input
-                            type="checkbox"
-                            checked={activeTxt.stroke_enabled}
-                            onChange={(e) => updateTextLayer(activeTxt.id, { stroke_enabled: e.target.checked })}
-                          />
-                          <span />
-                        </label>
-                      </div>
-                      {activeTxt.stroke_enabled && (
-                        <div className="studio-two-col">
-                          <div className="studio-field">
-                            <label>描边色</label>
-                            <input
-                              type="color"
-                              className="studio-color-input"
-                              value={activeTxt.stroke_color}
-                              onChange={(e) => updateTextLayer(activeTxt.id, { stroke_color: e.target.value.toUpperCase() })}
-                            />
-                          </div>
-                          <div className="studio-field">
-                            <label>粗细 ({activeTxt.stroke_width_pct}%)</label>
-                            <input
-                              type="range"
-                              min={0.1}
-                              max={1.2}
-                              step={0.05}
-                              className="studio-range"
-                              value={activeTxt.stroke_width_pct}
-                              onChange={(e) => updateTextLayer(activeTxt.id, { stroke_width_pct: Number(e.target.value) })}
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="studio-field-row">
-                        <label>文字阴影</label>
-                        <label className="studio-mini-switch">
-                          <input
-                            type="checkbox"
-                            checked={activeTxt.shadow_enabled}
-                            onChange={(e) => updateTextLayer(activeTxt.id, { shadow_enabled: e.target.checked })}
-                          />
-                          <span />
-                        </label>
-                      </div>
-
-                      <div className="studio-field-row">
-                        <label>圆角半透明底框</label>
-                        <label className="studio-mini-switch">
-                          <input
-                            type="checkbox"
-                            checked={activeTxt.bg_enabled}
-                            onChange={(e) => updateTextLayer(activeTxt.id, { bg_enabled: e.target.checked })}
-                          />
-                          <span />
-                        </label>
-                      </div>
-                      {activeTxt.bg_enabled && (
-                        <div className="studio-two-col">
-                          <div className="studio-field">
-                            <label>底框色</label>
-                            <input
-                              type="color"
-                              className="studio-color-input"
-                              value={activeTxt.bg_color}
-                              onChange={(e) => updateTextLayer(activeTxt.id, { bg_color: e.target.value.toUpperCase() })}
-                            />
-                          </div>
-                          <div className="studio-field">
-                            <label>底框不透明 ({Math.round(activeTxt.bg_opacity * 100)}%)</label>
-                            <input
-                              type="range"
-                              min={0.1}
-                              max={1}
-                              step={0.05}
-                              className="studio-range"
-                              value={activeTxt.bg_opacity}
-                              onChange={(e) => updateTextLayer(activeTxt.id, { bg_opacity: Number(e.target.value) })}
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
+              <button type="button" className="studio-section-head" onClick={() => toggleSection('texts')}
+                aria-expanded={openSections.texts}>
+                <span className="studio-section-title"><Type size={17} />文字图层 ({effectiveRecipe.texts.length})</span>
+                <ChevronDown size={16} />
+              </button>
+              {openSections.texts && (
+                <TextTools layers={effectiveRecipe.texts} active={activeTxt} add={addText} select={selectText}
+                  update={updateTextLayer} remove={removeText} />
               )}
             </section>
           )}
@@ -2141,24 +1683,27 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           {/* 5. 图片压缩与输出格式 */}
           {showSection('compression') && (
             <section className={`studio-section ${baseRecipe.compression.enabled ? 'is-enabled' : ''}`}>
-              <div className="studio-section-head" onClick={() => toggleSection('compression')}>
-                <span className="studio-section-title">
-                  <i className="studio-section-dot" /> 图片压缩与格式
-                </span>
+              <div className="studio-section-head">
+                <button type="button" className="studio-section-title" aria-expanded={openSections.compression} onClick={() => toggleSection('compression')}>
+                  <FileOutput size={17} /> 格式与压缩
+                  <ChevronDown size={15} />
+                </button>
                 <div className="studio-section-head-right" onClick={(e) => e.stopPropagation()}>
                   <label className="studio-mini-switch" aria-label="开启保真压缩">
                     <input
                       type="checkbox"
                       checked={baseRecipe.compression.enabled}
-                      onChange={(e) =>
-                        mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, enabled: e.target.checked } }))
-                      }
+                      onChange={(e) => {
+                        const enabled = e.target.checked
+                        mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, enabled } }))
+                        setOpenSections((prev) => ({ ...prev, compression: true }))
+                      }}
                     />
                     <span />
                   </label>
                 </div>
               </div>
-              {(openSections.compression || category === 'file') && (
+              {(openSections.compression) && (
                 <div className="studio-section-body">
                   <div className="studio-field">
                     <label>输出格式</label>
@@ -2184,7 +1729,9 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                     </div>
                   </div>
 
-                  {baseRecipe.compression.enabled ? (
+                  {baseRecipe.compression.output_format === 'png' ? (
+                    <small>PNG 保留透明区域，按无损方式输出。需要限制体积时请选择 JPG。</small>
+                  ) : baseRecipe.compression.enabled ? (
                     <>
                       <div className="studio-field">
                         <label>压缩策略</label>
@@ -2196,7 +1743,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                               mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, mode: 'target_kb' } }))
                             }
                           >
-                            目标体积上限
+                            按体积
                           </button>
                           <button
                             type="button"
@@ -2205,7 +1752,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                               mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, mode: 'quality' } }))
                             }
                           >
-                            质量档位
+                            按质量
                           </button>
                         </div>
                       </div>
@@ -2213,7 +1760,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       {baseRecipe.compression.mode === 'target_kb' ? (
                         <div className="studio-field">
                           <div className="studio-field-row">
-                            <label>上限体积 (KB，亮度优先保真)</label>
+                            <label>文件上限 (KB)</label>
                             <span className="studio-value-tag">≤ {baseRecipe.compression.target_kb} KB</span>
                           </div>
                           <div className="studio-seg">
@@ -2230,43 +1777,21 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                               </button>
                             ))}
                           </div>
-                          <input
-                            type="number"
-                            min={50}
-                            max={5000}
-                            className="studio-input"
+                          <NumberBox label="文件上限" unit="KB" min={50} max={5000}
                             value={baseRecipe.compression.target_kb}
-                            onChange={(e) =>
-                              mutateBaseRecipe((r) => ({
-                                ...r,
-                                compression: {
-                                  ...r.compression,
-                                  target_kb: Math.max(50, Math.min(5000, Number(e.target.value) || 300)),
-                                },
-                              }))
-                            }
-                          />
+                            change={(target_kb) => mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, target_kb } }))} />
                         </div>
                       ) : (
                         <div className="studio-field">
-                          <div className="studio-field-row">
-                            <label>JPEG 质量档位</label>
-                            <span className="studio-value-tag">{baseRecipe.compression.quality}%</span>
+                          <Slider label="质量" min={50} unit="%" value={baseRecipe.compression.quality}
+                            change={quality => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, quality } }))} />
+                          <div className="studio-seg">
+                            {([[80, '小体积'], [90, '均衡'], [96, '高清']] as const).map(([quality, label]) =>
+                              <button type="button" key={quality} className={baseRecipe.compression.quality === quality ? 'is-active' : ''}
+                                onClick={() => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, quality } }))}>
+                                {label}
+                              </button>)}
                           </div>
-                          <input
-                            type="range"
-                            min={50}
-                            max={100}
-                            step={1}
-                            className="studio-range"
-                            value={baseRecipe.compression.quality}
-                            onChange={(e) =>
-                              mutateBaseRecipe((r) => ({
-                                ...r,
-                                compression: { ...r.compression, quality: Number(e.target.value) },
-                              }))
-                            }
-                          />
                         </div>
                       )}
                       {recipeSummary.pngTargetKbWarning && (
@@ -2277,79 +1802,50 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       )}
                     </>
                   ) : (
-                    <small style={{ color: '#848a80' }}>未开启定向压缩：JPG 默认 Q94 / 4:4:4 最高细节输出，PNG 保留无损透明通道。</small>
+                    <small className="studio-muted">未开启定向压缩：JPG 默认 Q94 / 4:4:4 最高细节输出，PNG 保留无损透明通道。</small>
                   )}
+                  {!saveAllOpen && namingControls}
                 </div>
               )}
             </section>
           )}
 
-          {/* Phase 2 preview card */}
-          {showSection('phase2') && (
-            <div className="studio-phase2-card">
-              <strong>格式转换 / 多业务重命名（二期并入）</strong>
-              当前可先在主工作台顶栏使用独立的「照片格式转换」与「命名器」工具，二期将支持统一流水线编排。
-            </div>
-          )}
         </aside>
 
         {/* ---------------- Center Live Stage ---------------- */}
         <section className="studio-stage-wrap" aria-label="实时预览画布">
           <div className="studio-stage-bar">
             <div className="studio-stage-bar-group">
-              <button
-                type="button"
-                className={`studio-toggle-chip ${perImageMode ? 'is-active' : ''}`}
-                disabled={!selectedItem}
-                onClick={() => setPerImageMode((v) => !v)}
-              >
-                <span className="studio-override-dot" style={{ opacity: perImageMode ? 1 : 0.35 }} />
-                仅微调当前这张
-              </button>
+              <button type="button" className={`studio-toggle-chip ${!perImageMode ? 'is-active' : ''}`}
+                onClick={() => setPerImageMode(false)}>批量编辑</button>
+              <button type="button" className={`studio-toggle-chip ${perImageMode ? 'is-active' : ''}`}
+                disabled={!selectedItem} onClick={() => setPerImageMode(true)}>仅当前图</button>
               {hasImageOverride(currentOverride) && (
-                <button type="button" className="studio-btn studio-btn-ghost" onClick={resetCurrentImageOverride}>
-                  重置本张微调
-                </button>
+                <button type="button" className="studio-btn studio-btn-ghost" onClick={resetCurrentImageOverride}>重置本张</button>
               )}
-              <button
-                type="button"
-                className={`studio-toggle-chip is-orange ${showGuides ? 'is-active' : ''}`}
-                onClick={() => setShowGuides((v) => !v)}
-              >
-                安全区参考线
+            </div>
+            <div className="studio-stage-bar-group">
+              <button type="button" className={`studio-toggle-chip ${showGuides ? 'is-active' : ''}`}
+                disabled={showCropFrame || !!serverPreview || showOriginal || batchViewOpen}
+                title="安全区参考线" aria-label="安全区参考线" aria-pressed={showGuides} onClick={() => setShowGuides((v) => !v)}>
+                <Grid2X2 size={15} /><span>参考线</span>
               </button>
-              <button
-                type="button"
-                className={`studio-toggle-chip is-orange ${showOriginal ? 'is-active' : ''}`}
-                disabled={!selectedItem}
+              <button type="button" className={`studio-toggle-chip ${showOriginal ? 'is-active' : ''}`}
+                aria-label="对比原图" aria-pressed={showOriginal} disabled={!selectedItem}
                 onClick={() => {
+                  if (serverPreview) URL.revokeObjectURL(serverPreview.url)
                   setServerPreview(null)
                   setShowOriginal((v) => !v)
-                }}
-              >
-                {showOriginal ? '正在看原图' : '对比原图'}
+                }}>
+                <SplitSquareHorizontal size={15} /><span>{showOriginal ? '返回编辑' : '对比原图'}</span>
               </button>
-            </div>
-
-            <div className="studio-stage-bar-group">
-              <div className="studio-seg" style={{ width: 170 }}>
-                {(['fit', 50, 100, 150] as const).map((z) => (
-                  <button key={String(z)} type="button" className={zoomPct === z ? 'is-active' : ''} onClick={() => setZoomPct(z)}>
-                    {z === 'fit' ? '适应' : `${z}%`}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                className="studio-btn"
-                disabled={!selectedItem || previewBusy}
-                onClick={() => void handleServerPrecisionPreview()}
-              >
-                {previewBusy ? '服务端渲染中…' : '服务端精准校验'}
+              <button type="button" className="studio-toggle-chip" aria-label="成品预览" title="服务端精准渲染"
+                disabled={!selectedItem || previewBusy || batchViewOpen} onClick={() => void handleServerPrecisionPreview()}>
+                <ScanLine size={16} /><span>{previewBusy ? '渲染中…' : '成品预览'}</span>
               </button>
               {batchStatus && (
                 <button type="button" className="studio-btn" onClick={() => setBatchViewOpen((v) => !v)}>
-                  {batchViewOpen ? '返回画布' : '查看批处理结果'}
+                  {batchViewOpen ? '返回画布' : '批处理结果'}
                 </button>
               )}
             </div>
@@ -2357,6 +1853,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
 
           {/* Canvas / Batch Progress Area */}
           <div
+            ref={canvasArea}
             className={`studio-canvas-area ${stageDragging ? 'is-dragging' : ''}`}
             onDragOver={(e) => {
               e.preventDefault()
@@ -2409,10 +1906,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                     <div key={item.index} className="studio-batch-row">
                       <span className="studio-value-tag">#{String(item.index).padStart(2, '0')}</span>
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: '#e6e4dc' }}>
+                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ink)' }}>
                           {item.output_name || item.original_name}
                         </div>
-                        <small style={{ color: '#848a80' }}>
+                        <small className="studio-muted">
                           {formatBytes(item.original_bytes)}
                           {item.output_bytes != null ? ` → ${formatBytes(item.output_bytes)}` : ''}
                           {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
@@ -2505,13 +2002,13 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       </button>
                     </div>
                     {folderExportResult && (
-                      <small style={{ color: '#b7db9f' }}>
+                      <small className="studio-success">
                         已写入新目录「{folderExportResult.folderName}」：成功 {folderExportResult.succeeded} 张
                         {folderExportResult.failed.length > 0 ? `，失败 ${folderExportResult.failed.length} 张` : ''}（未覆盖任何原图）
                       </small>
                     )}
                     {savedTemplatesInfo && (
-                      <small style={{ color: '#b7db9f' }}>
+                      <small className="studio-success">
                         已入库共享模板库：{savedTemplatesInfo.saved_count} 个模板（ID：{savedTemplatesInfo.template_ids.slice(0, 3).join(', ')}
                         {savedTemplatesInfo.template_ids.length > 3 ? '…' : ''}）
                       </small>
@@ -2519,43 +2016,102 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                   </>
                 )}
               </div>
+            ) : selectedItem && showCropFrame && loadedImage ? (
+              <CropFrame key={selectedItem.uid} srcW={loadedImage.naturalWidth} srcH={loadedImage.naturalHeight}
+                rc={crop} url={selectedItem.url} area={areaSize} move={(resize_crop, first) => {
+                  setHistory(h => {
+                    const next = edit(h.present, { resize_crop })
+                    return first ? pushHistory(h, next) : replaceHistoryPresent(h, next)
+                  })
+                }} />
             ) : selectedItem ? (
-              <div className="studio-canvas-frame">
+              <div className="studio-canvas-frame" style={canvasStyle}>
                 {serverPreview ? (
-                  <img
-                    className="studio-server-preview-img"
-                    src={serverPreview.url}
-                    alt="服务端精准渲染结果"
-                    style={canvasStyle}
-                  />
+                  <img className="studio-server-preview-img" src={serverPreview.url} alt="成品预览" />
                 ) : (
                   <canvas
                     ref={canvasRef}
-                    style={{ ...canvasStyle, cursor: showOriginal ? 'default' : 'grab' }}
+                    style={{ cursor: showOriginal ? 'default' : 'grab' }}
                     onPointerDown={handleCanvasPointerDown}
                     onPointerMove={handleCanvasPointerMove}
                     onPointerUp={handleCanvasPointerUp}
+                    onPointerCancel={handleCanvasPointerUp}
+                    onDoubleClick={(event) => {
+                      const point = pointerToLogical(event)
+                      const hit = point && hitTestCanvas(hitBoxesRef.current, point.x, point.y)
+                      const target = effectiveRecipe.texts.find(layer => hit?.kind === 'text' && layer.id === hit.id)
+                      if (target) {
+                        selectText(target.id)
+                        setInlineEdit({ id: target.id, value: target.content })
+                      }
+                    }}
                   />
+                )}
+                {(inspecting || inspectingWm) && !handlesHidden && !showOriginal && !serverPreview && layerBox && layerBox.id === selectedCanvasLayer?.id && (
+                  <div className="studio-text-selection" style={{
+                    left: `${100 * layerBox.x / canvasW}%`, top: `${100 * layerBox.y / canvasH}%`,
+                    width: `${100 * layerBox.w / canvasW}%`, height: `${100 * layerBox.h / canvasH}%`,
+                    transform: `rotate(${layerBox.rotation ?? 0}deg)`,
+                  }}>
+                    {(['nw', 'ne', 'sw', 'se', 'rotate'] as const).map((handle) => (
+                      <button type="button" key={handle} className={`studio-handle ${handle}`}
+                        aria-label={(handle === 'rotate' ? '旋转' : '缩放') + (inspectingWm ? '水印' : '文字') + (handle === 'rotate' ? '' : ' ' + handle)}
+                        onPointerDown={(event) => startLayerTransform(event, handle)}>
+                        {handle === 'rotate' && <RotateCw size={14} />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {inlineEdit && activeTxt?.id === inlineEdit.id && !serverPreview && !showOriginal && (
+                  <textarea key={inlineEdit.id} autoFocus aria-label="画布文字编辑" className="studio-inline-editor"
+                    maxLength={500} defaultValue={inlineEdit.value}
+                    style={{ top: layerBox && layerBox.y > canvasH * 0.5 ? '8%' : '68%' }}
+                    onFocus={(event) => event.target.select()}
+                    onChange={(event) => updateTextLayer(inlineEdit.id, { content: event.target.value })}
+                    onBlur={() => setInlineEdit(null)}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing) return
+                      if (event.key === 'Escape') updateTextLayer(inlineEdit.id, { content: inlineEdit.value })
+                      if (event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey)) {
+                        event.preventDefault()
+                        event.currentTarget.blur()
+                      }
+                    }} />
                 )}
               </div>
             ) : (
               <div className="studio-stage-empty">
-                <strong>拖入一批美食图或模板图，开始批量美化</strong>
-                <p>
-                  支持统一尺寸裁切、旋转翻转、团队公共 Logo 水印、内置中文字体标语与 &lt;300KB 亮度优先保真压缩；
-                  处理完可下载 ZIP、直写本地新子目录或一键存入共享模板库。
-                </p>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <Images size={40} strokeWidth={1.5} />
+                <strong>拖入图片，开始批量编辑</strong>
+                <div className="studio-import-row">
                   <button type="button" className="studio-btn studio-btn-primary" onClick={() => fileInputRef.current?.click()}>
-                    打开图片
+                    <ImagePlus size={17} />打开图片
                   </button>
                   <button type="button" className="studio-btn" onClick={() => folderInputRef.current?.click()}>
-                    打开文件夹
+                    <FolderOpen size={17} />打开文件夹
                   </button>
                 </div>
               </div>
             )}
           </div>
+          {selectedItem && !batchViewOpen && (
+            <div className="studio-view-controls">
+              <span title={selectedItem.name}>{selectedItem.name}</span>
+              <span>{imageW} × {imageH} px</span>
+              {showCropFrame ? <strong>拖动取景框调整位置，拖拽边角缩放</strong> : <div className="studio-stage-bar-group">
+                <button type="button" className="studio-icon" title="缩小" disabled={zoomPct === 50}
+                  onClick={() => setZoomPct(zoomPct === 150 ? 100 : 50)}><ZoomOut size={16} /></button>
+                <select aria-label="画布缩放" value={zoomPct} onChange={(event) =>
+                  setZoomPct(event.target.value === 'fit' ? 'fit' : Number(event.target.value) as 50 | 100 | 150)}>
+                  <option value="fit">适应 {Math.round(zoom * 100)}%</option>
+                  <option value={50}>50%</option><option value={100}>100%</option><option value={150}>150%</option>
+                </select>
+                <button type="button" className="studio-icon" title="放大" disabled={zoomPct === 150}
+                  onClick={() => setZoomPct(zoomPct === 50 || (zoomPct === 'fit' && zoom < 1) ? 100 : 150)}><ZoomIn size={16} /></button>
+                <button type="button" className="studio-icon" title="适应窗口" onClick={() => setZoomPct('fit')}><Minimize2 size={15} /></button>
+              </div>}
+            </div>
+          )}
 
           {/* Server precision verification banner */}
           {serverPreview && !batchViewOpen && (
@@ -2602,17 +2158,33 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             </div>
           )}
         </section>
+        {inspectingWm && (
+          <StudioWatermarkPanel layer={activeWm} missing={activeWmMissingLogo}
+            update={patch => updateWatermarkLayer(activeWm.id, patch)}
+            replace={() => openImageWatermark(activeWm.id)}
+            duplicate={canAdd('watermarks') ? () => {
+              const { id, ...copy } = activeWm
+              addWatermark(createDefaultWatermark({ ...copy, offset_y_pct: clamp(copy.offset_y_pct + (copy.offset_y_pct > 0 ? 6 : -6), -100, 100) }))
+            } : undefined}
+            close={() => setSelectedCanvasLayer(null)} />
+        )}
+        {inspecting && (
+          <StudioTextPanel key={activeTxt.id} layer={activeTxt} fonts={fonts} defaultFontId={defaultFontId}
+            width={canvasW} height={canvasH} update={(patch) => updateTextLayer(activeTxt.id, patch)}
+            duplicate={canAdd('texts') ? duplicateText : undefined}
+            close={() => setSelectedCanvasLayer(null)} />
+        )}
       </div>
 
       {/* ---------------- Bottom Thumbnail Queue ---------------- */}
-      <footer className="studio-bottom" aria-label="多图缩略图队列">
+      {queue.length > 0 && <footer className="studio-bottom" aria-label="多图缩略图队列">
         <div className="studio-import-controls">
           <div className="studio-import-row">
             <button type="button" className="studio-btn" onClick={() => fileInputRef.current?.click()}>
-              + 打开图片
+              <ImagePlus size={15} />添加图片
             </button>
             <button type="button" className="studio-btn" onClick={() => folderInputRef.current?.click()}>
-              打开文件夹
+              <FolderOpen size={15} />添加文件夹
             </button>
             {queue.length > 0 && (
               <button type="button" className="studio-btn studio-btn-ghost" onClick={clearQueue}>
@@ -2620,7 +2192,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
               </button>
             )}
           </div>
-          <span className="studio-bottom-hint">切换图片预览效果，保存将批量应用</span>
+          <span className="studio-bottom-hint">{queue.length ? `已导入 ${queue.length} 张 · 微调 ${overrideCount} 张` : '支持多选图片或导入文件夹'}</span>
         </div>
 
         <div className="studio-thumb-strip">
@@ -2630,6 +2202,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             return (
               <div
                 key={item.uid}
+                ref={active ? activeThumb : undefined}
+                aria-pressed={active}
                 className={`studio-thumb ${active ? 'is-active' : ''}`}
                 onClick={() => {
                   setSelectedUid(item.uid)
@@ -2638,7 +2212,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.currentTarget === e.target && (e.key === 'Enter' || e.key === ' ')) {
                     e.preventDefault()
                     setSelectedUid(item.uid)
                     setBatchViewOpen(false)
@@ -2664,7 +2238,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             )
           })}
         </div>
-      </footer>
+      </footer>}
 
       {/* ---------------- Save Recipe Modal ---------------- */}
       {saveRecipeOpen && (
@@ -2689,6 +2263,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                 </button>
               </div>
             )}
+            {overrideCount > 0 && <small>配方仅保存批量设置，不包含单张图片的微调。</small>}
             <div className="studio-field">
               <label>配方名称</label>
               <input
@@ -2749,8 +2324,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                 </strong>
               </div>
               <div>
-                <span>已开启功能</span>
-                <strong>{recipeSummary.featureLabels.join(' · ')}</strong>
+                <span>批量设置</span>
+                <strong>{recipeSummary.featureLabels.join(' · ') || '保留原图'}</strong>
               </div>
               <div>
                 <span>尺寸与压缩</span>
@@ -2767,29 +2342,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             )}
             {dimensionWarning && <div className="studio-warning-box">{dimensionWarning}</div>}
 
-            <div className="studio-two-col">
-              <div className="studio-field">
-                <label>文件/模板名称前缀（可选）</label>
-                <input
-                  type="text"
-                  className="studio-input"
-                  placeholder="例如：双12主图"
-                  value={namePrefix}
-                  onChange={(e) => setNamePrefix(e.target.value)}
-                />
-              </div>
-              <div className="studio-field">
-                <label>输出命名方式</label>
-                <select
-                  className="studio-select"
-                  value={namingMode}
-                  onChange={(e) => setNamingMode(e.target.value as 'original' | 'sequence')}
-                >
-                  <option value="original">前缀 + 序号 + 原文件名</option>
-                  <option value="sequence">前缀 + 纯序号</option>
-                </select>
-              </div>
-            </div>
+            {namingControls}
 
             <div className="studio-field">
               <label>完成后导出方式</label>
@@ -2799,19 +2352,20 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                     ['zip', '下载 ZIP 压缩包', '自动打包全部成品下载，兼容所有浏览器'],
                     [
                       'folder',
-                      '直接写入本地新文件夹（不覆盖原图）',
+                      '保存到本地新文件夹',
                       canExportToLocalFolder()
                         ? '在所选目录下自动创建带时间戳子目录逐张写入'
                         : '当前浏览器不支持，推荐桌面端 Chrome / Edge',
                     ],
-                    ['templates_and_compose', '存入共享模板库并立即去海报合成', '入库后自动勾选这批模板并跳转主工作台'],
-                    ['batch_only', '先批量渲染（完成后再自由选择导出）', '在结果列表逐张预览、重试失败项后再导出'],
+                    ['templates_and_compose', '存入模板库并去合成', '入库后自动勾选这批模板并跳转主工作台'],
+                    ['batch_only', '先渲染并检查成品', '在结果列表逐张预览、重试失败项后再导出'],
                   ] as Array<[ExportIntent, string, string]>
                 ).map(([intent, title, desc]) => (
                   <button
                     key={intent}
                     type="button"
                     className={`studio-export-choice ${exportIntent === intent ? 'is-active' : ''}`}
+                    disabled={intent === 'folder' && !canExportToLocalFolder()}
                     onClick={() => setExportIntent(intent)}
                   >
                     <div>
@@ -2828,7 +2382,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
               <button type="button" className="studio-btn" onClick={() => setSaveAllOpen(false)}>
                 取消
               </button>
-              <button type="button" className="studio-btn studio-btn-primary" onClick={() => void handleStartBatch()}>
+              <button type="button" className="studio-btn studio-btn-primary" disabled={!!dimensionWarning || (exportIntent === 'folder' && !canExportToLocalFolder())} onClick={() => void handleStartBatch()}>
                 确认并开始批处理
               </button>
             </div>

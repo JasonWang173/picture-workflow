@@ -7,8 +7,9 @@
 
 export const RECIPE_VERSION = 1 as const
 
-export type ResizeCropMode = 'preset' | 'custom' | 'percent' | 'original'
-export type FitMode = 'cover' | 'contain'
+export type ResizeCropMode = 'preset' | 'custom' | 'ratio' | 'percent' | 'original'
+export const CROP_RATIOS = ['1:1', '4:3', '3:4', '3:2', '2:3', '16:9', '9:16', '4:5', '5:4'] as const
+export type FitMode = 'cover' | 'contain' | 'stretch'
 export type RotateAngle = 0 | 90 | 180 | 270
 export type AnchorPoint =
   | 'top_left'
@@ -33,6 +34,7 @@ export const PRESET_OPTIONS: ReadonlyArray<{ value: string; label: string; width
   { value: '800x800', label: '800 × 800', width: 800, height: 800, tag: '电商主图 1:1' },
   { value: '1200x900', label: '1200 × 900', width: 1200, height: 900, tag: '横版菜品 4:3' },
   { value: '750x1000', label: '750 × 1000', width: 750, height: 1000, tag: '小红书 3:4' },
+  { value: '900x383', label: '900 × 383', width: 900, height: 383, tag: '公众号首图' },
   { value: '1920x1080', label: '1920 × 1080', width: 1920, height: 1080, tag: '高清横幅 16:9' },
 ]
 
@@ -67,6 +69,9 @@ export interface ResizeCropConfig {
   width: number
   height: number
   percent: number
+  ratio: typeof CROP_RATIOS[number]
+  zoom_pct: number
+  image_pct: number
   fit: FitMode
   offset_x_pct: number
   offset_y_pct: number
@@ -92,6 +97,7 @@ export interface WatermarkLayer {
   rotation: number
   tile_angle: number
   tile_spacing_pct: number
+  tile_stagger_pct: number
 }
 
 export interface TextLayer {
@@ -103,7 +109,10 @@ export interface TextLayer {
   font_size_base: ScaleBase
   color: string
   opacity: number
+  rotation: number
   stroke_enabled: boolean
+  /** Outer radius in steps of 0.4% em. Absent on short-edge based recipes. */
+  stroke_size?: number
   stroke_color: string
   stroke_width_pct: number
   shadow_enabled: boolean
@@ -125,6 +134,9 @@ export interface TextLayer {
   max_width_pct: number
   overflow_mode: OverflowMode
   line_height: number
+  tile_enabled: boolean
+  tile_spacing_pct: number
+  tile_stagger_pct: number
 }
 
 export interface CompressionConfig {
@@ -143,36 +155,9 @@ export interface StudioRecipe {
   compression: CompressionConfig
 }
 
-export interface ResizeCropOverride {
-  offset_x_pct?: number
-  offset_y_pct?: number
-  rotate?: RotateAngle
-  flip_horizontal?: boolean
-  flip_vertical?: boolean
-  fit?: FitMode
-  background_color?: string
-}
-
-export interface WatermarkOverride {
-  enabled?: boolean
-  anchor?: AnchorPoint
-  offset_x_pct?: number
-  offset_y_pct?: number
-  scale_pct?: number
-  opacity?: number
-  rotation?: number
-}
-
-export interface TextOverride {
-  enabled?: boolean
-  content?: string
-  anchor?: AnchorPoint
-  offset_x_pct?: number
-  offset_y_pct?: number
-  font_size_pct?: number
-  color?: string
-  opacity?: number
-}
+export type ResizeCropOverride = Partial<ResizeCropConfig>
+export type WatermarkOverride = Partial<Omit<WatermarkLayer, 'id'>> & { added?: true }
+export type TextOverride = Partial<Omit<TextLayer, 'id'>> & { added?: true }
 
 export interface ImageOverride {
   resize_crop?: ResizeCropOverride
@@ -198,6 +183,9 @@ export function createDefaultRecipe(): StudioRecipe {
       width: 1280,
       height: 720,
       percent: 100,
+      ratio: '1:1',
+      zoom_pct: 100,
+      image_pct: 100,
       fit: 'cover',
       offset_x_pct: 0,
       offset_y_pct: 0,
@@ -236,6 +224,7 @@ export function createDefaultWatermark(partial?: Partial<WatermarkLayer>): Water
     rotation: 0,
     tile_angle: -30,
     tile_spacing_pct: 22,
+    tile_stagger_pct: 50,
     ...partial,
   }
 }
@@ -245,34 +234,39 @@ export function createDefaultText(partial?: Partial<TextLayer>): TextLayer {
   return {
     id,
     enabled: true,
-    content: '招牌现炒 · 每日新鲜',
-    font_id: '',
-    font_size_pct: 4.2,
+    content: '双击编辑文字',
+    font_id: 'noto-sans-sc-regular',
+    font_size_pct: 11,
     font_size_base: 'short_edge',
     color: '#FFFFFF',
     opacity: 1,
-    stroke_enabled: false,
-    stroke_color: '#1A1A1A',
+    rotation: 0,
+    stroke_enabled: true,
+    stroke_size: 5,
+    stroke_color: '#000000',
     stroke_width_pct: 0.25,
-    shadow_enabled: true,
+    shadow_enabled: false,
     shadow_color: '#000000',
     shadow_opacity: 0.45,
     shadow_offset_x_pct: 0.2,
     shadow_offset_y_pct: 0.25,
     shadow_blur_pct: 0.3,
-    bg_enabled: true,
+    bg_enabled: false,
     bg_color: '#000000',
     bg_opacity: 0.55,
     bg_padding_x_pct: 1.8,
     bg_padding_y_pct: 0.9,
     bg_radius_pct: 1.0,
     align: 'center',
-    anchor: 'bottom_center',
+    anchor: 'center',
     offset_x_pct: 0,
-    offset_y_pct: -5,
+    offset_y_pct: 0,
     max_width_pct: 84,
     overflow_mode: 'wrap',
     line_height: 1.3,
+    tile_enabled: false,
+    tile_spacing_pct: 12,
+    tile_stagger_pct: 50,
     ...partial,
   }
 }
@@ -286,7 +280,11 @@ export function normalizeRecipe(raw?: Partial<StudioRecipe> | null): StudioRecip
     ? raw.watermarks.map((w, i) => createDefaultWatermark({ ...w, id: w?.id || `wm-${i + 1}` }))
     : []
   const texts = Array.isArray(raw.texts)
-    ? raw.texts.map((t, i) => createDefaultText({ ...t, id: t?.id || `txt-${i + 1}` }))
+    ? raw.texts.map((t: Partial<TextLayer>, i) => createDefaultText({
+        // Preserve the v1 server defaults for partial recipes saved before font-relative strokes.
+        content: '', font_id: '', font_size_pct: 4.2, anchor: 'bottom_center', offset_y_pct: -5,
+        stroke_enabled: false, stroke_size: undefined, ...t, id: t?.id || `txt-${i + 1}`,
+      }))
     : []
   return {
     version: RECIPE_VERSION,
@@ -341,17 +339,88 @@ export function mergeRecipeOverride(recipe: StudioRecipe, override?: ImageOverri
   if (clean.resize_crop) {
     merged.resize_crop = { ...merged.resize_crop, ...clean.resize_crop }
   }
-  if (clean.watermarks) {
-    merged.watermarks = merged.watermarks.map((wm) =>
-      clean.watermarks && clean.watermarks[wm.id] ? { ...wm, ...clean.watermarks[wm.id] } : wm,
-    )
+  function applyLayers<T extends { id: string }>(
+    layers: T[], patches: Record<string, Partial<Omit<T, 'id'>> & { added?: true }> | undefined,
+    create: (partial: Partial<T>) => T,
+  ): T[] {
+    if (!patches) return layers
+    const result = layers.map((layer) => {
+      const patch = patches[layer.id]
+      return patch && !patch.added ? { ...layer, ...patch } : layer
+    })
+    for (const [id, { added, ...patch }] of Object.entries(patches)) {
+      if (added) result.push(create({ ...patch, id } as Partial<T>))
+    }
+    return result
   }
-  if (clean.texts) {
-    merged.texts = merged.texts.map((txt) =>
-      clean.texts && clean.texts[txt.id] ? { ...txt, ...clean.texts[txt.id] } : txt,
-    )
-  }
+  merged.watermarks = applyLayers(merged.watermarks, clean.watermarks, createDefaultWatermark)
+  merged.texts = applyLayers(merged.texts, clean.texts, createDefaultText)
   return merged
+}
+
+export interface StudioEditState {
+  recipe: StudioRecipe
+  overrides: Record<string, ImageOverride>
+}
+
+function setOverride(state: StudioEditState, uid: string, value?: ImageOverride): StudioEditState {
+  const overrides = { ...state.overrides }
+  const clean = pruneEmptyOverride(value)
+  if (clean) overrides[uid] = clean
+  else delete overrides[uid]
+  return { ...state, overrides }
+}
+
+// Batch edits keep other images' local changes. On the canvas being edited,
+// remove only conflicting fields so the edit is visible immediately.
+export function editStudio(
+  state: StudioEditState, uid: string | null, local: boolean, patch: ImageOverride,
+): StudioEditState {
+  const current = uid ? state.overrides[uid] : undefined
+  const localLayer = (['texts', 'watermarks'] as const).some(kind =>
+    Object.keys(patch[kind] || {}).some(id => current?.[kind]?.[id]?.added))
+  if (uid && (local || localLayer)) {
+    return setOverride(state, uid, patchImageOverride(current, patch))
+  }
+  const next = { ...state, recipe: mergeRecipeOverride(state.recipe, patch) }
+  if (!uid || !current) return next
+  const remaining = { ...current }
+  if (patch.resize_crop && remaining.resize_crop) {
+    remaining.resize_crop = { ...remaining.resize_crop }
+    for (const field of Object.keys(patch.resize_crop) as (keyof ResizeCropConfig)[]) delete remaining.resize_crop[field]
+  }
+  for (const kind of ['texts', 'watermarks'] as const) {
+    for (const [id, changes] of Object.entries(patch[kind] || {})) {
+      const original = remaining[kind]?.[id]
+      if (!original) continue
+      const rest = Object.fromEntries(Object.entries(original).filter(([key]) => !(key in changes)))
+      remaining[kind] = { ...remaining[kind], [id]: rest }
+    }
+  }
+  return setOverride(next, uid, remaining)
+}
+
+export function removeStudioLayer(
+  state: StudioEditState, uid: string | null, local: boolean, kind: 'texts' | 'watermarks', id: string,
+): StudioEditState {
+  const current = uid ? state.overrides[uid] : undefined
+  const single = current?.[kind]?.[id]?.added
+  if (uid && local && !single) {
+    // A shared layer can be hidden on this image and restored from the layer list.
+    return editStudio(state, uid, true, { [kind]: { [id]: { enabled: false } } })
+  }
+  let next = state
+  if (!single) {
+    const recipe = { ...state.recipe, [kind]: state.recipe[kind].filter(layer => layer.id !== id) }
+    next = { ...state, recipe }
+  }
+  for (const [key, override] of Object.entries(state.overrides)) {
+    if (!override[kind]?.[id] || (single && key !== uid)) continue
+    const layers = { ...override[kind] }
+    delete layers[id]
+    next = setOverride(next, key, { ...override, [kind]: layers })
+  }
+  return next
 }
 
 export function patchImageOverride(
@@ -401,8 +470,10 @@ export function countEnabledFeatures(recipe: StudioRecipe): number {
 
 export function describeOutputSize(rc: ResizeCropConfig): string {
   if (!rc.enabled || rc.mode === 'original') return '保持原图尺寸'
-  if (rc.mode === 'preset') return `${rc.preset.replace('x', ' × ')} px（${rc.fit === 'cover' ? '居中裁切' : '等比留白'}）`
-  if (rc.mode === 'custom') return `${rc.width} × ${rc.height} px（${rc.fit === 'cover' ? '居中裁切' : '等比留白'}）`
+  const fit = { cover: '裁切', contain: '等比留白', stretch: '拉伸' }[rc.fit]
+  if (rc.mode === 'ratio') return `比例 ${rc.ratio}（${fit}）`
+  if (rc.mode === 'preset') return `${rc.preset.replace('x', ' × ')} px（${fit}）`
+  if (rc.mode === 'custom') return `${rc.width} × ${rc.height} px（${fit}）`
   return `按原图 ${rc.percent}% 缩放`
 }
 
@@ -444,7 +515,7 @@ export function summarizeRecipeFeatures(recipe: StudioRecipe): {
         ? `${fmtLabel}（保持无损，目标体积上限 ≤ ${recipe.compression.target_kb} KB 仅对 JPG 生效）`
         : `${fmtLabel} · 体积上限 ≤ ${recipe.compression.target_kb} KB`
       : `${fmtLabel} · 质量档位 ${recipe.compression.quality}%`
-    : `${fmtLabel} · 高画质无损压缩（Q94 / 4:4:4）`
+    : fmtLabel === 'PNG 无损' ? fmtLabel : `${fmtLabel} · 高画质输出（JPG Q94 / 4:4:4）`
 
   return {
     featureLabels: featureLabels.length ? featureLabels : ['原图直出（未勾选编辑项）'],

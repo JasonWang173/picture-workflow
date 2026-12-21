@@ -109,10 +109,11 @@ def _build_output_filename(
     naming_mode: str,
     output_format: str,
     total_hint: int,
+    sequence_start: int = 1,
 ) -> str:
     ext = ".png" if output_format == "png" else ".jpg"
-    seq_width = max(3, len(str(max(1, total_hint))))
-    seq = f"{index:0{seq_width}d}"
+    seq_width = max(3, len(str(sequence_start + max(1, total_hint) - 1)))
+    seq = f"{sequence_start + index - 1:0{seq_width}d}"
     stem = _sanitize_stem(original_name, fallback=f"img_{seq}")
     clean_prefix = _SAFE_FILENAME_RE.sub("_", (name_prefix or "").strip()).strip(" ._")[:40]
     if naming_mode == "sequence":
@@ -327,7 +328,10 @@ class StudioJobs:
         breaks an in-flight batch or item retry and no wildcard glob is ever used."""
         logos_dir = batch_dir / "assets" / "logos"
         logos_dir.mkdir(parents=True, exist_ok=True)
-        effective = merge_recipe_override(recipe, override) if override else recipe
+        try:
+            effective = merge_recipe_override(recipe, override) if override else recipe
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         logo_ids: set[str] = set()
         for src_recipe in (recipe, effective):
             for wm in src_recipe.get("watermarks", []):
@@ -375,7 +379,10 @@ class StudioJobs:
         uploaded_assets: dict[str, str] | None = None,
         override: dict[str, Any] | None = None,
     ) -> tuple[dict[str, str], dict[str, str], dict[str, tuple[str, int]], tuple[str, int] | None]:
-        effective = merge_recipe_override(recipe, override) if override else recipe
+        try:
+            effective = merge_recipe_override(recipe, override) if override else recipe
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         logo_paths: dict[str, str] = {}
         temp_assets: dict[str, str] = {}
         for wm in effective.get("watermarks", []):
@@ -465,6 +472,7 @@ class StudioJobs:
             "cancelled": cancelled,
             "name_prefix": state.get("name_prefix", ""),
             "naming_mode": state.get("naming_mode", "original"),
+            "sequence_start": state.get("sequence_start", 1),
             "created_at": state.get("created_at"),
             "finished_at": state.get("finished_at"),
             "error": state.get("error"),
@@ -577,6 +585,7 @@ class StudioJobs:
                                 state.get("naming_mode", "original"),
                                 meta["format"],
                                 total_hint,
+                                state.get("sequence_start", 1),
                             )
                             item["output_bytes"] = int(meta["bytes"])
                             item["width"] = int(meta["width"])
@@ -1088,6 +1097,9 @@ class StudioJobs:
             name_prefix = payload.get("name_prefix", "")
             if not isinstance(name_prefix, str) or len(name_prefix) > 60:
                 raise HTTPException(status_code=400, detail="名称前缀不能超过 60 个字符")
+            sequence_start = payload.get("sequence_start", 1)
+            if type(sequence_start) is not int or not 1 <= sequence_start <= 999999:
+                raise HTTPException(status_code=400, detail="起始序号须为 1 至 999999 之间的整数")
             naming_mode = str(payload.get("naming_mode", "original")).strip().lower()
             if naming_mode not in {"original", "sequence"}:
                 raise HTTPException(status_code=400, detail="naming_mode 必须是 original 或 sequence")
@@ -1127,6 +1139,7 @@ class StudioJobs:
                     "expected_count": expected_count,
                     "name_prefix": name_prefix.strip(),
                     "naming_mode": naming_mode,
+                    "sequence_start": sequence_start,
                     "recipe": recipe,
                     "logo_snapshots": logo_snapshots,
                     "uploaded_assets": {},
@@ -1473,12 +1486,12 @@ class StudioJobs:
                 source_path = _safe_child_path(batch_dir / "inputs", item["input_file"])
                 if not source_path.is_file():
                     raise HTTPException(status_code=410, detail="原图文件已清理，请重新上传")
-                (batch_dir / "cancel.requested").unlink(missing_ok=True)
                 if new_override is not None:
                     item["override"] = new_override
                     self._snapshot_batch_logos(
                         batch_dir, state["recipe"], state.setdefault("logo_snapshots", {}), new_override
                     )
+                (batch_dir / "cancel.requested").unlink(missing_ok=True)
                 item["status"] = "queued"
                 item["error"] = None
                 # Retrying after a terminal state (including mid-upload cancel) must finalize upload_complete

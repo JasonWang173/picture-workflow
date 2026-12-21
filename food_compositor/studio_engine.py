@@ -226,6 +226,22 @@ def _hex_to_rgb(color: str) -> tuple[int, int, int]:
     return int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16)
 
 
+CROP_RATIOS = {"1:1", "4:3", "3:4", "3:2", "2:3", "16:9", "9:16", "4:5", "5:4"}
+
+
+def _ratio_dimensions(width: int, height: int, ratio: str) -> tuple[int, int]:
+    # Bound the size before rounding, including for very large or panoramic originals.
+    rw, rh = map(int, ratio.split(":"))
+    unit = max(MIN_OUTPUT_EDGE / min(rw, rh), min(
+        width / rw, height / rh, MAX_OUTPUT_EDGE / max(rw, rh),
+        math.sqrt(MAX_OUTPUT_PIXELS / (rw * rh)),
+    ))
+    w, h = _round_px(unit * rw), _round_px(unit * rh)
+    if w * h > MAX_OUTPUT_PIXELS:
+        w, h = math.floor(unit * rw), math.floor(unit * rh)
+    return w, h
+
+
 def _parse_preset_size(preset: str) -> tuple[int, int]:
     key = preset.strip().lower().replace(" ", "")
     if key in PRESET_SIZES:
@@ -256,6 +272,9 @@ def default_recipe() -> dict[str, Any]:
             "width": 1280,
             "height": 720,
             "percent": 100.0,
+            "ratio": "1:1",
+            "zoom_pct": 100.0,
+            "image_pct": 100.0,
             "fit": "cover",
             "offset_x_pct": 0.0,
             "offset_y_pct": 0.0,
@@ -292,8 +311,8 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
 
     rc_enabled = _as_bool(rc_raw.get("enabled"), False)
     rc_mode = str(rc_raw.get("mode", "original")).strip().lower()
-    if rc_mode not in {"preset", "custom", "percent", "original"}:
-        raise ValueError("resize_crop.mode 必须是 preset、custom、percent 或 original")
+    if rc_mode not in {"preset", "custom", "ratio", "percent", "original"}:
+        raise ValueError("resize_crop.mode 必须是 preset、custom、ratio、percent 或 original")
     preset = str(rc_raw.get("preset", "1280x720")).strip().lower()
     preset_w, preset_h = _parse_preset_size(preset)
     width = _as_int(rc_raw.get("width"), preset_w, MIN_OUTPUT_EDGE, MAX_OUTPUT_EDGE, "输出宽度")
@@ -302,8 +321,11 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
         _validate_canvas_dims(width, height)
     percent = _as_float(rc_raw.get("percent"), 100.0, 5.0, 400.0, "缩放百分比")
     fit = str(rc_raw.get("fit", "cover")).strip().lower()
-    if fit not in {"cover", "contain"}:
-        raise ValueError("resize_crop.fit 必须是 cover 或 contain")
+    ratio = str(rc_raw.get("ratio", "1:1")).strip()
+    if ratio not in CROP_RATIOS:
+        raise ValueError("不支持的裁剪比例")
+    if fit not in {"cover", "contain", "stretch"}:
+        raise ValueError("resize_crop.fit 必须是 cover、contain 或 stretch")
     offset_x_pct = _as_float(rc_raw.get("offset_x_pct"), 0.0, -100.0, 100.0, "水平偏移")
     offset_y_pct = _as_float(rc_raw.get("offset_y_pct"), 0.0, -100.0, 100.0, "垂直偏移")
     background_color = _normalize_color(rc_raw.get("background_color"), "#FFFFFF", allow_transparent=True)
@@ -320,6 +342,9 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
         "width": width,
         "height": height,
         "percent": percent,
+        "ratio": ratio,
+        "zoom_pct": _as_float(rc_raw.get("zoom_pct"), 100.0, 100.0, 400.0, "裁剪放大"),
+        "image_pct": _as_float(rc_raw.get("image_pct"), 100.0, 10.0, 100.0, "图片占比"),
         "fit": fit,
         "offset_x_pct": offset_x_pct,
         "offset_y_pct": offset_y_pct,
@@ -379,6 +404,7 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
             "scale_base": scale_base,
             "opacity": _as_float(item.get("opacity"), 0.85, 0.0, 1.0, "水印透明度"),
             "rotation": _as_float(item.get("rotation"), 0.0, -360.0, 360.0, "水印旋转角度"),
+            "tile_stagger_pct": _as_float(item.get("tile_stagger_pct"), 50.0, 0.0, 100.0, "交错比例"),
             "tile_angle": _as_float(item.get("tile_angle"), -30.0, -180.0, 180.0, "平铺角度"),
             "tile_spacing_pct": _as_float(item.get("tile_spacing_pct"), 22.0, 2.0, 100.0, "平铺间距"),
         })
@@ -426,6 +452,7 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
             "font_size_base": font_size_base,
             "color": _normalize_color(item.get("color"), "#FFFFFF"),
             "opacity": _as_float(item.get("opacity"), 1.0, 0.0, 1.0, "文字透明度"),
+            "rotation": _as_float(item.get("rotation"), 0.0, -180.0, 180.0, "文字旋转角度"),
             "stroke_enabled": _as_bool(item.get("stroke_enabled"), False),
             "stroke_color": _normalize_color(item.get("stroke_color"), "#000000"),
             "stroke_width_pct": _as_float(item.get("stroke_width_pct"), 0.25, 0.0, 3.0, "描边宽度"),
@@ -447,8 +474,16 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
             "offset_y_pct": _as_float(item.get("offset_y_pct"), -5.0, -100.0, 100.0, "文字垂直偏移"),
             "max_width_pct": _as_float(item.get("max_width_pct"), 84.0, 10.0, 100.0, "最大宽度比例"),
             "overflow_mode": overflow_mode,
+            "tile_enabled": _as_bool(item.get("tile_enabled"), False),
+            "tile_spacing_pct": _as_float(item.get("tile_spacing_pct"), 12.0, 2.0, 100.0, "平铺间距"),
+            "tile_stagger_pct": _as_float(item.get("tile_stagger_pct"), 50.0, 0.0, 100.0, "交错比例"),
             "line_height": _as_float(item.get("line_height"), 1.3, 1.0, 2.5, "行高倍数"),
         })
+
+        # Existing recipes use a percentage of the short edge. New strokes scale
+        # with the font, with an outer radius of 0.4% em per slider step.
+        if "stroke_size" in item:
+            texts[-1]["stroke_size"] = _as_float(item["stroke_size"], 5.0, 0, 100, "描边粗细")
 
     # 4. compression
     comp_raw = raw.get("compression")
@@ -494,97 +529,31 @@ def validate_override(raw: Any) -> dict[str, Any]:
     if rc is not None:
         if not isinstance(rc, dict):
             raise ValueError("覆盖参数 resize_crop 必须是对象")
-        allowed_rc: dict[str, Any] = {}
-        if "offset_x_pct" in rc:
-            allowed_rc["offset_x_pct"] = _as_float(rc["offset_x_pct"], 0.0, -100.0, 100.0, "水平偏移")
-        if "offset_y_pct" in rc:
-            allowed_rc["offset_y_pct"] = _as_float(rc["offset_y_pct"], 0.0, -100.0, 100.0, "垂直偏移")
-        if "rotate" in rc:
-            rot = _as_int(rc["rotate"], 0, 0, 270, "旋转角度")
-            if rot not in {0, 90, 180, 270}:
-                raise ValueError("rotate 仅支持 0、90、180 或 270 度")
-            allowed_rc["rotate"] = rot
-        if "flip_horizontal" in rc:
-            allowed_rc["flip_horizontal"] = _as_bool(rc["flip_horizontal"], False)
-        if "flip_vertical" in rc:
-            allowed_rc["flip_vertical"] = _as_bool(rc["flip_vertical"], False)
-        if "fit" in rc:
-            fit = str(rc["fit"]).strip().lower()
-            if fit not in {"cover", "contain"}:
-                raise ValueError("resize_crop.fit 必须是 cover 或 contain")
-            allowed_rc["fit"] = fit
-        if "background_color" in rc:
-            allowed_rc["background_color"] = _normalize_color(rc["background_color"], "#FFFFFF", allow_transparent=True)
+        normalized = validate_recipe({"resize_crop": rc})["resize_crop"]
+        allowed_rc = {k: normalized[k] for k in rc if k in normalized}
         if allowed_rc:
             result["resize_crop"] = allowed_rc
 
-    wm = raw.get("watermarks")
-    if wm is not None:
-        if not isinstance(wm, dict):
-            raise ValueError("覆盖参数 watermarks 必须是以图层 ID 为键的对象")
-        wm_overrides: dict[str, dict[str, Any]] = {}
-        for layer_id, patch in wm.items():
+    # New layers local to one image live only in its override. Keep patches
+    # sparse, and use the same limits and asset ID checks as the shared recipe.
+    for kind, limit, label in (("watermarks", MAX_WATERMARKS, "水印"), ("texts", MAX_TEXTS, "文字")):
+        items = raw.get(kind)
+        if items is None:
+            continue
+        if not isinstance(items, dict) or len(items) > limit:
+            raise ValueError(f"覆盖参数 {kind} 必须是以图层 ID 为键的对象，最多 {limit} 项")
+        cleaned = {}
+        for layer_id, patch in items.items():
             if not isinstance(layer_id, str) or not _LAYER_ID_RE.fullmatch(layer_id) or not isinstance(patch, dict):
-                raise ValueError("水印覆盖项格式不正确")
-            cleaned: dict[str, Any] = {}
-            if "enabled" in patch:
-                cleaned["enabled"] = _as_bool(patch["enabled"], True)
-            if "anchor" in patch:
-                anchor = str(patch["anchor"]).strip().lower()
-                if anchor not in ANCHOR_COORDS:
-                    raise ValueError(f"水印锚点无效：{anchor}")
-                cleaned["anchor"] = anchor
-            if "offset_x_pct" in patch:
-                cleaned["offset_x_pct"] = _as_float(patch["offset_x_pct"], 0.0, -100.0, 100.0, "水印水平偏移")
-            if "offset_y_pct" in patch:
-                cleaned["offset_y_pct"] = _as_float(patch["offset_y_pct"], 0.0, -100.0, 100.0, "水印垂直偏移")
-            if "scale_pct" in patch:
-                cleaned["scale_pct"] = _as_float(patch["scale_pct"], 18.0, 1.0, 100.0, "水印缩放比例")
-            if "opacity" in patch:
-                cleaned["opacity"] = _as_float(patch["opacity"], 0.85, 0.0, 1.0, "水印透明度")
-            if "rotation" in patch:
-                cleaned["rotation"] = _as_float(patch["rotation"], 0.0, -360.0, 360.0, "水印旋转角度")
-            if cleaned:
-                wm_overrides[layer_id] = cleaned
-        if wm_overrides:
-            result["watermarks"] = wm_overrides
-
-    tx = raw.get("texts")
-    if tx is not None:
-        if not isinstance(tx, dict):
-            raise ValueError("覆盖参数 texts 必须是以图层 ID 为键的对象")
-        txt_overrides: dict[str, dict[str, Any]] = {}
-        for layer_id, patch in tx.items():
-            if not isinstance(layer_id, str) or not _LAYER_ID_RE.fullmatch(layer_id) or not isinstance(patch, dict):
-                raise ValueError("文字覆盖项格式不正确")
-            cleaned = {}
-            if "enabled" in patch:
-                cleaned["enabled"] = _as_bool(patch["enabled"], True)
-            if "content" in patch:
-                content = patch["content"]
-                if not isinstance(content, str) or len(content) > 500:
-                    raise ValueError("文字内容须为不超过 500 字符的字符串")
-                cleaned["content"] = content
-            if "anchor" in patch:
-                anchor = str(patch["anchor"]).strip().lower()
-                if anchor not in ANCHOR_COORDS:
-                    raise ValueError(f"文字锚点无效：{anchor}")
-                cleaned["anchor"] = anchor
-            if "offset_x_pct" in patch:
-                cleaned["offset_x_pct"] = _as_float(patch["offset_x_pct"], 0.0, -100.0, 100.0, "文字水平偏移")
-            if "offset_y_pct" in patch:
-                cleaned["offset_y_pct"] = _as_float(patch["offset_y_pct"], 0.0, -100.0, 100.0, "文字垂直偏移")
-            if "font_size_pct" in patch:
-                cleaned["font_size_pct"] = _as_float(patch["font_size_pct"], 4.2, 0.8, 30.0, "字号比例")
-            if "color" in patch:
-                cleaned["color"] = _normalize_color(patch["color"], "#FFFFFF")
-            if "opacity" in patch:
-                cleaned["opacity"] = _as_float(patch["opacity"], 1.0, 0.0, 1.0, "文字透明度")
-            if cleaned:
-                txt_overrides[layer_id] = cleaned
-        if txt_overrides:
-            result["texts"] = txt_overrides
-
+                raise ValueError(f"{label}覆盖项格式不正确")
+            layer = validate_recipe({kind: [{**patch, "id": layer_id}]})[kind][0]
+            fields = {k: layer[k] for k in patch if k != "id" and k in layer}
+            if patch.get("added") is True:
+                fields["added"] = True
+            if fields:
+                cleaned[layer_id] = fields
+        if cleaned:
+            result[kind] = cleaned
     return result
 
 
@@ -596,15 +565,16 @@ def merge_recipe_override(recipe: dict[str, Any], override: dict[str, Any] | Non
     clean_override = validate_override(override)
     if "resize_crop" in clean_override:
         merged["resize_crop"].update(clean_override["resize_crop"])
-    wm_map = clean_override.get("watermarks", {})
-    for layer in merged["watermarks"]:
-        if layer["id"] in wm_map:
-            layer.update(wm_map[layer["id"]])
-    txt_map = clean_override.get("texts", {})
-    for layer in merged["texts"]:
-        if layer["id"] in txt_map:
-            layer.update(txt_map[layer["id"]])
-    return merged
+    for kind in ("watermarks", "texts"):
+        patches = clean_override.get(kind, {})
+        for layer in merged[kind]:
+            if layer["id"] in patches:
+                layer.update(patches[layer["id"]])
+        for layer_id, patch in patches.items():
+            if patch.get("added"):
+                merged[kind].append({**patch, "id": layer_id})
+    # Extra layers and changes to size mode must satisfy the combined limits.
+    return validate_recipe(merged)
 
 
 def _convert_to_srgb_rgba(image: Image.Image, icc_profile: bytes | None) -> Image.Image:
@@ -698,21 +668,28 @@ def _apply_geometry(image: Image.Image, rc: dict[str, Any]) -> Image.Image:
         target_w, target_h = _parse_preset_size(rc["preset"])
     elif mode == "custom":
         target_w, target_h = int(rc["width"]), int(rc["height"])
+    elif mode == "ratio":
+        target_w, target_h = _ratio_dimensions(src_w, src_h, rc["ratio"])
     else:  # percent
         factor = float(rc["percent"]) / 100.0
         target_w = max(MIN_OUTPUT_EDGE, _round_px(src_w * factor))
         target_h = max(MIN_OUTPUT_EDGE, _round_px(src_h * factor))
     _validate_canvas_dims(target_w, target_h)
 
-    if working.size == (target_w, target_h):
+    zoom = float(rc.get("zoom_pct", 100)) / 100 if mode != "percent" else 1.0
+    image_fraction = float(rc.get("image_pct", 100)) / 100 if mode != "percent" else 1.0
+    fit = rc["fit"]
+    if working.size == (target_w, target_h) and (mode == "percent" or (fit == "cover" and zoom == 1)):
         return working
+    if fit == "stretch":
+        return working.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
     has_alpha = _has_transparency(working)
-    if rc["fit"] == "cover":
+    if fit == "cover":
         # Crop in source coordinates directly via Pillow's subpixel ``box`` parameter so
         # we never allocate an oversized intermediate scaled buffer before cropping, while
         # aligning integer crop offsets 1:1 with frontend `computeImagePlacement` (e.g. 65x64 -> 64x64).
-        scale = max(target_w / src_w, target_h / src_h)
+        scale = max(target_w / src_w, target_h / src_h) * zoom
         scaled_w = max(target_w, _round_px(src_w * scale))
         scaled_h = max(target_h, _round_px(src_h * scale))
         max_crop_x = max(0, scaled_w - target_w)
@@ -733,7 +710,7 @@ def _apply_geometry(image: Image.Image, rc: dict[str, Any]) -> Image.Image:
         return resized
 
     # fit == "contain"
-    scale = min(target_w / src_w, target_h / src_h)
+    scale = min(target_w / src_w, target_h / src_h) * image_fraction
     scaled_w = max(1, _round_px(src_w * scale))
     scaled_h = max(1, _round_px(src_h * scale))
     resized = working.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
@@ -863,6 +840,17 @@ def _composite_clipped(canvas: Image.Image, layer: Image.Image, x: int, y: int) 
         canvas.alpha_composite(cropped, (dst_left, dst_top))
 
 
+def _tile_stamp(canvas: Image.Image, stamp: Image.Image, layer: dict[str, Any]) -> None:
+    # Stamps never overlap. Composite directly, without another full-size canvas.
+    gap = max(8, _round_px(min(canvas.size) * float(layer["tile_spacing_pct"]) / 100))
+    step_x, step_y = stamp.width + gap, stamp.height + gap
+    shift = math.floor(step_x * float(layer.get("tile_stagger_pct", 50)) / 100)
+    for row, y in enumerate(range(-(stamp.height // 2), canvas.height, step_y)):
+        start = -(stamp.width // 2) - (shift if row % 2 else 0)
+        for x in range(start, canvas.width, step_x):
+            _composite_clipped(canvas, stamp, x, y)
+
+
 def _apply_watermarks(
     canvas: Image.Image,
     watermarks: list[dict[str, Any]],
@@ -905,23 +893,7 @@ def _apply_watermarks(
             _composite_clipped(canvas, stamp, x, y)
         else:
             stamp = _rotate_rgba_hq(stamp, float(wm["tile_angle"]))
-            gap = max(8, _round_px(short_edge * float(wm["tile_spacing_pct"]) / 100.0))
-            step_x = max(8, stamp.width + gap)
-            step_y = max(8, stamp.height + gap)
-            overlay = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-            row_idx = 0
-            # Match JS `-Math.floor(bounds.height / 2)` for odd stamp dimensions.
-            y_pos = -(stamp.height // 2)
-            while y_pos < ch + stamp.height:
-                stagger = (step_x // 2) if (row_idx % 2 == 1) else 0
-                x_pos = -(stamp.width // 2) - stagger
-                while x_pos < cw + stamp.width:
-                    _composite_clipped(overlay, stamp, x_pos, y_pos)
-                    x_pos += step_x
-                y_pos += step_y
-                row_idx += 1
-            canvas.alpha_composite(overlay)
-            del overlay
+            _tile_stamp(canvas, stamp, wm)
         del stamp, logo
 
 
@@ -1023,23 +995,32 @@ def _layout_text_lines(
     base_font_px: int,
     inner_max_w: int,
     overflow_mode: str,
-    stroke_px: int,
+    stroke_px: float,
     ss: int,
 ) -> tuple[Any, list[str], int, int]:
     """Resolve final font, wrapped/shrunk lines, scaled font size, and stroke width."""
     scratch = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
     draw = ImageDraw.Draw(scratch)
     paragraphs = content.split("\n")
-    min_px = max(10, round(base_font_px * 0.35))
+    min_px = max(10, _round_px(base_font_px * 0.35))
+
+    def stroke_for(size: int) -> int:
+        return max(1, _round_px(stroke_px * ss * size / base_font_px)) if stroke_px > 0 else 0
 
     if overflow_mode == "shrink":
         font_px = base_font_px
         while True:
-            s_stroke = round(stroke_px * ss * (font_px / max(1, base_font_px)))
+            s_stroke = stroke_for(font_px)
             font = _load_font(font_path, font_px * ss, font_weight)
             widest = max((_measure_text_width(draw, line, font, s_stroke) for line in paragraphs), default=0)
-            if widest <= inner_max_w * ss or font_px <= min_px:
+            if widest <= inner_max_w * ss:
                 return font, paragraphs, font_px, s_stroke
+            if font_px <= min_px:
+                # Pillow allocates a glyph mask for the entire line, even when clipped.
+                lines = [ln for para in paragraphs for ln in _wrap_paragraph(
+                    draw, para, font, inner_max_w * ss, s_stroke
+                )]
+                return font, lines, font_px, s_stroke
             ratio = (inner_max_w * ss) / max(1, widest)
             next_px = max(min_px, min(font_px - 1, math.floor(font_px * ratio)))
             font_px = next_px
@@ -1047,7 +1028,7 @@ def _layout_text_lines(
     # overflow_mode == "wrap"
     font_px = base_font_px
     while True:
-        s_stroke = round(stroke_px * ss * (font_px / max(1, base_font_px)))
+        s_stroke = stroke_for(font_px)
         font = _load_font(font_path, font_px * ss, font_weight)
         lines: list[str] = []
         for para in paragraphs:
@@ -1055,7 +1036,7 @@ def _layout_text_lines(
         widest = max((_measure_text_width(draw, line, font, s_stroke) for line in lines), default=0)
         if widest <= inner_max_w * ss or font_px <= min_px:
             return font, lines, font_px, s_stroke
-        font_px = max(min_px, font_px - max(1, round(font_px * 0.1)))
+        font_px = max(min_px, font_px - max(1, _round_px(font_px * 0.1)))
 
 
 def _resolve_render_font(
@@ -1108,6 +1089,13 @@ def _resolve_render_font(
     return None, 400
 
 
+def _tile_text_margin(layer: dict[str, Any], short_edge: int) -> int:
+    if not layer["shadow_enabled"] or layer["shadow_opacity"] <= 0:
+        return 2
+    offset = max(abs(layer["shadow_offset_x_pct"]), abs(layer["shadow_offset_y_pct"]))
+    return 2 + math.ceil(short_edge * (3 * layer["shadow_blur_pct"] + offset) / 100)
+
+
 def _apply_texts(
     canvas: Image.Image,
     texts: list[dict[str, Any]],
@@ -1129,7 +1117,12 @@ def _apply_texts(
 
         base_len = short_edge if layer["font_size_base"] == "short_edge" else cw
         font_px = max(10, _round_px(base_len * float(layer["font_size_pct"]) / 100.0))
-        stroke_px = _round_px(short_edge * float(layer["stroke_width_pct"]) / 100.0) if layer["stroke_enabled"] else 0
+        stroke_px = 0.0
+        if layer["stroke_enabled"]:
+            if "stroke_size" in layer:
+                stroke_px = font_px * layer["stroke_size"] / 250.0
+            else:
+                stroke_px = _round_px(short_edge * layer["stroke_width_pct"] / 100.0)
         pad_x = _round_px(short_edge * float(layer["bg_padding_x_pct"]) / 100.0) if layer["bg_enabled"] else 0
         pad_y = _round_px(short_edge * float(layer["bg_padding_y_pct"]) / 100.0) if layer["bg_enabled"] else 0
         radius_px = _round_px(short_edge * float(layer["bg_radius_pct"]) / 100.0) if layer["bg_enabled"] else 0
@@ -1209,7 +1202,7 @@ def _apply_texts(
         # 1. Rounded semi-transparent background pill drawn directly onto composed_ss (no extra full buffer).
         if layer["bg_enabled"]:
             bg_rgb = _hex_to_rgb(layer["bg_color"])
-            bg_alpha = _round_px(_clamp(float(layer["bg_opacity"]) * float(layer["opacity"]), 0.0, 1.0) * 255)
+            bg_alpha = _round_px(layer["bg_opacity"] * 255)
             if bg_alpha > 0:
                 r = min(radius_px * ss, box_w_ss // 2, box_h_ss // 2)
                 ImageDraw.Draw(composed_ss).rounded_rectangle(
@@ -1240,7 +1233,7 @@ def _apply_texts(
         # 2. Drop shadow layer (released immediately after compositing).
         if shadow_enabled:
             sh_rgb = _hex_to_rgb(layer["shadow_color"])
-            sh_alpha = _round_px(_clamp(float(layer["shadow_opacity"]) * float(layer["opacity"]), 0.0, 1.0) * 255)
+            sh_alpha = _round_px(layer["shadow_opacity"] * 255)
             if sh_alpha > 0:
                 shadow_layer = Image.new("RGBA", (layer_w_ss, layer_h_ss), (0, 0, 0, 0))
                 sh_draw = ImageDraw.Draw(shadow_layer)
@@ -1273,7 +1266,6 @@ def _apply_texts(
                 stroke_width=s_stroke,
                 stroke_fill=(*stroke_rgb, 255) if s_stroke > 0 else None,
             )
-        fg_layer = _scale_alpha(fg_layer, float(layer["opacity"]))
         composed_ss.alpha_composite(fg_layer)
         fg_layer.close()
         del fg_layer
@@ -1290,13 +1282,72 @@ def _apply_texts(
         # Anchor using the logical box size (excluding shadow margin), then shift back by margin.
         logical_w = max(1, _round_px(box_w_ss / ss))
         logical_h = max(1, _round_px(box_h_ss / ss))
+        if layer.get("tile_enabled"):
+            # Render the letters once, including the shadow. Bound the extra
+            # rotated allocation independently of the number of repetitions.
+            pad = _tile_text_margin(layer, short_edge)
+            tw, th = compute_rotated_bounds(logical_w + 2 * pad, logical_h + 2 * pad, layer["rotation"])
+            if tw * th > min(4_000_000, 4 * cw * ch):
+                raise ValueError("文字水印过大，请缩小字号、投影或旋转角度")
+            angle = math.radians(layer["rotation"])
+            cos, sin = math.cos(angle), math.sin(angle)
+            matrix = (
+                cos, sin, _round_px(margin_l / ss) + (logical_w - cos * tw - sin * th) / 2,
+                -sin, cos, _round_px(margin_t / ss) + (logical_h + sin * tw - cos * th) / 2,
+            )
+            with rendered.transform((tw, th), Image.Transform.AFFINE, matrix, Image.Resampling.BICUBIC) as stamp:
+                if layer["opacity"] < 1:
+                    stamp.putalpha(stamp.getchannel("A").point(lambda a: _round_px(a * layer["opacity"])))
+                _tile_stamp(canvas, stamp, layer)
+            rendered.close()
+            del rendered, composed_ss
+            continue
+        # Position the rotated footprint, then recover the unrotated drawing origin.
+        bound_w, bound_h = compute_rotated_bounds(logical_w, logical_h, layer["rotation"])
         box_x, box_y = compute_anchor_position(
-            cw, ch, logical_w, logical_h,
+            cw, ch, bound_w, bound_h,
             layer["anchor"], float(layer["offset_x_pct"]), float(layer["offset_y_pct"]),
         )
+        box_x += _round_px((bound_w - logical_w) / 2)
+        box_y += _round_px((bound_h - logical_h) / 2)
         paste_x = box_x - _round_px(margin_l / ss)
         paste_y = box_y - _round_px(margin_t / ss)
-        _composite_clipped(canvas, rendered, paste_x, paste_y)
+
+        def composite_text(image: Image.Image, x: int, y: int) -> None:
+            # Apply opacity once after resampling: ringing must never exceed
+            # the selected opacity or make the outline show through the fill.
+            opacity = layer["opacity"]
+            if opacity < 1:
+                image.putalpha(image.getchannel("A").point(lambda a: _round_px(a * opacity)))
+            _composite_clipped(canvas, image, x, y)
+
+        if layer["rotation"]:
+            # Rotate about the text box, independent of asymmetric shadow padding.
+            # Only allocate the intersection with the output, even for long text.
+            center_x = box_x + logical_w / 2
+            center_y = box_y + logical_h / 2
+            angle = math.radians(layer["rotation"])
+            cos, sin = math.cos(angle), math.sin(angle)
+            radius_x = logical_w / 2 + max(margin_l, margin_r) / ss + 2
+            radius_y = logical_h / 2 + max(margin_t, margin_b) / ss + 2
+            span_x = abs(cos) * radius_x + abs(sin) * radius_y
+            span_y = abs(sin) * radius_x + abs(cos) * radius_y
+            left = max(0, math.floor(center_x - span_x))
+            top = max(0, math.floor(center_y - span_y))
+            right = min(cw, math.ceil(center_x + span_x))
+            bottom = min(ch, math.ceil(center_y + span_y))
+            if right > left and bottom > top:
+                dx, dy = left - center_x, top - center_y
+                matrix = (
+                    cos, sin, center_x - paste_x + cos * dx + sin * dy,
+                    -sin, cos, center_y - paste_y - sin * dx + cos * dy,
+                )
+                with rendered.transform(
+                    (right - left, bottom - top), Image.Transform.AFFINE, matrix, Image.Resampling.BICUBIC,
+                ) as rotated:
+                    composite_text(rotated, left, top)
+        else:
+            composite_text(rendered, paste_x, paste_y)
         rendered.close()
         del rendered, composed_ss
 
@@ -1514,6 +1565,8 @@ def estimate_studio_memory(
             out_w, out_h = _parse_preset_size(str(rc.get("preset", "1280x720")))
         except ValueError:
             out_w, out_h = 1280, 720
+    elif rc.get("enabled") and rc.get("mode") == "ratio":
+        out_w, out_h = _ratio_dimensions(tw, th, rc.get("ratio", "1:1"))
     elif rc.get("enabled") and rc.get("mode") == "percent":
         factor = _clamp(float(rc.get("percent", 100.0)), 5.0, 400.0) / 100.0
         out_w = max(MIN_OUTPUT_EDGE, min(MAX_OUTPUT_EDGE, _round_px(tw * factor)))
@@ -1528,7 +1581,6 @@ def estimate_studio_memory(
     wms = [w for w in effective.get("watermarks", []) if isinstance(w, dict) and w.get("enabled", True)]
     txts = [t for t in effective.get("texts", []) if isinstance(t, dict) and t.get("enabled", True) and str(t.get("content", "")).strip()]
 
-    has_tile_wm = any(w.get("mode") == "tile" for w in wms)
     short_edge = min(out_w, out_h)
     watermark_peak = 0
     for wm in wms:
@@ -1569,13 +1621,17 @@ def estimate_studio_memory(
     # Peak working buffers:
     # - Base Python/Pillow/FreeType worker overhead: 192 MiB
     # - Source decoded RGBA + EXIF transpose/flip/rotate copy: src_pixels * 16 bytes
-    # - Output RGBA canvas + RGB encode + optional full-canvas tile overlay: out_pixels * (28 if tile else 20)
+    # - Output RGBA canvas + RGB encode + clipped alpha compositing (no full-size tile overlay)
     # - Dynamic watermark peak + small per-layer overhead
     # - Local 2x text supersampling peak (composed_ss + shadow/fg): bounded by MAX_TEXT_SS_PIXELS * 12 bytes
     source_bytes = src_pixels * 16
-    canvas_bytes = out_pixels * (28 if has_tile_wm else 20)
+    canvas_bytes = out_pixels * 20
     watermark_bytes = watermark_peak + len(wms) * (2 * mib)
     text_bytes = min(out_pixels * 16, MAX_TEXT_SS_PIXELS * 12) if txts else 0
+    if any(t.get("tile_enabled") for t in txts):
+        text_bytes += min(4_000_000, 4 * out_pixels) * 12
+    if any(t.get("rotation") for t in txts):
+        text_bytes += out_pixels * 12  # bounded RGBA transform and alpha compositing
     return 192 * mib + source_bytes + canvas_bytes + watermark_bytes + text_bytes
 
 
@@ -1613,16 +1669,16 @@ def default_starter_recipes(default_font_id: str = "") -> list[dict[str, Any]]:
             "font_size_base": "short_edge",
             "color": "#FFFFFF",
             "opacity": 1.0,
-            "stroke_enabled": False,
+            "stroke_enabled": True,
             "stroke_color": "#000000",
-            "stroke_width_pct": 0.2,
-            "shadow_enabled": True,
+            "stroke_size": 5,
+            "shadow_enabled": False,
             "shadow_color": "#000000",
             "shadow_opacity": 0.45,
             "shadow_offset_x_pct": 0.2,
             "shadow_offset_y_pct": 0.25,
             "shadow_blur_pct": 0.3,
-            "bg_enabled": True,
+            "bg_enabled": False,
             "bg_color": "#000000",
             "bg_opacity": 0.55,
             "bg_padding_x_pct": 1.8,
@@ -1657,7 +1713,7 @@ def default_starter_recipes(default_font_id: str = "") -> list[dict[str, Any]]:
         {
             "id": "starter-square-1080x1080",
             "name": "方图商品角标模板（1080×1080 · 含示例文字）",
-            "description": "1080×1080 方图裁切 + 底部圆角半透明文字条示例配方",
+            "description": "1080×1080 方图裁切 + 底部白字黑描边示例配方",
             "business_tag": "square",
             "recipe": validate_recipe(square),
         },

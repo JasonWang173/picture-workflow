@@ -38,6 +38,7 @@ export interface CanvasHitBox {
   w: number
   h: number
   anchor: AnchorPoint
+  rotation?: number
 }
 
 export interface ImagePlacement {
@@ -111,6 +112,18 @@ export function resolveCanvasDimensions(
     const parsed = parsePresetDimensions(rc.preset)
     canvasW = parsed.width
     canvasH = parsed.height
+  } else if (rc.mode === 'ratio') {
+    const [rw, rh] = (rc.ratio || '1:1').split(':').map(Number)
+    const unit = Math.max(MIN_OUTPUT_EDGE / Math.min(rw, rh), Math.min(
+      transformedW / rw, transformedH / rh, MAX_OUTPUT_EDGE / Math.max(rw, rh),
+      Math.sqrt(MAX_OUTPUT_PIXELS / (rw * rh)),
+    ))
+    canvasW = roundPx(unit * rw)
+    canvasH = roundPx(unit * rh)
+    if (canvasW * canvasH > MAX_OUTPUT_PIXELS) {
+      canvasW = Math.floor(unit * rw)
+      canvasH = Math.floor(unit * rh)
+    }
   } else if (rc.mode === 'custom') {
     canvasW = clamp(roundPx(rc.width || 1280), MIN_OUTPUT_EDGE, MAX_OUTPUT_EDGE)
     canvasH = clamp(roundPx(rc.height || 720), MIN_OUTPUT_EDGE, MAX_OUTPUT_EDGE)
@@ -127,7 +140,10 @@ export function resolveCanvasDimensions(
  */
 export function computeImagePlacement(srcW: number, srcH: number, rc: ResizeCropConfig): ImagePlacement {
   const { transformedW, transformedH, canvasW, canvasH } = resolveCanvasDimensions(srcW, srcH, rc)
-  if (!rc.enabled || rc.mode === 'original' || (transformedW === canvasW && transformedH === canvasH)) {
+  const zoom = rc.mode === 'percent' ? 1 : (rc.zoom_pct ?? 100) / 100
+  const sameSize = transformedW === canvasW && transformedH === canvasH
+  if (!rc.enabled || rc.mode === 'original' || rc.fit === 'stretch' ||
+      (sameSize && (rc.mode === 'percent' || (rc.fit === 'cover' && zoom === 1)))) {
     return {
       transformedW,
       transformedH,
@@ -149,7 +165,7 @@ export function computeImagePlacement(srcW: number, srcH: number, rc: ResizeCrop
   const focalY = 0.5 + clamp(rc.offset_y_pct || 0, -100, 100) / 200
 
   if (rc.fit === 'cover') {
-    const scale = Math.max(canvasW / transformedW, canvasH / transformedH)
+    const scale = Math.max(canvasW / transformedW, canvasH / transformedH) * zoom
     const scaledW = Math.max(canvasW, roundPx(transformedW * scale))
     const scaledH = Math.max(canvasH, roundPx(transformedH * scale))
     const maxCropX = Math.max(0, scaledW - canvasW)
@@ -174,7 +190,7 @@ export function computeImagePlacement(srcW: number, srcH: number, rc: ResizeCrop
   }
 
   // contain
-  const scale = Math.min(canvasW / transformedW, canvasH / transformedH)
+  const scale = Math.min(canvasW / transformedW, canvasH / transformedH) * (rc.mode === 'percent' ? 1 : (rc.image_pct ?? 100) / 100)
   const scaledW = Math.max(1, roundPx(transformedW * scale))
   const scaledH = Math.max(1, roundPx(transformedH * scale))
   const slackX = Math.max(0, canvasW - scaledW)
@@ -227,10 +243,14 @@ export function inverseAnchorOffset(
   anchor: AnchorPoint,
   targetX: number,
   targetY: number,
+  rotation = 0,
 ): { offset_x_pct: number; offset_y_pct: number } {
   const [ax, ay] = ANCHOR_COORDS[anchor]
-  const rawX = canvasW > 0 ? ((targetX - ax * (canvasW - elemW)) / canvasW) * 100 : 0
-  const rawY = canvasH > 0 ? ((targetY - ay * (canvasH - elemH)) / canvasH) * 100 : 0
+  const { width, height } = rotation ? computeRotatedBounds(elemW, elemH, rotation) : { width: elemW, height: elemH }
+  const x = targetX - roundPx((width - elemW) / 2)
+  const y = targetY - roundPx((height - elemH) / 2)
+  const rawX = canvasW > 0 ? ((x - ax * (canvasW - width)) / canvasW) * 100 : 0
+  const rawY = canvasH > 0 ? ((y - ay * (canvasH - height)) / canvasH) * 100 : 0
   return {
     offset_x_pct: round2(clamp(rawX, -100, 100)),
     offset_y_pct: round2(clamp(rawY, -100, 100)),
@@ -412,18 +432,6 @@ function drawRoundedRectPath(ctx: CanvasRenderingContext2D, x: number, y: number
   ctx.closePath()
 }
 
-function drawCheckerboard(ctx: CanvasRenderingContext2D, w: number, h: number): void {
-  const cell = Math.max(12, Math.round(Math.min(w, h) / 48))
-  ctx.fillStyle = '#242724'
-  ctx.fillRect(0, 0, w, h)
-  ctx.fillStyle = '#1b1e1b'
-  for (let y = 0; y < h; y += cell) {
-    for (let x = ((Math.floor(y / cell) % 2) * cell); x < w; x += cell * 2) {
-      ctx.fillRect(x, y, cell, cell)
-    }
-  }
-}
-
 function drawTransformedSource(
   ctx: CanvasRenderingContext2D,
   source: HTMLImageElement,
@@ -449,6 +457,28 @@ function drawTransformedSource(
   ctx.restore()
   void transformedW
   void transformedH
+}
+
+function drawTiles(
+  ctx: CanvasRenderingContext2D, canvasW: number, canvasH: number,
+  source: CanvasImageSource, width: number, height: number, angle: number,
+  layer: Pick<WatermarkLayer, 'tile_stagger_pct' | 'tile_spacing_pct'>,
+) {
+  const bounds = computeRotatedBounds(width, height, angle)
+  const gap = Math.max(8, roundPx(Math.min(canvasW, canvasH) * layer.tile_spacing_pct / 100))
+  const stepX = bounds.width + gap
+  const shift = Math.floor(stepX * (layer.tile_stagger_pct ?? 50) / 100)
+  let row = 0
+  for (let y = -Math.floor(bounds.height / 2); y < canvasH; y += bounds.height + gap, row++) {
+    const start = -Math.floor(bounds.width / 2) - (row % 2 ? shift : 0)
+    for (let x = start; x < canvasW; x += stepX) {
+      ctx.save()
+      ctx.translate(x + bounds.width / 2, y + bounds.height / 2)
+      ctx.rotate(angle * Math.PI / 180)
+      ctx.drawImage(source, -width / 2, -height / 2, width, height)
+      ctx.restore()
+    }
+  }
 }
 
 function drawWatermarkLayers(
@@ -497,36 +527,33 @@ function drawWatermarkLayers(
       hitBoxes.push({
         kind: 'watermark',
         id: wm.id,
-        x,
-        y,
-        w: bounds.width,
-        h: bounds.height,
+        x: x + (bounds.width - targetW) / 2,
+        y: y + (bounds.height - targetH) / 2,
+        w: targetW,
+        h: targetH,
+        rotation: wm.rotation,
         anchor: wm.anchor,
       })
     } else {
-      const bounds = computeRotatedBounds(targetW, targetH, wm.tile_angle)
-      const gap = Math.max(8, roundPx((shortEdge * wm.tile_spacing_pct) / 100))
-      const stepX = Math.max(8, bounds.width + gap)
-      const stepY = Math.max(8, bounds.height + gap)
       ctx.save()
       ctx.globalAlpha = clamp(wm.opacity, 0, 1)
       ctx.imageSmoothingEnabled = true
       ctx.imageSmoothingQuality = 'high'
-      let rowIdx = 0
-      for (let yPos = -Math.floor(bounds.height / 2); yPos < canvasH + bounds.height; yPos += stepY) {
-        const stagger = rowIdx % 2 === 1 ? Math.floor(stepX / 2) : 0
-        for (let xPos = -Math.floor(bounds.width / 2) - stagger; xPos < canvasW + bounds.width; xPos += stepX) {
-          ctx.save()
-          ctx.translate(xPos + bounds.width / 2, yPos + bounds.height / 2)
-          if (wm.tile_angle) ctx.rotate((wm.tile_angle * Math.PI) / 180)
-          ctx.drawImage(img, -targetW / 2, -targetH / 2, targetW, targetH)
-          ctx.restore()
-        }
-        rowIdx += 1
-      }
+      drawTiles(ctx, canvasW, canvasH, img, targetW, targetH, wm.tile_angle, wm)
       ctx.restore()
     }
   }
+}
+
+export const STROKE_STEPS_PER_EM = 250
+
+export function textStrokeRadius(layer: TextLayer, shortEdge: number, fontPx: number, originalPx = fontPx): number {
+  if (!layer.stroke_enabled) return 0
+  const radius = layer.stroke_size == null
+    ? roundPx(shortEdge * layer.stroke_width_pct / 100) * fontPx / originalPx
+    : fontPx * layer.stroke_size / STROKE_STEPS_PER_EM
+  // Pillow uses a 2x local buffer. Keep thin edges down to half a pixel.
+  return radius > 0 ? Math.max(1, roundPx(radius * 2)) / 2 : 0
 }
 
 function drawTextLayers(
@@ -550,7 +577,6 @@ function drawTextLayers(
 
     const baseLen = layer.font_size_base === 'short_edge' ? shortEdge : canvasW
     const baseFontPx = Math.max(10, roundPx((baseLen * layer.font_size_pct) / 100))
-    const baseStrokePx = layer.stroke_enabled ? roundPx((shortEdge * layer.stroke_width_pct) / 100) : 0
     const padX = layer.bg_enabled ? roundPx((shortEdge * layer.bg_padding_x_pct) / 100) : 0
     const padY = layer.bg_enabled ? roundPx((shortEdge * layer.bg_padding_y_pct) / 100) : 0
     const radiusPx = layer.bg_enabled ? roundPx((shortEdge * layer.bg_radius_pct) / 100) : 0
@@ -563,25 +589,28 @@ function drawTextLayers(
     const measureAt = (px: number, strokeW: number, str: string) => {
       if (!str) return 0
       ctx.font = `${fontWeight} ${px}px ${familyChain}`
-      return Math.ceil(ctx.measureText(str).width + strokeW * 2)
+      return Math.ceil(ctx.measureText(str).width * 2) / 2 + strokeW * 2
     }
 
     let fontPx = baseFontPx
-    let strokePx = baseStrokePx
+    let strokePx = 0
     let lines: string[] = paragraphs
 
     if (layer.overflow_mode === 'shrink') {
       while (true) {
-        strokePx = Math.round(baseStrokePx * (fontPx / Math.max(1, baseFontPx)))
+        strokePx = textStrokeRadius(layer, shortEdge, fontPx, baseFontPx)
         const widest = Math.max(0, ...paragraphs.map((p) => measureAt(fontPx, strokePx, p)))
-        if (widest <= innerMaxW || fontPx <= minPx) break
+        if (widest <= innerMaxW) break
+        if (fontPx <= minPx) {
+          lines = paragraphs.flatMap(para => wrapTextParagraph(para, innerMaxW, str => measureAt(fontPx, strokePx, str)))
+          break
+        }
         const ratio = innerMaxW / Math.max(1, widest)
         fontPx = Math.max(minPx, Math.min(fontPx - 1, Math.floor(fontPx * ratio)))
       }
-      lines = paragraphs
     } else {
       while (true) {
-        strokePx = Math.round(baseStrokePx * (fontPx / Math.max(1, baseFontPx)))
+        strokePx = textStrokeRadius(layer, shortEdge, fontPx, baseFontPx)
         const wrapped: string[] = []
         for (const para of paragraphs) {
           wrapped.push(...wrapTextParagraph(para, innerMaxW, (s) => measureAt(fontPx, strokePx, s)))
@@ -594,82 +623,104 @@ function drawTextLayers(
     }
 
     ctx.font = `${fontWeight} ${fontPx}px ${familyChain}`
-    const lineWidths = lines.map((l) => (l ? Math.ceil(ctx.measureText(l).width + strokePx * 2) : 0))
+    ctx.textBaseline = 'alphabetic'
+    ctx.textAlign = 'left'
+    const metrics = lines.map((line) => ctx.measureText(line))
+    const lineWidths = lines.map((line) => measureAt(fontPx, strokePx, line))
     const blockW = Math.max(0, ...lineWidths)
     if (blockW <= 0) continue
 
-    const lineStep = Math.max(fontPx, Math.round(fontPx * layer.line_height))
-    const lineHeightPx = Math.round(fontPx * 1.15)
-    const blockH = lines.length === 1 ? lineHeightPx : (lines.length - 1) * lineStep + lineHeightPx
-
-    const boxW = blockW + 2 * padX
-    const boxH = blockH + 2 * padY
-    const { x: boxX, y: boxY } = computeAnchorPosition(
+    const lineStep = roundPx(fontPx * layer.line_height * 2) / 2
+    const last = metrics[metrics.length - 1]
+    const lineHeightPx = Math.max(fontPx, last.actualBoundingBoxAscent + last.actualBoundingBoxDescent + 2 * strokePx)
+    const blockH = (lines.length - 1) * lineStep + lineHeightPx
+    const boxW = Math.min(canvasW, roundPx(blockW + 2 * padX))
+    const boxH = Math.min(canvasH, roundPx(blockH + 2 * padY))
+    const bounds = computeRotatedBounds(boxW, boxH, layer.rotation)
+    const position = computeAnchorPosition(
       canvasW,
       canvasH,
-      boxW,
-      boxH,
+      bounds.width,
+      bounds.height,
       layer.anchor,
       layer.offset_x_pct,
       layer.offset_y_pct,
     )
 
+    const boxX = position.x + roundPx((bounds.width - boxW) / 2)
+    const boxY = position.y + roundPx((bounds.height - boxH) / 2)
     ctx.save()
 
-    // 1. Rounded semi-transparent background pill
+    ctx.translate(boxX + boxW / 2, boxY + boxH / 2)
+    ctx.rotate(layer.rotation * Math.PI / 180)
+    ctx.translate(-boxW / 2, -boxH / 2)
+    // Draw the outline under the fill before applying a single opacity to
+    // the whole layer. Keep temporary surfaces local, even on large originals.
+    const shadow = layer.shadow_enabled && layer.shadow_opacity > 0
+    const dx = shortEdge * layer.shadow_offset_x_pct / 100
+    const dy = shortEdge * layer.shadow_offset_y_pct / 100
+    const blur = shortEdge * layer.shadow_blur_pct / 100
+    const margin = shadow ? 2 + Math.ceil(3 * blur + Math.max(Math.abs(dx), Math.abs(dy))) : 2
+    const w = boxW + 2 * margin
+    const h = boxH + 2 * margin
+    const scale = Math.min(2, 2 * Math.hypot(ctx.getTransform().a, ctx.getTransform().b), 2048 / Math.max(w, h))
+    const buffer = () => {
+      const surface = document.createElement('canvas')
+      surface.width = Math.max(1, Math.ceil(w * scale))
+      surface.height = Math.max(1, Math.ceil(h * scale))
+      const context = surface.getContext('2d')
+      if (!context) return ctx
+      context.scale(surface.width / w, surface.height / h)
+      context.translate(margin, margin)
+      return context
+    }
+    const group = layer.opacity < 1 || layer.tile_enabled ? buffer() : ctx
     if (layer.bg_enabled && layer.bg_opacity > 0.001) {
-      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, radiusPx)
-      ctx.fillStyle = hexToRgba(layer.bg_color, layer.bg_opacity * layer.opacity)
-      ctx.fill()
+      drawRoundedRectPath(group, 0, 0, boxW, boxH, radiusPx)
+      group.fillStyle = hexToRgba(layer.bg_color, layer.bg_opacity)
+      group.fill()
     }
-
-    // 2. Text with optional drop shadow + stroke
-    ctx.font = `${fontWeight} ${fontPx}px ${familyChain}`
-    ctx.textBaseline = 'top'
-    ctx.textAlign = 'left'
-    ctx.lineJoin = 'round'
-    ctx.miterLimit = 2
-
-    const textOriginX = boxX + padX
-    const textOriginY = boxY + padY + Math.round((lineHeightPx - fontPx) * 0.4)
-
-    const drawLines = () => {
-      lines.forEach((line, idx) => {
-        if (!line) return
-        const lw = lineWidths[idx]
-        let lx = textOriginX
-        if (layer.align === 'center') lx = textOriginX + Math.floor((blockW - lw) / 2)
-        else if (layer.align === 'right') lx = textOriginX + (blockW - lw)
-        lx += strokePx
-        const ly = textOriginY + idx * lineStep
-        if (strokePx > 0) {
-          ctx.lineWidth = strokePx * 2
-          ctx.strokeStyle = layer.stroke_color
-          ctx.strokeText(line, lx, ly)
-        }
-        ctx.fillStyle = layer.color
-        ctx.fillText(line, lx, ly)
-      })
+    const ink = shadow ? buffer() : group
+    ink.font = ctx.font
+    ink.textBaseline = 'alphabetic'
+    ink.textAlign = 'left'
+    ink.lineJoin = 'round'
+    ink.lineWidth = strokePx * 2
+    ink.strokeStyle = layer.stroke_color
+    ink.fillStyle = layer.color
+    lines.forEach((line, idx) => {
+      if (!line || padY + idx * lineStep >= boxH) return
+      const slack = blockW - lineWidths[idx]
+      const inset = layer.align === 'center' ? slack / 2 : layer.align === 'right' ? slack : 0
+      const x = padX + strokePx + inset
+      const y = padY + strokePx + metrics[idx].actualBoundingBoxAscent + idx * lineStep
+      if (strokePx > 0) ink.strokeText(line, x, y)
+      ink.fillText(line, x, y)
+    })
+    if (shadow && ink !== group && ink !== ctx) {
+      const matrix = group.getTransform()
+      group.shadowColor = hexToRgba(layer.shadow_color, layer.shadow_opacity)
+      group.shadowOffsetX = matrix.a * dx + matrix.c * dy
+      group.shadowOffsetY = matrix.b * dx + matrix.d * dy
+      group.shadowBlur = Math.hypot(matrix.a, matrix.b) * blur * 2
+      group.drawImage(ink.canvas, -margin, -margin, w, h)
     }
-
-    ctx.globalAlpha = clamp(layer.opacity, 0, 1)
-    if (layer.shadow_enabled && layer.shadow_opacity > 0.001) {
-      ctx.shadowColor = hexToRgba(layer.shadow_color, layer.shadow_opacity * layer.opacity)
-      ctx.shadowOffsetX = Math.round((shortEdge * layer.shadow_offset_x_pct) / 100)
-      ctx.shadowOffsetY = Math.round((shortEdge * layer.shadow_offset_y_pct) / 100)
-      ctx.shadowBlur = Math.max(0, (shortEdge * layer.shadow_blur_pct) / 100 * 2)
+    if (layer.tile_enabled && group !== ctx) {
+      ctx.restore()
+      ctx.save()
+      ctx.globalAlpha = layer.opacity
+      drawTiles(ctx, canvasW, canvasH, group.canvas, w, h, layer.rotation, layer)
+      ctx.restore()
+      continue
     }
-    drawLines()
+    if (group !== ctx) {
+      ctx.globalAlpha = layer.opacity
+      ctx.drawImage(group.canvas, -margin, -margin, w, h)
+    }
     ctx.restore()
-
     hitBoxes.push({
-      kind: 'text',
-      id: layer.id,
-      x: boxX,
-      y: boxY,
-      w: boxW,
-      h: boxH,
-      anchor: layer.anchor,
+      kind: 'text', id: layer.id, x: boxX, y: boxY, w: boxW, h: boxH,
+      anchor: layer.anchor, rotation: layer.rotation,
     })
   }
 }
@@ -678,7 +729,6 @@ function drawSafeGuides(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  activeBox: CanvasHitBox | null,
   renderScale: number,
 ): void {
   const px = 1 / Math.max(0.2, renderScale)
@@ -687,7 +737,7 @@ function drawSafeGuides(
   // 5% outer safe margin
   const mx = Math.round(w * 0.05)
   const my = Math.round(h * 0.05)
-  ctx.strokeStyle = 'rgba(244, 101, 50, 0.52)'
+  ctx.strokeStyle = 'rgba(79, 81, 224, 0.75)'
   ctx.lineWidth = px
   ctx.setLineDash([6 * px, 4 * px])
   ctx.strokeRect(mx, my, w - mx * 2, h - my * 2)
@@ -701,13 +751,6 @@ function drawSafeGuides(
   ctx.lineTo(w, h / 2)
   ctx.stroke()
 
-  if (activeBox) {
-    ctx.setLineDash([])
-    ctx.strokeStyle = '#f46532'
-    ctx.lineWidth = 1.6 * px
-    ctx.strokeRect(activeBox.x, activeBox.y, activeBox.w, activeBox.h)
-  }
-
   ctx.restore()
 }
 
@@ -718,9 +761,9 @@ export interface RenderPreviewOptions {
   logoImages: Map<string, HTMLImageElement>
   fonts: StudioFontInfo[]
   defaultFontId?: string
+  sourceType?: string
   showGuides?: boolean
   showOriginal?: boolean
-  activeLayer?: { kind: 'watermark' | 'text'; id: string } | null
   maxRenderEdge?: number
 }
 
@@ -740,7 +783,6 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
     defaultFontId,
     showGuides = false,
     showOriginal = false,
-    activeLayer = null,
     maxRenderEdge = 1600,
   } = options
 
@@ -756,7 +798,7 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
     const ctx = canvas.getContext('2d')
     if (ctx) {
       ctx.setTransform(scale, 0, 0, scale, 0, 0)
-      drawCheckerboard(ctx, srcW, srcH)
+      ctx.clearRect(0, 0, srcW, srcH)
       ctx.imageSmoothingEnabled = true
       ctx.imageSmoothingQuality = 'high'
       ctx.drawImage(source, 0, 0, srcW, srcH)
@@ -798,13 +840,12 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0)
   ctx.clearRect(0, 0, canvasW, canvasH)
 
-  // Background fill / transparency checkerboard
+  // CSS shows transparency behind both the canvas and the actual server output.
   const bg = recipe.resize_crop.background_color
-  if (bg === 'transparent' || recipe.compression.output_format === 'png') {
-    drawCheckerboard(ctx, canvasW, canvasH)
-  }
-  if (bg !== 'transparent') {
-    ctx.fillStyle = bg
+  const format = recipe.compression.output_format
+  const supportsAlpha = format === 'png' || (format === 'original' && options.sourceType !== 'image/jpeg')
+  if (!supportsAlpha || (placement.mode === 'contain' && bg !== 'transparent')) {
+    ctx.fillStyle = bg === 'transparent' ? '#FFFFFF' : bg
     ctx.fillRect(0, 0, canvasW, canvasH)
   }
 
@@ -820,22 +861,8 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   const fallbackFont = (defaultFontId ? fontById.get(defaultFontId) : undefined) || fonts[0]
   drawTextLayers(ctx, canvasW, canvasH, recipe.texts, fontById, fallbackFont, hitBoxes)
 
-  // Stage 4: Optional safe guides + active layer selection outline
-  const activeBox = activeLayer
-    ? hitBoxes.find((b) => b.kind === activeLayer.kind && b.id === activeLayer.id) || null
-    : null
-
-  if (showGuides) {
-    drawSafeGuides(ctx, canvasW, canvasH, activeBox, renderScale)
-  } else if (activeBox) {
-    const px = 1 / Math.max(0.2, renderScale)
-    ctx.save()
-    ctx.strokeStyle = 'rgba(244, 101, 50, 0.85)'
-    ctx.lineWidth = 1.5 * px
-    ctx.setLineDash([5 * px, 3 * px])
-    ctx.strokeRect(activeBox.x, activeBox.y, activeBox.w, activeBox.h)
-    ctx.restore()
-  }
+  // Selection handles are separate DOM elements and never become output pixels.
+  if (showGuides) drawSafeGuides(ctx, canvasW, canvasH, renderScale)
 
   return { placement, hitBoxes, renderScale }
 }
@@ -844,7 +871,12 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
 export function hitTestCanvas(hitBoxes: CanvasHitBox[], px: number, py: number): CanvasHitBox | null {
   for (let i = hitBoxes.length - 1; i >= 0; i -= 1) {
     const box = hitBoxes[i]
-    if (px >= box.x && px <= box.x + box.w && py >= box.y && py <= box.y + box.h) {
+    const angle = (box.rotation || 0) * Math.PI / 180
+    const dx = px - (box.x + box.w / 2)
+    const dy = py - (box.y + box.h / 2)
+    const localX = Math.cos(angle) * dx + Math.sin(angle) * dy
+    const localY = Math.cos(angle) * dy - Math.sin(angle) * dx
+    if (Math.abs(localX) <= box.w / 2 && Math.abs(localY) <= box.h / 2) {
       return box
     }
   }

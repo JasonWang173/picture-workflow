@@ -251,6 +251,80 @@ test('studioRequest local folder export writes into fresh timestamped subfolder 
   }
 })
 
+test('ratio crop, original resolution zoom, padded placement and aspect bounds match the renderer', () => {
+  const rc = { ...recipeMod.createDefaultRecipe().resize_crop, enabled: true, mode: 'ratio', ratio: '3:4' }
+  const pos = (extra = {}) => canvasMod.computeImagePlacement(600, 400, { ...rc, ...extra })
+  assert.deepEqual([pos().canvasW, pos().canvasH, pos().cropLeft], [300, 400, 150])
+  assert.deepEqual([pos({rotate: 90}).canvasW, pos({rotate: 90}).canvasH], [400, 533])
+  assert.equal(pos({ ratio: '3:2', zoom_pct: 200 }).cropLeft, 300)
+  assert.equal(pos({ fit: 'stretch' }).scaledW, 300)
+  const padded = pos({ ratio: '3:2', fit: 'contain', image_pct: 50 })
+  assert.deepEqual([padded.drawX, padded.drawY, padded.scaledW, padded.scaledH], [150, 100, 300, 200])
+  for (const ratio of recipeMod.CROP_RATIOS) {
+    const { canvasW, canvasH } = canvasMod.resolveCanvasDimensions(6000, 4000, { ...rc, ratio })
+    assert.equal(canvasMod.validateCanvasDimensions(canvasW, canvasH), null)
+  }
+  const old = recipeMod.normalizeRecipe({ texts: [{ id: 't' }], watermarks: [{ id: 'w' }] })
+  assert.equal(old.texts[0].tile_enabled, false)
+  assert.equal(old.watermarks[0].tile_stagger_pct, 50)
+  assert.equal(old.resize_crop.image_pct, 100)
+})
+
+test('output filename preview follows server sanitization, padding, start offset and extension', () => {
+  const preview = requestMod.previewStudioFilename
+  assert.equal(preview('coffee.png', 1, 2, '门店', 'sequence', 999, 'jpeg'), '门店_0999.jpg')
+  assert.equal(preview('coffee.png', 2, 2, '门店', 'sequence', 999, 'jpeg'), '门店_1000.jpg')
+  assert.equal(preview('../示例:新品.png', 1, 2, '  A/B* ', 'original', 26, 'original'), 'A_B_026_示例_新品.png')
+  assert.equal(preview('a.b.jpg', 1, 1, '', 'original', 1, 'png'), '001_a.b.png')
+})
+
+test('text outlines follow the font, retain old recipes and use rotated hit testing', () => {
+  const layer = recipeMod.createDefaultText()
+  assert.equal(layer.stroke_enabled, true)
+  assert.equal(layer.stroke_size, 5)
+  assert.equal(layer.bg_enabled, false)
+  assert.equal(layer.shadow_enabled, false)
+  assert.equal(canvasMod.textStrokeRadius(layer, 800, 80), 1.5)
+  assert.equal(canvasMod.textStrokeRadius(layer, 1600, 160), 3)
+  assert.equal(canvasMod.textStrokeRadius({ ...layer, stroke_size: 1 }, 600, 40), 0.5)
+  assert.equal(canvasMod.textStrokeRadius({ ...layer, stroke_size: 0 }, 600, 40), 0)
+  assert.equal(canvasMod.textStrokeRadius({ ...layer, stroke_enabled: false }, 600, 40), 0)
+  const old = recipeMod.normalizeRecipe({ texts: [{ id: 'old', stroke_width_pct: 0.3, stroke_enabled: true, bg_enabled: true }] }).texts[0]
+  assert.equal(old.stroke_size, undefined)
+  assert.equal(old.bg_enabled, true)
+  assert.equal(canvasMod.textStrokeRadius(old, 1000, 50), 3)
+  const box = { kind: 'text', id: 'txt', x: 0, y: 40, w: 100, h: 20, rotation: 90 }
+  assert.equal(canvasMod.hitTestCanvas([box], 50, 15), box)
+  assert.equal(canvasMod.hitTestCanvas([box], 15, 50), null)
+})
+
+test('single-image edits isolate text, watermark, crop and deletion from the rest of the batch', () => {
+  const recipe = { ...recipeMod.createDefaultRecipe(), texts: [recipeMod.createDefaultText({ id: 'shared' })] }
+  const { editStudio, mergeRecipeOverride, removeStudioLayer } = recipeMod
+  let state = editStudio({ recipe, overrides: {} }, 'first', true, {
+    texts: { shared: { color: '#E73749', stroke_size: 15 }, label: { added: true, content: '本图标签', rotation: -20 } },
+    watermarks: { local: { added: true, source_type: 'temp', asset_key: 'wm-local' } },
+    resize_crop: { enabled: true, mode: 'custom', width: 960, height: 540 },
+  })
+  const effective = () => mergeRecipeOverride(state.recipe, state.overrides.first)
+  assert.equal(effective().texts[1].rotation, -20)
+  assert.equal(effective().watermarks[0].asset_key, 'wm-local')
+  assert.equal(effective().resize_crop.width, 960)
+  assert.deepEqual(mergeRecipeOverride(state.recipe, state.overrides.second), recipe)
+  state = editStudio(state, 'first', false, { texts: { shared: { stroke_size: 8 } } })
+  assert.equal(effective().texts[0].color, '#E73749')
+  assert.equal(effective().texts[0].stroke_size, 8)
+  assert.equal(state.recipe.texts[0].stroke_size, 8)
+  state = removeStudioLayer(state, 'first', true, 'texts', 'shared')
+  assert.equal(effective().texts[0].enabled, false)
+  assert.equal(state.recipe.texts[0].enabled, true)
+  state = removeStudioLayer(state, 'first', true, 'texts', 'label')
+  assert.equal(effective().texts.length, 1)
+  state = removeStudioLayer(state, 'first', false, 'texts', 'shared')
+  assert.deepEqual(effective().texts, [])
+  assert.equal(state.overrides.first.texts, undefined)
+})
+
 test('runStreamingStudioBatch uploads temp assets, bounded items with overrides, starts and polls to done', async () => {
   const calls = []
   let pollStep = 0
