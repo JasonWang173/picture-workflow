@@ -44,7 +44,7 @@ from food_compositor.studio_engine import (
     text_contains_cjk,
     validate_recipe,
 )
-from food_compositor.studio_store import LogoInUseError, StudioStore
+from food_compositor.studio_store import BUILTIN_FONTS_DIR, LogoInUseError, StudioStore
 
 
 def _encode_image(image: Image.Image, fmt: str = "PNG", **kwargs) -> bytes:
@@ -162,6 +162,19 @@ class StudioStoreTest(unittest.TestCase):
         # Invalid recipe rejected
         with self.assertRaises(ValueError):
             store.create_recipe(name="非法", recipe={"compression": {"target_kb": 999999}})
+
+    def test_bundled_noto_sans_sc_loads_without_external_fonts(self):
+        with patch.dict(os.environ, {"STUDIO_FONTS_DIR": ""}):
+            store = StudioStore(self.db_path, logo_dir=self.logo_dir, include_system_fonts=False)
+
+        bundled_path = BUILTIN_FONTS_DIR / "NotoSansSC-VF.ttf"
+        for variant, weight in (("regular", 400), ("bold", 700)):
+            with self.subTest(variant=variant):
+                font_id = f"noto-sans-sc-{variant}"
+                self.assertEqual(store.resolve_font(font_id), (bundled_path, weight))
+                font = store.get_font(font_id)
+                self.assertTrue(font["is_builtin"])
+                self.assertTrue(font["supports_cjk"])
 
     def test_custom_builtin_font_discovery_ignores_ttc(self):
         # Drop a fake .ttc and a copy of a real .ttf (if available on system) into builtin_fonts_dir.

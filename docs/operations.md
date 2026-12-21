@@ -6,7 +6,7 @@
 2. 记录 Git commit 和 `web/dist/index.html` 中的 JS 文件名，保留前一个版本的代码、首页和哈希静态资源。不要提交 OSS 凭证或 runtime 数据。
 3. 在服务器确认 `picture-workflow.service` 没有运行中的批次，也没有 `runtime/batches/*/exports/*.json` 中处于 queued/preparing/packing/archiving 的导出任务；重启会把未完成批次标为失败。未完成导出在重启后可重试，无需重新合成。保留 `runtime`、OSS 配置和服务环境。
 4. 当前部署使用单个 Uvicorn 主进程和有界计算进程池，不能直接增加 Uvicorn workers；缓存和限额目前是进程内的。
-5. **模板工坊中文字体就绪**：Linux 生产机发布前需确认 `GET /api/studio/fonts` 返回至少 1 个 `supports_cjk: true` 的开源商用 `.ttf`/`.otf` 字体（否则渲染中文文案时会拒绝静默输出豆腐块并提示安装字体）。推荐一键落盘：`curl -fL "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/Variable/TTF/Subset/NotoSansSC-VF.ttf" -o food_compositor/assets/fonts/NotoSansSC-VF.ttf`。
+5. **模板工坊中文字体就绪**。本版本随代码提供思源黑体。启动后检查 `GET /api/studio/fonts`，确认 `noto-sans-sc-regular` 和 `noto-sans-sc-bold` 均返回 `supports_cjk: true`。 [字体来源和许可证](../food_compositor/assets/fonts/README.md)
 
 ## 发布检查
 

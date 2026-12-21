@@ -1,24 +1,15 @@
 # Template Studio Fonts Directory
 
-Place commercial-free `.ttf`, `.otf`, or `.woff2` Chinese/Latin font files in this directory so the backend (`studio_engine.py`) and frontend (`GET /api/studio/fonts/{font_id}/file`) load the **exact same font binary**.
+This release bundles `NotoSansSC-VF.ttf` (Noto Sans SC / 思源黑体). Template Studio registers the font at weights 400 and 700 when it starts. The renderer and the frontend font endpoint use the same file.
 
-> **Why no 17MB+ CJK binary is committed to Git:** Complete Simplified Chinese OFL fonts (`NotoSansSC-VF.ttf` ≈ 17.7 MB, `NotoSerifSC-VF.ttf` ≈ 25.1 MB) would bloat Git history. Instead, `studio_store.py` probes every discovered font with `font_supports_cjk()` (`中`/`满`/`减`/`鲜` glyph verification) and `studio_engine.py` refuses to silently render tofu boxes (`□□□`) when no CJK-verified font is present.
+The font is an unmodified copy from Noto CJK version 2.004. Copyright © 2014–2021 Adobe, with Reserved Font Name “Source”. [Upstream file](https://github.com/notofonts/noto-cjk/blob/165c01b46ea533872e002e0785ff17e44f6d97d8/Sans/Variable/TTF/Subset/NotoSansSC-VF.ttf) · [SIL Open Font License 1.1](OFL-NotoSansSC.txt)
 
-## Production Linux One-Line Setup (Ubuntu / Debian / Alibaba Cloud Linux)
-Option A — Drop OFL Noto Sans SC variable font directly into this directory (works on any Linux distro, zero package-manager quirks):
-```bash
-curl -fL "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/Variable/TTF/Subset/NotoSansSC-VF.ttf" \
-  -o food_compositor/assets/fonts/NotoSansSC-VF.ttf
-```
+SHA-256 `d68bafcb48a2707749396aa12bbbd833cb70401f3a9a689fd2902c7e0d295964`
 
-Option B — Install system CJK `.ttf`/`.otf` package (ensure `.ttf`/`.otf` is present, not `.ttc`-only):
-```bash
-# Ubuntu / Debian (WenQuanYi ZenHei / MicroHei .ttf or Noto CJK .otf)
-sudo apt-get update && sudo apt-get install -y fonts-wqy-zenhei fonts-noto-cjk
-```
+## Additional fonts
 
-Recommended free commercial CJK fonts (SIL OFL 1.1 / Apache 2.0):
-- `NotoSansSC-VF.ttf` or `NotoSansSC-Regular.ttf` + `NotoSansSC-Bold.ttf` (思源黑体)
+Add optional `.ttf`, `.otf`, or `.woff2` fonts to a directory listed below. Examples include
+
 - `NotoSerifSC-VF.ttf` or `NotoSerifSC-Regular.ttf` + `NotoSerifSC-Bold.ttf` (思源宋体)
 - `AlibabaPuHuiTi-3-55-Regular.ttf` / `AlibabaPuHuiTi-3-85-Bold.ttf` (阿里巴巴普惠体)
 - `SmileySans-Oblique.otf` (得意黑)

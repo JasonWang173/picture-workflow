@@ -14,3 +14,10 @@ food-compositor = "food_compositor.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["food_compositor*"]
+
+[tool.setuptools.package-data]
+food_compositor = [
+    "assets/fonts/NotoSansSC-VF.ttf",
+    "assets/fonts/OFL-NotoSansSC.txt",
+    "assets/fonts/README.md",
+]
