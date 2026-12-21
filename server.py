@@ -51,6 +51,8 @@ from food_compositor.gallery_metadata import GallerySources
 from food_compositor.activity import foreground_busy
 from food_compositor.export_jobs import ExportJobs
 from food_compositor.batch_progress import BatchJournal
+from food_compositor.studio_store import StudioStore, default_studio_db_path, default_studio_logo_dir
+from food_compositor.studio_api import StudioJobs
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIST = ROOT / "web" / "dist"
@@ -107,6 +109,8 @@ export_jobs = ExportJobs()
 @asynccontextmanager
 async def lifespan(app):
     _fail_interrupted_batches()
+    studio_jobs.startup()
+    studio_jobs.purge(interrupted=True)
     export_jobs.interrupted(BATCH_ROOT)
     cleanup = asyncio.create_task(_archive_cleanup_loop())
     conversion_cleanup = asyncio.create_task(conversion_jobs.cleanup_loop())
@@ -123,6 +127,7 @@ async def lifespan(app):
             await conversion_cleanup
         with suppress(asyncio.CancelledError):
             await gallery_warmup
+        await studio_jobs.shutdown()
         await run_in_threadpool(export_jobs.shutdown)
         await run_in_threadpool(shutdown_executor)
 
@@ -298,6 +303,7 @@ def _purge_composition_storage() -> None:
                         prepared.unlink(missing_ok=True)
         except (OSError, ValueError, KeyError):
             LOGGER.warning("本地批次清理失败：%s", path.parent.name, exc_info=True)
+    studio_jobs.purge()
     if not os.environ.get("OSS_BUCKET") and _OSS_BUCKET is None:
         return
     try:
@@ -577,6 +583,48 @@ def list_templates(response: Response, refresh: bool = False) -> dict[str, objec
     records = [{**meta, "url": f"/api/templates/{meta['id']}/file", "thumb_url": f"/api/templates/{meta['id']}/thumb"} for meta in records]
     records.sort(key=lambda item: str(item.get("created_at", "")), reverse=True)
     return {"templates": records, "stale": stale}
+
+
+def _persist_template_file(
+    source_path: Path,
+    *,
+    name: str | None = None,
+    source: str = "upload",
+) -> dict[str, object]:
+    """Persist an existing image file into the shared template library and refresh cache."""
+    suffix = _safe_upload_suffix(source_path.name, ".jpg")
+    template_id = uuid.uuid4().hex[:16]
+    size = source_path.stat().st_size
+    clean_name = (_repair_latin1_utf8(name) or source_path.stem or "未命名模板").strip()[:80] or "未命名模板"
+    temp_dir = Path(tempfile.mkdtemp(prefix="template-save-"))
+    try:
+        thumb_path = temp_dir / f"{template_id}_thumb.jpg"
+        has_thumb = _generate_thumbnail(source_path, thumb_path)
+        object_key = f"{OSS_PREFIX}{template_id}{suffix}"
+        thumb_key = f"{OSS_PREFIX}{template_id}_thumb.jpg"
+        record: dict[str, object] = {
+            "id": template_id,
+            "name": clean_name,
+            "filename": f"{template_id}{suffix}",
+            "object_key": object_key,
+            "thumb_key": thumb_key,
+            "url": f"/api/templates/{template_id}/file",
+            "thumb_url": f"/api/templates/{template_id}/thumb",
+            "has_thumb": has_thumb,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source": (_repair_latin1_utf8(source) or "upload").strip()[:40],
+            "size": size,
+        }
+        bucket = _oss_bucket()
+        bucket.put_object_from_file(object_key, str(source_path))
+        if has_thumb:
+            bucket.put_object_from_file(thumb_key, str(thumb_path))
+        # Meta last: a template becomes visible only once its record exists.
+        bucket.put_object(f"{OSS_PREFIX}{template_id}.json", json.dumps(record, ensure_ascii=False))
+        _template_cache.update(_template_cache_key(bucket), template_id, record)
+        return record
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.post("/api/templates")
@@ -2100,9 +2148,31 @@ def get_batch_image(batch_id: str, filename: str, request: Request) -> Response:
         return Response(path.read_bytes(), media_type="image/jpeg", headers=headers)
 
 
+def _studio_oss_provider():
+    if os.environ.get("STUDIO_LOGO_OSS_ENABLED", "").lower() not in {"1", "true", "yes"}:
+        return None
+    if not os.environ.get("OSS_BUCKET") and _OSS_BUCKET is None:
+        return None
+    prefix = os.environ.get("OSS_STUDIO_LOGO_PREFIX", "picture-workflow/studio-logos/")
+    return _oss_bucket(), _oss_sdk(), prefix
+
+
 conversion_jobs = ConversionJobs(os.environ.get('CONVERSION_JOB_ROOT', ROOT / 'runtime' / 'conversions'), _workspace_owner, _write_upload,
                                  max_files=MAX_BATCH_PRODUCTS, max_file_mb=MAX_UPLOAD_MB, max_batch_bytes=MAX_BATCH_UPLOAD_BYTES)
+studio_store = StudioStore(default_studio_db_path(), logo_dir=default_studio_logo_dir(), oss_provider=_studio_oss_provider)
+studio_jobs = StudioJobs(
+    os.environ.get("STUDIO_BATCH_ROOT", ROOT / "runtime" / "studio"),
+    studio_store,
+    _workspace_owner,
+    _write_upload,
+    get_username=_request_username,
+    save_to_template_library=_persist_template_file,
+    max_files=MAX_BATCH_PRODUCTS,
+    max_file_mb=MAX_UPLOAD_MB,
+    max_batch_bytes=MAX_BATCH_UPLOAD_BYTES,
+)
 app.include_router(conversion_jobs.router)
+app.include_router(studio_jobs.router)
 app.include_router(create_account_router(account_store))
 
 

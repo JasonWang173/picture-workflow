@@ -140,13 +140,13 @@ def _encode_luma_priority_jpeg(image: Image.Image, quality: int, chroma_scale: f
     return buffer.getvalue()
 
 
-def _search_luma_priority_jpeg(
+def _search_luma_priority_jpeg_detail(
     image: Image.Image,
     low: int,
     high: int,
     limit: int,
-) -> tuple[int, bytes] | None:
-    """Find a luma-priority candidate that remains below the byte limit."""
+) -> tuple[int, bytes, float] | None:
+    """Find a luma-priority candidate together with its chroma scale."""
     max_scale = JPEG_LUMA_PRIORITY_CHROMA_SCALE_MAX
 
     def fits(quality: int, scale: float) -> bytes | None:
@@ -173,9 +173,10 @@ def _search_luma_priority_jpeg(
     # prevents the optimization from needlessly desaturating ordinary photos.
     minimum = fits(best_quality, 1.0)
     if minimum is not None:
-        return best_quality, minimum
+        return best_quality, minimum, 1.0
     left_scale, right_scale = 1.0, max_scale
     best = best_at_max_scale
+    best_scale = max_scale
     for _ in range(8):
         scale = (left_scale + right_scale) / 2.0
         encoded = fits(best_quality, scale)
@@ -183,12 +184,28 @@ def _search_luma_priority_jpeg(
             left_scale = scale
         else:
             best = encoded
+            best_scale = scale
             right_scale = scale
-    return best_quality, best
+    return best_quality, best, round(best_scale, 3)
 
 
-def _jpeg_under_limit(image: Image.Image, requested_quality: int, limit: int = MAX_JPEG_BYTES) -> tuple[Image.Image, bytes]:
-    """Keep JPEG output below the download limit at the exact canvas size.
+def _search_luma_priority_jpeg(
+    image: Image.Image,
+    low: int,
+    high: int,
+    limit: int,
+) -> tuple[int, bytes] | None:
+    """Find a luma-priority candidate that remains below the byte limit."""
+    result = _search_luma_priority_jpeg_detail(image, low, high, limit)
+    return (result[0], result[1]) if result is not None else None
+
+
+def encode_jpeg_under_limit(
+    image: Image.Image,
+    requested_quality: int = 100,
+    limit: int = MAX_JPEG_BYTES,
+) -> tuple[Image.Image, bytes, dict[str, object]]:
+    """Keep JPEG output below ``limit`` bytes at the exact canvas size.
 
     The image dimensions are immutable here. We first try 4:4:4 for the
     clearest text and colored edges, then use 4:2:2/4:2:0 only when the fixed
@@ -206,29 +223,72 @@ def _jpeg_under_limit(image: Image.Image, requested_quality: int, limit: int = M
         if len(floor_encoded) < limit:
             standard = _search_jpeg_quality_level(working, floor, requested, limit, subsampling)
             if standard is None:
-                return working, floor_encoded
+                return working, floor_encoded, {
+                    "quality": floor,
+                    "subsampling": subsampling,
+                    "luma_priority": False,
+                    "chroma_scale": None,
+                    "bytes": len(floor_encoded),
+                }
             if subsampling == 2:
-                luma_priority = _search_luma_priority_jpeg(working, floor, requested, limit)
+                luma_priority = _search_luma_priority_jpeg_detail(working, floor, requested, limit)
                 # Require a meaningful luma-quality gain before trading away
                 # additional chroma detail. Otherwise retain the ordinary
                 # highest-quality JPEG candidate.
                 if luma_priority is not None and luma_priority[0] >= standard[0] + 3:
-                    return working, luma_priority[1]
-            return working, standard[1]
+                    return working, luma_priority[1], {
+                        "quality": luma_priority[0],
+                        "subsampling": 2,
+                        "luma_priority": True,
+                        "chroma_scale": luma_priority[2],
+                        "bytes": len(luma_priority[1]),
+                    }
+            return working, standard[1], {
+                "quality": standard[0],
+                "subsampling": subsampling,
+                "luma_priority": False,
+                "chroma_scale": None,
+                "bytes": len(standard[1]),
+            }
 
     # Fixed-size output takes priority over keeping a high quality value for a
     # pathological, highly noisy image. Search the remaining quality range in
     # the most compact chroma mode before failing loudly instead of changing
     # the requested canvas dimensions.
     standard = _search_jpeg_quality_level(working, 1, floor, limit, subsampling=2)
-    luma_priority = _search_luma_priority_jpeg(working, 1, floor, limit)
+    luma_priority = _search_luma_priority_jpeg_detail(working, 1, floor, limit)
     if luma_priority is not None and (standard is None or luma_priority[0] >= standard[0] + 3):
-        return working, luma_priority[1]
+        return working, luma_priority[1], {
+            "quality": luma_priority[0],
+            "subsampling": 2,
+            "luma_priority": True,
+            "chroma_scale": luma_priority[2],
+            "bytes": len(luma_priority[1]),
+        }
     if standard is not None:
-        return working, standard[1]
+        return working, standard[1], {
+            "quality": standard[0],
+            "subsampling": 2,
+            "luma_priority": False,
+            "chroma_scale": None,
+            "bytes": len(standard[1]),
+        }
     encoded = _encode_jpeg(working, 1, subsampling=2)
     if len(encoded) >= limit:
-        raise ValueError("图片在保持选定尺寸时无法压缩到 300KB 以下")
+        kb_label = "300KB" if limit == MAX_JPEG_BYTES else f"{max(1, limit // 1000)}KB"
+        raise ValueError(f"图片在保持选定尺寸时无法压缩到 {kb_label} 以下")
+    return working, encoded, {
+        "quality": 1,
+        "subsampling": 2,
+        "luma_priority": False,
+        "chroma_scale": None,
+        "bytes": len(encoded),
+    }
+
+
+def _jpeg_under_limit(image: Image.Image, requested_quality: int, limit: int = MAX_JPEG_BYTES) -> tuple[Image.Image, bytes]:
+    """Backward-compatible wrapper returning ``(rgb_image, encoded_bytes)``."""
+    working, encoded, _ = encode_jpeg_under_limit(image, requested_quality, limit)
     return working, encoded
 
 

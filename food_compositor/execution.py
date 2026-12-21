@@ -39,6 +39,14 @@ def memory_budget():
     return max(512 * MIB, available - 512 * MIB)
 
 
+def effective_memory_budget():
+    """Return the active memory cap enforced by ``submit_composition`` (bounded by live free RAM)."""
+    live = memory_budget()
+    with _condition:
+        locked = _budget
+    return min(locked, live) if locked is not None else live
+
+
 def worker_count():
     if _workers is not None:
         return _workers

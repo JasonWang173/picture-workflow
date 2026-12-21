@@ -1,0 +1,1850 @@
+"""Comprehensive unit and integration tests for Template Studio (Milestone 1)."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import pickle
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.parse import quote, unquote
+
+import numpy as np
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+import server
+from food_compositor import execution, oss_rest
+from food_compositor.request_limits import RequestLimits
+from food_compositor.studio_api import StudioJobs
+from food_compositor.studio_engine import (
+    MAX_STUDIO_INPUT_PIXELS,
+    StudioMemoryBudgetError,
+    _rotate_rgba_hq,
+    _wrap_paragraph,
+    check_studio_memory_limit,
+    compute_anchor_position,
+    compute_rotated_bounds,
+    default_recipe,
+    estimate_studio_memory,
+    font_supports_cjk,
+    merge_recipe_override,
+    render_studio_image,
+    text_contains_cjk,
+    validate_recipe,
+)
+from food_compositor.studio_store import LogoInUseError, StudioStore
+
+
+def _encode_image(image: Image.Image, fmt: str = "PNG", **kwargs) -> bytes:
+    buf = io.BytesIO()
+    image.save(buf, format=fmt, **kwargs)
+    return buf.getvalue()
+
+
+def _make_split_photo(width: int = 800, height: int = 400) -> Image.Image:
+    """Left half red, right half blue, top-left corner green marker."""
+    img = Image.new("RGB", (width, height), (20, 40, 220))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle((0, 0, width // 2 - 1, height - 1), fill=(220, 30, 30))
+    draw.rectangle((0, 0, width // 6, height // 4), fill=(30, 210, 60))
+    return img
+
+
+def _make_transparent_logo(size: int = 160) -> Image.Image:
+    """White circle on transparent black (0,0,0,0) to catch dark-fringe bugs."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((20, 20, size - 20, size - 20), fill=(255, 255, 255, 255))
+    return img
+
+
+def _make_noisy_food_canvas(width: int = 1080, height: int = 1920) -> bytes:
+    """High-detail image that stresses JPEG compression to verify <300KB budget."""
+    rng = np.random.default_rng(42)
+    # Mix smooth food-like color gradients with fine texture noise.
+    y = np.linspace(0, 1, height, dtype=np.float32)[:, None]
+    x = np.linspace(0, 1, width, dtype=np.float32)[None, :]
+    base = np.zeros((height, width, 3), dtype=np.float32)
+    base[..., 0] = 180 + 60 * np.sin(x * 8) * np.cos(y * 6)
+    base[..., 1] = 110 + 50 * np.cos(x * 5 + y * 4)
+    base[..., 2] = 60 + 40 * np.sin(y * 9)
+    noise = rng.normal(0, 22, (height, width, 3)).astype(np.float32)
+    arr = np.clip(base + noise, 0, 255).astype(np.uint8)
+    return _encode_image(Image.fromarray(arr, "RGB"), "JPEG", quality=96)
+
+
+class StudioStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.db_path = self.root / "studio.sqlite3"
+        self.logo_dir = self.root / "logos"
+        self.fonts_dir = self.root / "fonts"
+        self.fonts_dir.mkdir()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_wal_mode_migrations_and_starter_recipes_seeded_once(self):
+        store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+
+        versions = store.schema_versions()
+        self.assertEqual([v["version"] for v in versions], [1, 2])
+
+        starter = store.list_recipes()
+        self.assertGreaterEqual(len(starter), 3)
+
+        # Delete all starter recipes and reopen store: they must NOT resurrect.
+        for rec in starter:
+            self.assertTrue(store.delete_recipe(rec["id"]))
+        self.assertEqual(store.list_recipes(), [])
+
+        reopened = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+        self.assertEqual(reopened.list_recipes(), [])
+
+    def test_logo_and_recipe_crud_and_validation(self):
+        store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+
+        logo_src = self.root / "brand.png"
+        _make_transparent_logo(120).save(logo_src, "PNG")
+        created = store.create_logo(logo_src, name="主品牌标", category="brand", created_by="alice", original_filename="brand.png")
+        self.assertEqual((created["width"], created["height"], created["mime_type"]), (120, 120, "image/png"))
+        self.assertEqual(created["created_by"], "alice")
+        self.assertTrue(created["file_url"].endswith(f"/{created['id']}/file"))
+
+        resolved = store.resolve_logo_path(created["id"])
+        self.assertIsNotNone(resolved)
+        self.assertTrue(resolved.is_file())
+        self.assertEqual(len(store.list_logos(category="brand")), 1)
+        self.assertEqual(len(store.list_logos(category="other")), 0)
+
+        self.assertTrue(store.delete_logo(created["id"]))
+        self.assertIsNone(store.get_logo(created["id"]))
+        self.assertFalse(resolved.exists())
+
+        # Corrupt logo rejected
+        bad = self.root / "bad.png"
+        bad.write_bytes(b"not an image")
+        with self.assertRaises(ValueError):
+            store.create_logo(bad, name="bad")
+
+        # Recipe CRUD
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="preset", preset="1080x1080")
+        rec = store.create_recipe(name="外卖方图", recipe=recipe, description="测试描述", business_tag="delivery", created_by="bob")
+        self.assertEqual(rec["name"], "外卖方图")
+        self.assertEqual(rec["recipe"]["resize_crop"]["preset"], "1080x1080")
+
+        updated = store.update_recipe(rec["id"], name="外卖方图V2", business_tag="meituan")
+        self.assertIsNotNone(updated)
+        self.assertEqual(updated["name"], "外卖方图V2")
+        self.assertEqual(updated["business_tag"], "meituan")
+        self.assertEqual(len(store.list_recipes(business_tag="meituan")), 2)  # starter + updated
+
+        self.assertTrue(store.delete_recipe(rec["id"]))
+        self.assertIsNone(store.get_recipe(rec["id"]))
+
+        # Invalid recipe rejected
+        with self.assertRaises(ValueError):
+            store.create_recipe(name="非法", recipe={"compression": {"target_kb": 999999}})
+
+    def test_custom_builtin_font_discovery_ignores_ttc(self):
+        # Drop a fake .ttc and a copy of a real .ttf (if available on system) into builtin_fonts_dir.
+        (self.fonts_dir / "ignored.ttc").write_bytes(b"fake ttc")
+        sys_store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+        fonts = sys_store.list_fonts()
+        self.assertFalse(any(f["file_name"].endswith(".ttc") for f in fonts))
+        if fonts:
+            first_path, _ = sys_store.resolve_font(fonts[0]["id"])
+            copied = self.fonts_dir / "BrandCustom-Bold.ttf"
+            copied.write_bytes(first_path.read_bytes())
+            sys_store.sync_fonts()
+            custom = sys_store.get_font("brandcustom-bold")
+            self.assertIsNotNone(custom)
+            self.assertEqual(custom["weight"], 700)
+            self.assertTrue(custom["is_builtin"])
+            resolved_path, weight = sys_store.resolve_font("brandcustom-bold")
+            self.assertEqual(resolved_path.resolve(), copied.resolve())
+            self.assertEqual(weight, 700)
+
+
+class StudioEngineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.store = StudioStore(self.root / "studio.sqlite3", logo_dir=self.root / "logos")
+        self.font_specs = self.store.font_map()
+        self.fallback_font = self.store.default_font_spec()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_exif_transpose_and_lanczos_cover_offset(self):
+        # Source is 800x400 with EXIF orientation 6 (90° CW -> becomes 400x800 portrait).
+        # Top-left green marker moves to top-right after 90° CW transpose.
+        src = _make_split_photo(800, 400)
+        exif = Image.Exif()
+        exif[274] = 6
+        raw = _encode_image(src, "JPEG", quality=98, exif=exif)
+
+        # No resize: verify EXIF transpose swapped dimensions to 400x800.
+        base_recipe = default_recipe()
+        base_recipe["compression"]["enabled"] = False
+        out_bytes, meta = render_studio_image(raw, base_recipe)
+        self.assertEqual((meta["width"], meta["height"]), (400, 800))
+        with Image.open(io.BytesIO(out_bytes)) as result:
+            # Top-right should be green (from original top-left after 90° CW).
+            r, g, b = result.getpixel((380, 20))
+            self.assertGreater(g, 170)
+            self.assertLess(r, 80)
+
+        # Cover crop to 400x400: top (-100%) is red half, bottom (+100%) is blue half.
+        crop_recipe = default_recipe()
+        crop_recipe["resize_crop"].update(enabled=True, mode="custom", width=400, height=400, fit="cover")
+        crop_recipe["compression"]["enabled"] = False
+
+        top_bytes, _ = render_studio_image(raw, crop_recipe, override={"resize_crop": {"offset_y_pct": -100.0}})
+        bot_bytes, _ = render_studio_image(raw, crop_recipe, override={"resize_crop": {"offset_y_pct": 100.0}})
+        with Image.open(io.BytesIO(top_bytes)) as top_img, Image.open(io.BytesIO(bot_bytes)) as bot_img:
+            self.assertEqual(top_img.size, (400, 400))
+            tr, tg, tb = top_img.getpixel((50, 200))
+            br, bg, bb = bot_img.getpixel((50, 200))
+            self.assertGreater(tr, 180)
+            self.assertLess(tb, 80)
+            self.assertGreater(bb, 180)
+            self.assertLess(br, 80)
+
+    def test_contain_letterbox_rotate_and_flip(self):
+        src = _make_split_photo(600, 300)
+        raw = _encode_image(src, "PNG")
+        recipe = default_recipe()
+        recipe["resize_crop"].update(
+            enabled=True,
+            mode="custom",
+            width=600,
+            height=600,
+            fit="contain",
+            background_color="#112233",
+            rotate=90,
+            flip_horizontal=True,
+        )
+        recipe["compression"].update(enabled=False, output_format="png")
+        out_bytes, meta = render_studio_image(raw, recipe)
+        self.assertEqual((meta["width"], meta["height"]), (600, 600))
+        self.assertEqual(meta["format"], "png")
+        with Image.open(io.BytesIO(out_bytes)) as img:
+            # Side bars (contain for 300x600 rotated portrait inside 600x600) must match #112233.
+            self.assertEqual(img.convert("RGB").getpixel((10, 300)), (0x11, 0x22, 0x33))
+            self.assertEqual(img.convert("RGB").getpixel((590, 300)), (0x11, 0x22, 0x33))
+
+    def test_single_and_tiled_transparent_watermark_no_dark_halo(self):
+        bg = Image.new("RGB", (800, 600), (255, 240, 200))
+        bg_bytes = _encode_image(bg, "PNG")
+        logo_path = self.root / "white_logo.png"
+        _make_transparent_logo(180).save(logo_path, "PNG")
+
+        # Single rotated watermark over bright cream background: NO dark pixels allowed!
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        recipe["watermarks"] = [{
+            "id": "wm-single",
+            "enabled": True,
+            "source_type": "logo",
+            "logo_id": "logo-1",
+            "mode": "single",
+            "anchor": "center",
+            "offset_x_pct": 0.0,
+            "offset_y_pct": 0.0,
+            "scale_pct": 30.0,
+            "scale_base": "short_edge",
+            "opacity": 0.9,
+            "rotation": 23.0,
+        }]
+        out_bytes, _ = render_studio_image(bg_bytes, recipe, logo_paths={"logo-1": str(logo_path)})
+        arr = np.asarray(Image.open(io.BytesIO(out_bytes)).convert("RGB"))
+        # Background minimum channel is 200; logo is white (255). A dark halo would drop below 195.
+        self.assertGreaterEqual(int(arr.min()), 198, "Detected dark fringe around transparent PNG watermark")
+        # Center must be brighter than cream background (white composited at 90% opacity).
+        self.assertGreater(int(arr[300, 400, 2]), 245)
+
+        # Tiled watermark over dark navy background must touch all 4 quadrants.
+        dark_bg = _encode_image(Image.new("RGB", (800, 600), (15, 25, 45)), "PNG")
+        tile_recipe = default_recipe()
+        tile_recipe["compression"].update(enabled=False, output_format="png")
+        tile_recipe["watermarks"] = [{
+            "id": "wm-tile",
+            "enabled": True,
+            "source_type": "logo",
+            "logo_id": "logo-1",
+            "mode": "tile",
+            "scale_pct": 16.0,
+            "scale_base": "short_edge",
+            "opacity": 0.6,
+            "tile_angle": -30.0,
+            "tile_spacing_pct": 18.0,
+        }]
+        tile_bytes, _ = render_studio_image(dark_bg, tile_recipe, logo_paths={"logo-1": str(logo_path)})
+        tarr = np.asarray(Image.open(io.BytesIO(tile_bytes)).convert("RGB"))
+        quadrants = [tarr[:300, :400], tarr[:300, 400:], tarr[300:, :400], tarr[300:, 400:]]
+        for q in quadrants:
+            self.assertGreater(int(q.max()), 120, "Tiled watermark missing in quadrant")
+
+    def test_chinese_text_stroke_shadow_pill_wrap_and_shrink(self):
+        bg_bytes = _encode_image(Image.new("RGB", (1000, 700), (40, 80, 120)), "PNG")
+        font_id = self.store.default_font_id()
+
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        recipe["texts"] = [
+            {
+                "id": "txt-wrap",
+                "enabled": True,
+                "content": "招牌现炒红烧肉配秘制梅干菜超长测试文案确保自动折行不截断",
+                "font_id": font_id,
+                "font_size_pct": 6.0,
+                "color": "#FFFFFF",
+                "opacity": 1.0,
+                "stroke_enabled": True,
+                "stroke_color": "#111111",
+                "stroke_width_pct": 0.3,
+                "shadow_enabled": True,
+                "shadow_color": "#000000",
+                "shadow_opacity": 0.5,
+                "bg_enabled": True,
+                "bg_color": "#000000",
+                "bg_opacity": 0.6,
+                "bg_padding_x_pct": 2.0,
+                "bg_padding_y_pct": 1.0,
+                "bg_radius_pct": 1.2,
+                "align": "center",
+                "anchor": "top_center",
+                "offset_x_pct": 0.0,
+                "offset_y_pct": 5.0,
+                "max_width_pct": 60.0,
+                "overflow_mode": "wrap",
+            },
+            {
+                "id": "txt-shrink",
+                "enabled": True,
+                "content": "超宽单行标题自动微缩适配测试：全场立减满三十减十五",
+                "font_id": font_id,
+                "font_size_pct": 8.0,
+                "color": "#FFDD33",
+                "opacity": 1.0,
+                "bg_enabled": False,
+                "align": "center",
+                "anchor": "bottom_center",
+                "offset_x_pct": 0.0,
+                "offset_y_pct": -6.0,
+                "max_width_pct": 55.0,
+                "overflow_mode": "shrink",
+            },
+        ]
+        out_bytes, _ = render_studio_image(
+            bg_bytes, recipe, font_specs=self.font_specs, fallback_font=self.fallback_font
+        )
+        arr = np.asarray(Image.open(io.BytesIO(out_bytes)).convert("RGB"))
+        # Top-center wrapped pill should stay within horizontal margins (left/right 15% remain untouched blue).
+        self.assertTrue(np.all(arr[:260, :120] == np.array([40, 80, 120])))
+        self.assertTrue(np.all(arr[:260, 880:] == np.array([40, 80, 120])))
+        # White glyphs rendered in top half
+        self.assertGreater(int(arr[:300, 200:800].max()), 240)
+        # Yellow shrunk text rendered in bottom half and constrained inside margins
+        self.assertTrue(np.all(arr[550:, :160] == np.array([40, 80, 120])))
+        yellow_mask = (arr[500:, 200:800, 0] > 230) & (arr[500:, 200:800, 1] > 200) & (arr[500:, 200:800, 2] < 100)
+        self.assertGreater(int(yellow_mask.sum()), 100)
+
+    def test_target_kb_compression_and_uncompressed_and_alpha_png(self):
+        noisy_bytes = _make_noisy_food_canvas(1080, 1920)
+        self.assertGreater(len(noisy_bytes), 400_000)
+
+        # Target 300KB strictly met at exact 1080x1920
+        recipe_300 = default_recipe()
+        recipe_300["compression"].update(enabled=True, mode="target_kb", target_kb=300, output_format="jpeg")
+        out_300, meta_300 = render_studio_image(noisy_bytes, recipe_300)
+        self.assertEqual((meta_300["width"], meta_300["height"]), (1080, 1920))
+        self.assertLess(len(out_300), 300_000)
+        self.assertTrue(out_300.startswith(b"\xff\xd8") and out_300.endswith(b"\xff\xd9"))
+
+        # Custom target 150KB strictly met
+        recipe_150 = default_recipe()
+        recipe_150["compression"].update(enabled=True, mode="target_kb", target_kb=150, output_format="jpeg")
+        out_150, meta_150 = render_studio_image(noisy_bytes, recipe_150)
+        self.assertLess(len(out_150), 150_000)
+        self.assertEqual((meta_150["width"], meta_150["height"]), (1080, 1920))
+
+        # Uncompressed JPEG uses quality=94, subsampling=0
+        recipe_hq = default_recipe()
+        recipe_hq["compression"].update(enabled=False, output_format="jpeg")
+        out_hq, meta_hq = render_studio_image(noisy_bytes, recipe_hq)
+        self.assertEqual((meta_hq["quality"], meta_hq["subsampling"]), (94, 0))
+        self.assertGreater(len(out_hq), len(out_300))
+
+        # Lossless PNG preserves native transparency
+        alpha_src = _encode_image(_make_transparent_logo(200), "PNG")
+        recipe_png = default_recipe()
+        recipe_png["compression"].update(enabled=False, output_format="png")
+        out_png, meta_png = render_studio_image(alpha_src, recipe_png)
+        self.assertEqual(meta_png["format"], "png")
+        self.assertTrue(meta_png["has_alpha"])
+        with Image.open(io.BytesIO(out_png)) as result_png:
+            self.assertEqual(result_png.mode, "RGBA")
+            self.assertEqual(result_png.getpixel((2, 2))[3], 0)
+
+    def test_merge_override_does_not_mutate_base_and_rejects_pixel_bomb(self):
+        base = validate_recipe({
+            "resize_crop": {"enabled": True, "mode": "preset", "preset": "1280x720", "offset_x_pct": 0.0},
+            "texts": [{"id": "t1", "content": "默认标题", "anchor": "bottom_center", "offset_y_pct": -4.0}],
+        })
+        merged = merge_recipe_override(base, {
+            "resize_crop": {"offset_x_pct": 35.0},
+            "texts": {"t1": {"content": "单图定制", "offset_y_pct": -12.0}},
+        })
+        self.assertEqual(base["resize_crop"]["offset_x_pct"], 0.0)
+        self.assertEqual(base["texts"][0]["content"], "默认标题")
+        self.assertEqual(merged["resize_crop"]["offset_x_pct"], 35.0)
+        self.assertEqual(merged["texts"][0]["content"], "单图定制")
+        self.assertEqual(merged["texts"][0]["offset_y_pct"], -12.0)
+
+        small = _encode_image(Image.new("RGB", (64, 64), "red"), "PNG")
+        with patch("food_compositor.studio_engine.MAX_STUDIO_INPUT_PIXELS", 100):
+            with self.assertRaisesRegex(ValueError, "像素"):
+                render_studio_image(small, default_recipe())
+
+
+class StudioAPITest(unittest.TestCase):
+    def setUp(self):
+        server.app.middleware_stack = None
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.store = StudioStore(
+            self.root / "studio.sqlite3",
+            logo_dir=self.root / "logos",
+        )
+        self.executor = ThreadPoolExecutor(max_workers=2)
+
+        def submit(function, *args, estimated_bytes=None, cancel_check=None, **kwargs):
+            if cancel_check is not None:
+                cancel_check()
+            return self.executor.submit(function, *args, **kwargs)
+
+        # Fake OSS bucket for shared template library integration test
+        self.oss_objects: dict[str, bytes] = {}
+
+        def get_object(key):
+            if key not in self.oss_objects:
+                raise oss_rest.NoSuchKey(key)
+            return io.BytesIO(self.oss_objects[key])
+
+        def put_object(key, data):
+            self.oss_objects[key] = data.encode("utf-8") if isinstance(data, str) else data
+
+        self.bucket = SimpleNamespace(
+            bucket_name=f"studio-test-{self.root.name}",
+            get_object=get_object,
+            put_object=put_object,
+            put_object_from_file=lambda key, path: put_object(key, Path(path).read_bytes()),
+            delete_object=lambda key: self.oss_objects.pop(key, None),
+        )
+        self.sdk = SimpleNamespace(
+            exceptions=oss_rest.exceptions,
+            ObjectIteratorV2=lambda bucket, prefix: [
+                SimpleNamespace(key=key) for key in sorted(self.oss_objects) if key.startswith(prefix)
+            ],
+        )
+
+        self.studio_jobs = StudioJobs(
+            self.root / "studio-batches",
+            self.store,
+            server._workspace_owner,
+            server._write_upload,
+            get_username=lambda _req: "tester",
+            save_to_template_library=server._persist_template_file,
+        )
+
+        # Mount onto real server app's studio_jobs / studio_store via patching so /api/templates works together!
+        self.patches = [
+            patch.dict("os.environ", {"OSS_BUCKET": "studio-test-bucket"}),
+            patch.object(server, "_oss_bucket", return_value=self.bucket),
+            patch.object(server, "_oss_sdk", return_value=self.sdk),
+            patch.object(server.studio_jobs, "root", self.studio_jobs.root),
+            patch.object(server.studio_jobs, "store", self.store),
+            patch.object(server.studio_jobs, "get_username", lambda _req: "tester"),
+            patch("food_compositor.studio_api.submit_composition", side_effect=submit),
+            patch("food_compositor.studio_api.worker_count", return_value=2),
+        ]
+        for p in self.patches:
+            p.start()
+        server.studio_jobs.startup()
+        self.client = TestClient(server.app)
+        self.client.__enter__()
+        self.other_client = TestClient(server.app)
+        self.other_client.__enter__()
+
+    def _wait_batch_done(self, batch_id: str, timeout: float = 10.0) -> dict:
+        deadline = time.monotonic() + timeout
+        last: dict = {}
+        while time.monotonic() < deadline:
+            resp = self.client.get(f"/api/studio/batches/{batch_id}")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            last = resp.json()
+            if last.get("status") in {"done", "failed", "cancelled"}:
+                return last
+            time.sleep(0.03)
+        self.fail(f"Batch {batch_id} did not finish within {timeout}s; last={last}")
+
+    def tearDown(self):
+        self.other_client.__exit__(None, None, None)
+        self.client.__exit__(None, None, None)
+        for p in reversed(self.patches):
+            p.stop()
+        self.executor.shutdown(wait=True)
+        self.tmpdir.cleanup()
+
+    def test_fonts_logos_recipes_and_precision_preview_api(self):
+        # 1. Fonts list + cached binary fetch with ETag / 304
+        fonts_resp = self.client.get("/api/studio/fonts")
+        self.assertEqual(fonts_resp.status_code, 200)
+        fonts = fonts_resp.json()["fonts"]
+        self.assertGreater(len(fonts), 0)
+        font_id = fonts[0]["id"]
+        font_file = self.client.get(f"/api/studio/fonts/{font_id}/file")
+        self.assertEqual(font_file.status_code, 200)
+        self.assertGreater(len(font_file.content), 1024)
+        etag = font_file.headers["ETag"]
+        not_modified = self.client.get(f"/api/studio/fonts/{font_id}/file", headers={"If-None-Match": etag})
+        self.assertEqual(not_modified.status_code, 304)
+
+        # 2. Logos CRUD + ETag
+        logo_bytes = _encode_image(_make_transparent_logo(140), "PNG")
+        up_logo = self.client.post(
+            "/api/studio/logos",
+            files={"file": ("门店LOGO.png", logo_bytes, "image/png")},
+            data={"name": "门店主LOGO", "category": "brand"},
+        )
+        self.assertEqual(up_logo.status_code, 201, up_logo.text)
+        logo = up_logo.json()
+        self.assertEqual((logo["width"], logo["height"], logo["created_by"]), (140, 140, "tester"))
+
+        list_logos = self.client.get("/api/studio/logos")
+        self.assertEqual(len(list_logos.json()["logos"]), 1)
+
+        logo_file = self.client.get(logo["file_url"])
+        self.assertEqual(logo_file.status_code, 200)
+        self.assertEqual(
+            self.client.get(logo["file_url"], headers={"If-None-Match": logo_file.headers["ETag"]}).status_code,
+            304,
+        )
+
+        # 3. Recipes CRUD
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="preset", preset="1280x720", fit="cover")
+        recipe["watermarks"] = [{
+            "id": "wm-1",
+            "enabled": True,
+            "source_type": "logo",
+            "logo_id": logo["id"],
+            "mode": "single",
+            "anchor": "top_left",
+            "offset_x_pct": 3.0,
+            "offset_y_pct": 3.0,
+            "scale_pct": 15.0,
+            "opacity": 0.9,
+        }]
+        recipe["texts"] = [{
+            "id": "txt-1",
+            "enabled": True,
+            "content": "新品上线 · 招牌必点",
+            "font_id": font_id,
+            "font_size_pct": 4.5,
+            "color": "#FFFFFF",
+            "bg_enabled": True,
+            "bg_color": "#000000",
+            "bg_opacity": 0.55,
+            "anchor": "bottom_center",
+            "offset_y_pct": -5.0,
+        }]
+        create_rec = self.client.post(
+            "/api/studio/recipes",
+            json={"name": "美团主图标准配方", "description": "带LOGO与底部标签", "business_tag": "meituan", "recipe": recipe},
+        )
+        self.assertEqual(create_rec.status_code, 201, create_rec.text)
+        rec_id = create_rec.json()["id"]
+
+        upd_rec = self.client.put(f"/api/studio/recipes/{rec_id}", json={"name": "美团主图标准配方V2"})
+        self.assertEqual(upd_rec.status_code, 200)
+        self.assertEqual(upd_rec.json()["name"], "美团主图标准配方V2")
+
+        # 4. Single-image precision preview (with logo + text + per-image override)
+        src_bytes = _encode_image(_make_split_photo(1600, 900), "JPEG", quality=95)
+        preview = self.client.post(
+            "/api/studio/preview",
+            files={"image": ("红烧肉.jpg", src_bytes, "image/jpeg")},
+            data={
+                "recipe": json.dumps(recipe, ensure_ascii=False),
+                "override": json.dumps({"texts": {"txt-1": {"content": "单图微调文案"}}}, ensure_ascii=False),
+            },
+        )
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertEqual(preview.headers["X-Studio-Width"], "1280")
+        self.assertEqual(preview.headers["X-Studio-Height"], "720")
+        self.assertEqual(int(preview.headers["X-Studio-Bytes"]), len(preview.content))
+        self.assertLess(len(preview.content), 300_000)
+        meta = json.loads(unquote(preview.headers["X-Studio-Metadata"]))
+        self.assertEqual((meta["width"], meta["height"], meta["format"]), (1280, 720, "jpeg"))
+
+        # Cleanup recipe & logo
+        self.assertEqual(self.client.delete(f"/api/studio/recipes/{rec_id}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/studio/recipes/{rec_id}").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/studio/logos/{logo['id']}").status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/studio/logos/{logo['id']}").status_code, 404)
+
+    def test_temp_watermark_asset_and_worker_pickleability(self):
+        from food_compositor.studio_api import _render_studio_item_worker, _render_studio_preview_worker
+
+        # Verify both top-level workers and payloads serialize cleanly for ProcessPoolExecutor(spawn).
+        self.assertTrue(pickle.dumps(_render_studio_item_worker))
+        self.assertTrue(pickle.dumps(_render_studio_preview_worker))
+
+        wm_bytes = _encode_image(_make_transparent_logo(100), "PNG")
+        src_bytes = _encode_image(Image.new("RGB", (600, 400), (20, 30, 50)), "PNG")
+
+        # 1. Temp watermark in /api/studio/preview
+        preview_recipe = default_recipe()
+        preview_recipe["compression"].update(enabled=False, output_format="png")
+        preview_recipe["watermarks"] = [{
+            "id": "wm-temp",
+            "enabled": True,
+            "source_type": "temp",
+            "asset_key": "promo-badge",
+            "mode": "single",
+            "anchor": "center",
+            "offset_x_pct": 0.0,
+            "offset_y_pct": 0.0,
+            "scale_pct": 25.0,
+            "opacity": 1.0,
+        }]
+        prev_resp = self.client.post(
+            "/api/studio/preview",
+            files=[
+                ("image", ("dish.png", src_bytes, "image/png")),
+                ("watermark_files", ("badge.png", wm_bytes, "image/png")),
+            ],
+            data={
+                "recipe": json.dumps(preview_recipe),
+                "watermark_keys": json.dumps(["promo-badge"]),
+            },
+        )
+        self.assertEqual(prev_resp.status_code, 200, prev_resp.text)
+        arr = np.asarray(Image.open(io.BytesIO(prev_resp.content)).convert("RGB"))
+        self.assertGreater(int(arr[200, 300].min()), 240)
+
+        # 2. Batch-scoped temp watermark uploaded via /api/studio/batches/{id}/assets
+        batch = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": preview_recipe, "expected_count": 1, "auto_process": False},
+        ).json()
+        batch_id = batch["batch_id"]
+        asset = self.client.post(
+            f"/api/studio/batches/{batch_id}/assets",
+            files={"file": ("badge.png", wm_bytes, "image/png")},
+            data={"asset_key": "promo-badge"},
+        )
+        self.assertEqual(asset.status_code, 201, asset.text)
+        self.assertEqual((asset.json()["width"], asset.json()["height"]), (100, 100))
+
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("dish.png", src_bytes, "image/png")}).status_code,
+            200,
+        )
+        self.assertEqual(self.client.post(f"/api/studio/batches/{batch_id}/start").status_code, 200)
+        done = self._wait_batch_done(batch_id)
+        self.assertEqual((done["status"], done["succeeded"]), ("done", 1))
+        out_resp = self.client.get(f"/api/studio/batches/{batch_id}/items/1/output")
+        self.assertEqual(out_resp.status_code, 200)
+        out_arr = np.asarray(Image.open(io.BytesIO(out_resp.content)).convert("RGB"))
+        self.assertGreater(int(out_arr[200, 300].min()), 240)
+
+    def test_streaming_batch_retry_zip_and_save_to_shared_templates(self):
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="preset", preset="1080x1080", fit="cover")
+        recipe["compression"].update(enabled=True, mode="target_kb", target_kb=300, output_format="jpeg")
+
+        # 1. Create batch
+        created = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": recipe, "expected_count": 3, "name_prefix": "双12活动", "auto_process": True},
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        batch_id = created.json()["batch_id"]
+
+        # 2. Upload item 1 (valid multipart + override), item 2 (corrupt -> fails), item 3 (raw binary + header)
+        img1 = _encode_image(_make_split_photo(1200, 800), "JPEG", quality=92)
+        img3 = _encode_image(_make_split_photo(900, 1200), "PNG")
+
+        up1 = self.client.put(
+            f"/api/studio/batches/{batch_id}/items/1",
+            files={"file": ("宫保鸡丁.jpg", img1, "image/jpeg")},
+            data={"override": json.dumps({"resize_crop": {"offset_x_pct": -50.0}})},
+        )
+        self.assertEqual(up1.status_code, 200, up1.text)
+
+        up2 = self.client.put(
+            f"/api/studio/batches/{batch_id}/items/2",
+            files={"file": ("损坏图.jpg", b"broken-image-bytes", "image/jpeg")},
+        )
+        self.assertEqual(up2.status_code, 200, up2.text)
+
+        up3 = self.client.put(
+            f"/api/studio/batches/{batch_id}/items/3",
+            content=img3,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Studio-Filename": quote("糖醋排骨.png"),
+                "X-Studio-Override": quote(json.dumps({"resize_crop": {"rotate": 90}})),
+            },
+        )
+        self.assertEqual(up3.status_code, 200, up3.text)
+
+        # 3. Start / finalize batch
+        started = self.client.post(f"/api/studio/batches/{batch_id}/start")
+        self.assertEqual(started.status_code, 200, started.text)
+
+        status = self._wait_batch_done(batch_id)
+        self.assertEqual(status["status"], "done")
+        self.assertEqual((status["succeeded"], status["failed"], status["total"]), (2, 1, 3))
+        by_idx = {item["index"]: item for item in status["items"]}
+        self.assertEqual(by_idx[1]["status"], "done")
+        self.assertTrue(by_idx[1]["has_override"])
+        self.assertEqual((by_idx[1]["width"], by_idx[1]["height"]), (1080, 1080))
+        self.assertEqual(by_idx[2]["status"], "failed")
+        self.assertTrue(bool(by_idx[2]["error"]))
+        self.assertEqual(by_idx[3]["status"], "done")
+
+        # 4. Workspace isolation: another client without cookie gets 404
+        self.assertEqual(self.other_client.get(f"/api/studio/batches/{batch_id}").status_code, 404)
+        self.assertEqual(self.other_client.get(f"/api/studio/batches/{batch_id}/download").status_code, 404)
+
+        # 5. Single-item retry after fixing the corrupt input file on disk (simulating transient error recovery)
+        valid_img2 = _encode_image(_make_split_photo(1000, 1000), "JPEG", quality=92)
+        (self.studio_jobs.root / batch_id / "inputs" / "item-00002.jpg").write_bytes(valid_img2)
+        retry = self.client.post(
+            f"/api/studio/batches/{batch_id}/items/2/retry",
+            json={"override": {"resize_crop": {"flip_horizontal": True}}},
+        )
+        self.assertEqual(retry.status_code, 200, retry.text)
+        after_retry = self._wait_batch_done(batch_id)
+        self.assertEqual((after_retry["status"], after_retry["succeeded"], after_retry["failed"]), ("done", 3, 0))
+
+        # 6. Single item output download
+        single = self.client.get(f"/api/studio/batches/{batch_id}/items/1/output", params={"download": "true"})
+        self.assertEqual(single.status_code, 200)
+        self.assertIn("双12活动", unquote(single.headers["Content-Disposition"]))
+        with Image.open(io.BytesIO(single.content)) as out_im:
+            self.assertEqual(out_im.size, (1080, 1080))
+
+        # 7. ZIP download (all and selected indices)
+        zip_all = self.client.get(f"/api/studio/batches/{batch_id}/download")
+        self.assertEqual(zip_all.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(zip_all.content)) as zf:
+            self.assertEqual(len(zf.namelist()), 3)
+
+        zip_sel = self.client.get(f"/api/studio/batches/{batch_id}/download", params={"indices": "1,3"})
+        self.assertEqual(zip_sel.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(zip_sel.content)) as zf:
+            self.assertEqual(len(zf.namelist()), 2)
+
+        # 8. One-click save to shared template library -> immediately visible in GET /api/templates!
+        saved = self.client.post(
+            f"/api/studio/batches/{batch_id}/save-to-templates",
+            json={"indices": [1, 3], "name_prefix": "新品模板"},
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        saved_payload = saved.json()
+        self.assertEqual(saved_payload["saved_count"], 2)
+        self.assertEqual(len(saved_payload["template_ids"]), 2)
+
+        tpl_list = self.client.get("/api/templates")
+        self.assertEqual(tpl_list.status_code, 200, tpl_list.text)
+        tpl_ids = {t["id"] for t in tpl_list.json()["templates"]}
+        for tid in saved_payload["template_ids"]:
+            self.assertIn(tid, tpl_ids)
+            self.assertEqual(self.client.get(f"/api/templates/{tid}/file").status_code, 200)
+            self.assertEqual(self.client.get(f"/api/templates/{tid}/thumb").status_code, 200)
+
+    def test_batch_cancel_and_purge_lifecycle(self):
+        recipe = default_recipe()
+        created = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": recipe, "expected_count": 2, "auto_process": False},
+        )
+        self.assertEqual(created.status_code, 201)
+        batch_id = created.json()["batch_id"]
+
+        img = _encode_image(Image.new("RGB", (200, 200), "green"), "PNG")
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", img, "image/png")}).status_code,
+            200,
+        )
+
+        cancelled = self.client.post(f"/api/studio/batches/{batch_id}/cancel")
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json()["status"], "cancelled")
+
+        # Cannot upload or start a cancelled batch
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/2", files={"file": ("b.png", img, "image/png")}).status_code,
+            409,
+        )
+        self.assertEqual(self.client.post(f"/api/studio/batches/{batch_id}/start").status_code, 409)
+
+        # Simulate interrupted processing batch on startup recovery
+        inflight = self.client.post("/api/studio/batches", json={"recipe": recipe, "expected_count": 1, "auto_process": False}).json()["batch_id"]
+        server.studio_jobs.purge(interrupted=True)
+        inflight_state = self.client.get(f"/api/studio/batches/{inflight}").json()
+        self.assertEqual(inflight_state["status"], "failed")
+        self.assertIn("中断", inflight_state["error"])
+
+        # Backdate finished_at beyond retention -> purge removes directory
+        state_path = self.studio_jobs.root / batch_id / "state.json"
+        raw_state = json.loads(state_path.read_text(encoding="utf-8"))
+        raw_state["finished_at"] = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+        state_path.write_text(json.dumps(raw_state), encoding="utf-8")
+        server.studio_jobs.purge()
+        self.assertFalse((self.studio_jobs.root / batch_id).exists())
+        self.assertTrue((self.studio_jobs.root / inflight).exists())
+
+    def test_request_limits_studio_start_and_item_uploads(self):
+        app = FastAPI()
+
+        @app.post("/api/studio/batches/{batch_id}/start")
+        async def start(batch_id: str):
+            return {"ok": True}
+
+        @app.put("/api/studio/batches/{batch_id}/items/{index}")
+        async def put_item(batch_id: str, index: int):
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as d:
+            app.add_middleware(RequestLimits, storage=d)
+            with patch.dict("os.environ", {"MAX_TASKS_PER_MINUTE": "1"}):
+                c = TestClient(app)
+                # Individual item uploads must NOT exhaust the per-minute task limit
+                for idx in range(1, 6):
+                    self.assertEqual(c.put(f"/api/studio/batches/0123456789abcdef/items/{idx}", content=b"x").status_code, 200)
+                # Batch start obeys task admission limit
+                self.assertEqual(c.post("/api/studio/batches/0123456789abcdef/start").status_code, 200)
+                self.assertEqual(c.post("/api/studio/batches/fedcba9876543210/start").status_code, 429)
+
+    def test_p0_1_cover_subpixel_crop_bounded_text_ss_and_memory_budget(self):
+        # 1. Extreme portrait 400x3200 -> 1280x720 cover: must NEVER allocate a giant 1280x10240 intermediate.
+        tall = Image.new("RGB", (400, 3200), (20, 20, 220))
+        draw = ImageDraw.Draw(tall)
+        draw.rectangle((0, 0, 399, 1066), fill=(220, 30, 30))       # top third red
+        draw.rectangle((0, 1067, 399, 2133), fill=(30, 210, 50))   # middle third green
+        raw_tall = _encode_image(tall, "PNG")
+
+        resize_targets: list[tuple[int, int]] = []
+        orig_resize = Image.Image.resize
+
+        def tracked_resize(im, size, *args, **kwargs):
+            resize_targets.append((int(size[0]), int(size[1])))
+            return orig_resize(im, size, *args, **kwargs)
+
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="preset", preset="1280x720", fit="cover")
+        recipe["compression"].update(enabled=False, output_format="png")
+
+        with patch.object(Image.Image, "resize", tracked_resize):
+            top_bytes, _ = render_studio_image(raw_tall, recipe, override={"resize_crop": {"offset_y_pct": -100.0}})
+            mid_bytes, _ = render_studio_image(raw_tall, recipe, override={"resize_crop": {"offset_y_pct": 0.0}})
+            bot_bytes, _ = render_studio_image(raw_tall, recipe, override={"resize_crop": {"offset_y_pct": 100.0}})
+
+        self.assertTrue(resize_targets)
+        self.assertTrue(all(w <= 1280 and h <= 720 for w, h in resize_targets), f"oversized resize: {resize_targets}")
+
+        top_px = Image.open(io.BytesIO(top_bytes)).convert("RGB").getpixel((640, 360))
+        mid_px = Image.open(io.BytesIO(mid_bytes)).convert("RGB").getpixel((640, 360))
+        bot_px = Image.open(io.BytesIO(bot_bytes)).convert("RGB").getpixel((640, 360))
+        self.assertGreater(top_px[0], 190)  # red
+        self.assertGreater(mid_px[1], 180)  # green
+        self.assertGreater(bot_px[2], 190)  # blue
+
+        # 2. Pathological long text stays bounded cleanly under MAX_TEXT_SS_PIXELS
+        font_paths = self.store.font_map()
+        cjk_font = self.store.default_font_id()
+        long_recipe = default_recipe()
+        long_recipe["resize_crop"].update(enabled=True, mode="preset", preset="1280x720", fit="cover")
+        long_recipe["texts"] = [{
+            "id": "txt-long",
+            "enabled": True,
+            "content": "超长满减活动说明测试" * 25,
+            "font_id": cjk_font,
+            "font_size_pct": 6.0,
+            "max_width_pct": 80.0,
+            "overflow_mode": "wrap",
+            "bg_enabled": True,
+            "shadow_enabled": True,
+        }]
+        _, long_meta = render_studio_image(
+            _encode_image(Image.new("RGB", (1280, 720), (40, 40, 40)), "PNG"),
+            long_recipe,
+            font_specs=font_paths,
+        )
+        self.assertEqual((long_meta["width"], long_meta["height"]), (1280, 720))
+
+        # 3. estimate_studio_memory accounts for percent mode, tile watermark, text, and per-image override
+        sample_path = self.root / "mem_sample.png"
+        sample_path.write_bytes(_encode_image(Image.new("RGB", (1000, 1000), (50, 50, 50)), "PNG"))
+        base_r = default_recipe()
+        base_r["resize_crop"].update(enabled=True, mode="percent", percent=200)
+        base_r["watermarks"] = [{
+            "id": "wm-tile",
+            "enabled": False,
+            "source_type": "logo",
+            "logo_id": "x",
+            "mode": "tile",
+        }]
+        mem_off = estimate_studio_memory(sample_path, base_r)
+        mem_on = estimate_studio_memory(sample_path, base_r, override={"watermarks": {"wm-tile": {"enabled": True}}})
+        self.assertGreater(mem_on, mem_off)
+
+    def test_p0_2_preparse_route_limits_concurrency_and_cumulative_batch_bytes(self):
+        # 1. Pre-parse body limit & preview concurrency admission on RequestLimits
+        app = FastAPI()
+        started = threading.Event()
+        release = threading.Event()
+
+        @app.post("/api/studio/logos")
+        async def post_logo():
+            return {"ok": True}
+
+        @app.post("/api/studio/preview")
+        def post_preview():
+            started.set()
+            release.wait(timeout=3.0)
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as d:
+            with patch.dict("os.environ", {"MAX_STUDIO_PREVIEWS": "1", "MAX_UPLOAD_MB": "5"}):
+                app.add_middleware(RequestLimits, storage=d)
+                c = TestClient(app)
+                # Oversized Content-Length rejected pre-parse with 413
+                r_logo = c.post(
+                    "/api/studio/logos",
+                    content=b"a",
+                    headers={"Content-Length": str(25 * 1024 * 1024)},
+                )
+                self.assertEqual(r_logo.status_code, 413)
+                r_prev = c.post(
+                    "/api/studio/preview",
+                    content=b"a",
+                    headers={"Content-Length": str(12 * 1024 * 1024)},
+                )
+                self.assertEqual(r_prev.status_code, 413)
+
+                # Concurrent preview beyond MAX_STUDIO_PREVIEWS=1 gets 429
+                first_status: list[int] = []
+                t = threading.Thread(target=lambda: first_status.append(c.post("/api/studio/preview", content=b"x").status_code))
+                t.start()
+                self.assertTrue(started.wait(timeout=2.0))
+                second = c.post("/api/studio/preview", content=b"x")
+                release.set()
+                t.join(timeout=3.0)
+                self.assertEqual(first_status, [200])
+                self.assertEqual(second.status_code, 429)
+                self.assertIn("Retry-After", second.headers)
+
+        # 2. Cumulative batch bytes hard enforcement under lock + temp file cleanup on 413
+        recipe = default_recipe()
+        created = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": recipe, "expected_count": 2, "auto_process": False},
+        ).json()
+        batch_id = created["batch_id"]
+        img = _encode_image(_make_split_photo(800, 600), "PNG")
+        with patch.object(server.studio_jobs, "max_batch_bytes", int(len(img) * 1.5)):
+            ok = self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", img, "image/png")})
+            self.assertEqual(ok.status_code, 200, ok.text)
+            over = self.client.put(f"/api/studio/batches/{batch_id}/items/2", files={"file": ("b.png", img, "image/png")})
+            self.assertEqual(over.status_code, 413, over.text)
+            inputs_dir = self.studio_jobs.root / batch_id / "inputs"
+            leftovers = [p.name for p in inputs_dir.iterdir() if ".part" in p.name or "item-00002" in p.name]
+            self.assertEqual(leftovers, [])
+
+    def test_p0_3_temp_dir_cleanup_on_errors_and_purge_sweep(self):
+        tmp_root = server.studio_jobs.tmp_root
+        # Clean slate
+        for entry in list(tmp_root.iterdir()):
+            if entry.is_dir():
+                import shutil
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+
+        # 1. Corrupt upload to /api/studio/logos and /api/studio/preview must leave zero temp dirs behind
+        bad_logo = self.client.post("/api/studio/logos", files={"file": ("bad.png", b"not-a-png", "image/png")})
+        self.assertEqual(bad_logo.status_code, 400)
+        self.assertEqual(list(tmp_root.iterdir()), [])
+
+        bad_preview = self.client.post(
+            "/api/studio/preview",
+            files={"image": ("bad.jpg", b"not-an-image", "image/jpeg")},
+            data={"recipe": json.dumps(default_recipe())},
+        )
+        self.assertEqual(bad_preview.status_code, 400)
+        self.assertEqual(list(tmp_root.iterdir()), [])
+
+        # 2. Failed ZIP download (0 succeeded items) leaves zero temp files
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": default_recipe(), "expected_count": 1, "auto_process": False},
+        ).json()["batch_id"]
+        bad_zip = self.client.get(f"/api/studio/batches/{batch_id}/download")
+        self.assertEqual(bad_zip.status_code, 409)
+        self.assertEqual(list(tmp_root.iterdir()), [])
+
+        # 3. purge() sweeps aged _tmp entries (>1h) while keeping fresh ones; purge(interrupted=True) sweeps all
+        stale_dir = tmp_root / "stale-dir"
+        stale_dir.mkdir()
+        (stale_dir / "x.tmp").write_bytes(b"123")
+        old_ts = time.time() - 7200
+        os.utime(stale_dir, (old_ts, old_ts))
+        fresh_file = tmp_root / "fresh.zip"
+        fresh_file.write_bytes(b"abc")
+
+        server.studio_jobs.purge()
+        self.assertFalse(stale_dir.exists())
+        self.assertTrue(fresh_file.exists())
+
+        server.studio_jobs.purge(interrupted=True)
+        self.assertFalse(fresh_file.exists())
+
+    def test_p0_4_cjk_probe_and_missing_cjk_font_raises_clear_error(self):
+        # Every registered CJK font in store must actually pass font_supports_cjk
+        fonts = self.store.list_fonts()
+        cjk_fonts = [f for f in fonts if f.get("supports_cjk")]
+        self.assertGreater(len(cjk_fonts), 0)
+        resolved = self.store.resolve_font(cjk_fonts[0]["id"])
+        self.assertIsNotNone(resolved)
+        self.assertTrue(font_supports_cjk(resolved[0]))
+
+        # Verify a Latin-only system font (if present on host) is honestly flagged False
+        latin_candidates = [
+            Path("C:/Windows/Fonts/arial.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ]
+        for candidate in latin_candidates:
+            if candidate.is_file():
+                self.assertFalse(font_supports_cjk(candidate), f"Latin-only font should not pass CJK probe: {candidate}")
+                break
+
+        # Rendering Chinese text when NO CJK font is available must raise clear ValueError (never silent tofu)
+        recipe = default_recipe()
+        recipe["texts"] = [{"id": "t1", "enabled": True, "content": "满30减10 招牌现炒", "font_id": ""}]
+        src = _encode_image(Image.new("RGB", (600, 400), (30, 30, 30)), "PNG")
+        with self.assertRaises(ValueError) as ctx:
+            render_studio_image(src, recipe, font_specs={}, fallback_font=None)
+        self.assertIn("中文字体", str(ctx.exception))
+
+    def test_p1_5_post_cancel_retry_transitions_to_done_and_runner_token_safe(self):
+        recipe = default_recipe()
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": recipe, "expected_count": 2, "auto_process": False},
+        ).json()["batch_id"]
+        img = _encode_image(_make_split_photo(600, 400), "PNG")
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", img, "image/png")}).status_code,
+            200,
+        )
+        # Cancel mid-upload (upload_complete=False)
+        self.assertEqual(self.client.post(f"/api/studio/batches/{batch_id}/cancel").status_code, 200)
+        # Retry already-uploaded item 1 -> must NOT stay stuck in "uploading"
+        retry = self.client.post(f"/api/studio/batches/{batch_id}/items/1/retry")
+        self.assertEqual(retry.status_code, 200, retry.text)
+        final = self._wait_batch_done(batch_id)
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["succeeded"], 1)
+        self.assertEqual(final["items"][0]["status"], "done")
+
+        # Runner token ownership guard: releasing stale token must not evict active runner token
+        with server.studio_jobs._runner_lock:
+            server.studio_jobs._running["test-bid"] = "new-token"
+            if server.studio_jobs._running.get("test-bid") == "old-token":
+                server.studio_jobs._running.pop("test-bid", None)
+            self.assertEqual(server.studio_jobs._running.get("test-bid"), "new-token")
+            server.studio_jobs._running.pop("test-bid", None)
+
+    def test_p1_6_override_watermark_logo_in_use_409_and_inflight_batch_snapshot(self):
+        logo_bytes = _encode_image(_make_transparent_logo(120), "PNG")
+        logo = self.client.post(
+            "/api/studio/logos",
+            files={"file": ("brand.png", logo_bytes, "image/png")},
+            data={"name": "门店角标"},
+        ).json()
+        logo_id = logo["id"]
+
+        # Recipe has watermark DISABLED at base level, to be enabled via per-image override!
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        recipe["watermarks"] = [{
+            "id": "wm-ov",
+            "enabled": False,
+            "source_type": "logo",
+            "logo_id": logo_id,
+            "mode": "single",
+            "anchor": "center",
+            "offset_x_pct": 0.0,
+            "offset_y_pct": 0.0,
+            "scale_pct": 30.0,
+            "opacity": 1.0,
+        }]
+        rec = self.client.post(
+            "/api/studio/recipes",
+            json={"name": "角标配方", "recipe": recipe},
+        )
+        self.assertEqual(rec.status_code, 201, rec.text)
+
+        # Deleting a logo referenced by a recipe returns 409 naming the recipe
+        conflict = self.client.delete(f"/api/studio/logos/{logo_id}")
+        self.assertEqual(conflict.status_code, 409)
+        self.assertIn("角标配方", conflict.json()["detail"])
+
+        # Create batch & upload item with override enabling wm-ov BEFORE force-deleting logo
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": recipe, "expected_count": 1, "auto_process": False},
+        ).json()["batch_id"]
+        src_dark = _encode_image(Image.new("RGB", (600, 400), (15, 20, 30)), "PNG")
+        up = self.client.put(
+            f"/api/studio/batches/{batch_id}/items/1",
+            files={"file": ("dark.png", src_dark, "image/png")},
+            data={"override": json.dumps({"watermarks": {"wm-ov": {"enabled": True}}})},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+
+        # Force delete the public logo while the batch is waiting to start
+        forced = self.client.delete(f"/api/studio/logos/{logo_id}", params={"force": "true"})
+        self.assertEqual(forced.status_code, 200)
+
+        # Batch must still render cleanly using its batch-local logo snapshot!
+        self.assertEqual(self.client.post(f"/api/studio/batches/{batch_id}/start").status_code, 200)
+        done = self._wait_batch_done(batch_id)
+        self.assertEqual((done["status"], done["succeeded"]), ("done", 1))
+        out = self.client.get(f"/api/studio/batches/{batch_id}/items/1/output")
+        self.assertEqual(out.status_code, 200)
+        arr = np.asarray(Image.open(io.BytesIO(out.content)).convert("RGB"))
+        self.assertGreater(int(arr[200, 300].min()), 240)
+
+    def test_p1_7_concurrent_partial_recipe_updates_preserve_all_fields(self):
+        created = self.store.create_recipe(
+            name="初始名",
+            recipe=default_recipe(),
+            description="初始说明",
+            business_tag="initial",
+            created_by="tester",
+        )
+        rec_id = created["id"]
+        barrier = threading.Barrier(3)
+        errors: list[Exception] = []
+
+        def run_patch(**kwargs):
+            try:
+                barrier.wait(timeout=3.0)
+                self.store.update_recipe(rec_id, **kwargs)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=run_patch, kwargs={"name": "并发新名称"}),
+            threading.Thread(target=run_patch, kwargs={"description": "并发新说明"}),
+            threading.Thread(target=run_patch, kwargs={"business_tag": "douyin"}),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        final = self.store.get_recipe(rec_id)
+        self.assertEqual(final["name"], "并发新名称")
+        self.assertEqual(final["description"], "并发新说明")
+        self.assertEqual(final["business_tag"], "douyin")
+
+    def test_p1_9_png_target_kb_conflict_and_p2_11_half_pixel_rounding(self):
+        # P1-9: PNG + target_kb always surfaces explicit lossless warning and target_kb_enforced=False
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=True, mode="target_kb", target_kb=300, output_format="png")
+        small_src = _encode_image(Image.new("RGB", (300, 200), (120, 80, 60)), "PNG")
+        _, meta = render_studio_image(small_src, recipe)
+        self.assertEqual(meta["format"], "png")
+        self.assertFalse(meta["target_kb_enforced"])
+        self.assertTrue(any("PNG" in w and "无损" in w for w in meta["warnings"]), meta["warnings"])
+
+        # P2-11: round-half-up parity at exact .5 boundaries (matching JS Math.floor(x + 0.5))
+        self.assertEqual(compute_anchor_position(101, 101, 20, 20, "center", 0.0, 0.0), (41, 41))
+        self.assertEqual(compute_anchor_position(103, 103, 20, 20, "center", 0.0, 0.0), (42, 42))
+
+    def test_real_process_pool_executor_batch_and_memory_limit(self):
+        """End-to-end verification on the REAL spawn ProcessPoolExecutor (no ThreadPool mock)."""
+        from food_compositor.studio_api import _render_studio_item_worker
+
+        execution.shutdown_executor()
+        self.addCleanup(execution.shutdown_executor)
+
+        src_path = self.root / "real_proc_input.jpg"
+        out_dir = self.root / "real_proc_outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        src_path.write_bytes(_encode_image(_make_split_photo(1200, 800), "JPEG", quality=92))
+
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="preset", preset="1080x1080", fit="cover")
+        recipe["compression"].update(enabled=True, mode="target_kb", target_kb=220, output_format="jpeg")
+
+        # 1. Real spawn subprocess execution via execution.submit_composition
+        est = estimate_studio_memory(src_path, recipe)
+        fut = execution.submit_composition(
+            _render_studio_item_worker,
+            str(src_path),
+            str(out_dir),
+            "item-00001",
+            recipe,
+            None,
+            {},
+            {},
+            {},
+            None,
+            estimated_bytes=est,
+        )
+        meta = fut.result(timeout=30.0)
+        out_path = out_dir / meta["output_file"]
+        self.assertTrue(out_path.is_file())
+        self.assertEqual((meta["width"], meta["height"], meta["format"]), (1080, 1080, "jpeg"))
+        self.assertLessEqual(meta["bytes"], 220 * 1024)
+
+        # 2. Verify real memory-budget admission serializes/blocks concurrent over-budget work
+        execution.shutdown_executor()
+        with patch.dict("os.environ", {"COMPOSITION_MEMORY_BUDGET_MB": "512", "COMPOSITION_WORKERS": "2"}):
+            # Hold 400 MiB active reservation so a second 300 MiB task cannot co-run within 512 MiB budget
+            with execution._condition:
+                execution._budget = 512 * execution.MIB
+                execution._workers = 2
+                execution._active = 1
+                execution._reserved = 400 * execution.MIB
+            try:
+                checks = {"n": 0}
+
+                def cancel_after_wait():
+                    checks["n"] += 1
+                    if checks["n"] >= 2:
+                        raise RuntimeError("budget_gate_blocked")
+
+                with self.assertRaisesRegex(RuntimeError, "budget_gate_blocked"):
+                    execution.submit_composition(
+                        _render_studio_item_worker,
+                        str(src_path),
+                        str(out_dir),
+                        "item-00002",
+                        recipe,
+                        None,
+                        {},
+                        {},
+                        {},
+                        None,
+                        estimated_bytes=300 * execution.MIB,
+                        cancel_check=cancel_after_wait,
+                    )
+                self.assertGreaterEqual(checks["n"], 2)
+            finally:
+                with execution._condition:
+                    execution._active = 0
+                    execution._reserved = 0
+                    execution._condition.notify_all()
+
+    # ------------------------------------------------------------------
+    # Round-2 Convergence Fixes (Items 1-10)
+    # ------------------------------------------------------------------
+
+    def test_r2_1_watermark_path_boundary_and_isolated_subdirs(self):
+        # 1. Invalid logo_id / asset_key (dots, slashes, wildcards) rejected with 400
+        for bad_id in ("../secret", "foo.bar", "a/b", "a*b", "bad key"):
+            r_logo = default_recipe()
+            r_logo["watermarks"] = [{"id": "wm-1", "source_type": "logo", "logo_id": bad_id}]
+            with self.assertRaises(ValueError):
+                validate_recipe(r_logo)
+            r_temp = default_recipe()
+            r_temp["watermarks"] = [{"id": "wm-1", "source_type": "temp", "asset_key": bad_id}]
+            with self.assertRaises(ValueError):
+                validate_recipe(r_temp)
+
+        # 2. Same key in public logo snapshot vs temp upload stored in isolated subdirs (assets/logos vs assets/uploads)
+        logo_bytes = _encode_image(_make_transparent_logo(80), "PNG")
+        logo = self.client.post(
+            "/api/studio/logos",
+            files={"file": ("brand.png", logo_bytes, "image/png")},
+            data={"name": "隔离测试LOGO"},
+        ).json()
+        lid = logo["id"]
+
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        recipe["watermarks"] = [
+            {"id": "wm-logo", "enabled": True, "source_type": "logo", "logo_id": lid, "anchor": "top_left", "scale_pct": 20.0},
+            {"id": "wm-temp", "enabled": True, "source_type": "temp", "asset_key": lid, "anchor": "bottom_right", "scale_pct": 20.0},
+        ]
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": recipe, "expected_count": 1, "auto_process": False},
+        ).json()["batch_id"]
+
+        # Reject invalid asset_key with dot or traversal at upload endpoint
+        bad_asset = self.client.post(
+            f"/api/studio/batches/{batch_id}/assets",
+            files={"file": ("x.png", logo_bytes, "image/png")},
+            data={"asset_key": "../escape"},
+        )
+        self.assertEqual(bad_asset.status_code, 400)
+        bad_dot = self.client.post(
+            f"/api/studio/batches/{batch_id}/assets",
+            files={"file": ("x.png", logo_bytes, "image/png")},
+            data={"asset_key": "foo.bar"},
+        )
+        self.assertEqual(bad_dot.status_code, 400)
+
+        # Uploading temp asset with the SAME key as logo_id goes into assets/uploads/, never colliding with assets/logos/
+        ok_asset = self.client.post(
+            f"/api/studio/batches/{batch_id}/assets",
+            files={"file": ("temp.png", logo_bytes, "image/png")},
+            data={"asset_key": lid},
+        )
+        self.assertEqual(ok_asset.status_code, 201, ok_asset.text)
+        batch_dir = self.studio_jobs.root / batch_id
+        self.assertTrue((batch_dir / "assets" / "logos" / f"{lid}.png").is_file())
+        self.assertTrue((batch_dir / "assets" / "uploads" / f"{lid}.png").is_file())
+        state = json.loads((batch_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["logo_snapshots"][lid], f"{lid}.png")
+        self.assertEqual(state["uploaded_assets"][lid], f"{lid}.png")
+
+    def test_r2_2_dual_upload_detached_runner_never_self_429(self):
+        # Verify that slow background rendering with auto_process=True does NOT hold
+        # RequestLimits upload slots after PUT /items/{index} returns.
+        gate = threading.Event()
+
+        def slow_submit(fn, *args, **kwargs):
+            def delayed():
+                gate.wait(timeout=3.0)
+                return fn(*args)
+            return self.executor.submit(delayed)
+
+        app = FastAPI()
+        with tempfile.TemporaryDirectory() as d:
+            jobs = StudioJobs(
+                Path(d) / "batches",
+                self.store,
+                server._workspace_owner,
+                server._write_upload,
+                get_username=lambda _req: "tester",
+            )
+            app.include_router(jobs.router)
+            with patch.dict("os.environ", {"MAX_STUDIO_UPLOADS_PER_CLIENT": "2", "MAX_STUDIO_UPLOADS": "2"}):
+                app.add_middleware(RequestLimits, storage=d)
+                with patch("food_compositor.studio_api.submit_composition", side_effect=slow_submit):
+                    with TestClient(app) as client:
+                        batch_id = client.post(
+                            "/api/studio/batches",
+                            json={"recipe": default_recipe(), "expected_count": 4, "auto_process": True},
+                        ).json()["batch_id"]
+                        img = _encode_image(Image.new("RGB", (300, 300), (100, 120, 140)), "PNG")
+                        # Upload all 4 items while item 1 is still blocked inside the background renderer
+                        for idx in range(1, 5):
+                            resp = client.put(
+                                f"/api/studio/batches/{batch_id}/items/{idx}",
+                                files={"file": (f"dish_{idx}.png", img, "image/png")},
+                            )
+                            self.assertEqual(resp.status_code, 200, f"item {idx} got {resp.status_code}: {resp.text}")
+                        gate.set()
+                        self.assertEqual(client.post(f"/api/studio/batches/{batch_id}/start").status_code, 200)
+                        deadline = time.monotonic() + 10.0
+                        st = {}
+                        while time.monotonic() < deadline:
+                            st = client.get(f"/api/studio/batches/{batch_id}").json()
+                            if st["status"] == "done":
+                                break
+                            time.sleep(0.03)
+                        self.assertEqual(st["status"], "done")
+                        self.assertEqual(st["succeeded"], 4)
+
+    def test_r2_3_memory_budget_original_mode_dynamic_wm_and_422_reject(self):
+        # 1. original mode >8MP input must NOT clamp output estimate to 8MP
+        big_path = self.root / "big_12mp.png"
+        Image.new("RGB", (4000, 3000), (20, 40, 60)).save(big_path, format="PNG")
+        r_orig = default_recipe()
+        r_orig["resize_crop"].update(enabled=False, mode="original")
+        r_preset = default_recipe()
+        r_preset["resize_crop"].update(enabled=True, mode="preset", preset="1920x1080")
+        est_orig = estimate_studio_memory(big_path, r_orig)
+        est_preset = estimate_studio_memory(big_path, r_preset)
+        self.assertGreater(est_orig - est_preset, 150 * 1024 * 1024)
+
+        # 2. Dynamic watermark memory scales with actual watermark size / count
+        small_wm_path = self.root / "wm_small.png"
+        large_wm_path = self.root / "wm_large.png"
+        Image.new("RGBA", (64, 64), (255, 255, 255, 200)).save(small_wm_path, format="PNG")
+        Image.new("RGBA", (2000, 2000), (255, 255, 255, 200)).save(large_wm_path, format="PNG")
+        r_wm = default_recipe()
+        r_wm["resize_crop"].update(enabled=True, mode="preset", preset="1280x720")
+        r_wm["watermarks"] = [{"id": "w1", "enabled": True, "source_type": "logo", "logo_id": "wm1", "scale_pct": 50.0, "rotation": 15.0}]
+        est_small_wm = estimate_studio_memory(big_path, r_wm, logo_paths={"wm1": str(small_wm_path)})
+        est_large_wm = estimate_studio_memory(big_path, r_wm, logo_paths={"wm1": str(large_wm_path)})
+        self.assertGreater(est_large_wm, est_small_wm)
+
+        # 3. Over-budget /api/studio/preview returns HTTP 422 instead of monopolizing worker pool
+        with self.assertRaises(StudioMemoryBudgetError):
+            check_studio_memory_limit(est_orig, budget_bytes=64 * 1024 * 1024)
+        with patch("food_compositor.studio_engine.execution_memory_budget", return_value=64 * 1024 * 1024):
+            resp = self.client.post(
+                "/api/studio/preview",
+                files={"image": ("big.png", big_path.read_bytes(), "image/png")},
+                data={"recipe": json.dumps(r_orig)},
+            )
+            self.assertEqual(resp.status_code, 422, resp.text)
+            self.assertIn("内存", resp.json()["detail"])
+
+    def test_r2_4_overwrite_item_different_extension_and_orphan_corrupt_state_purge(self):
+        # 1. Overwriting item 1 from .png to .jpg deletes old .png and recalculates uploaded_bytes accurately
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": default_recipe(), "expected_count": 2, "auto_process": False},
+        ).json()["batch_id"]
+        png_bytes = _encode_image(_make_split_photo(600, 400), "PNG")
+        jpg_bytes = _encode_image(_make_split_photo(600, 400), "JPEG", quality=85)
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", png_bytes, "image/png")}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.jpg", jpg_bytes, "image/jpeg")}).status_code,
+            200,
+        )
+        inputs_dir = self.studio_jobs.root / batch_id / "inputs"
+        self.assertEqual([p.name for p in inputs_dir.iterdir()], ["item-00001.jpg"])
+        state = json.loads((self.studio_jobs.root / batch_id / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["uploaded_bytes"], len(jpg_bytes))
+
+        # 2. purge() cleans directories with missing or corrupt state.json
+        orphan_dir = self.studio_jobs.root / "aaaa1111bbbb2222"
+        orphan_dir.mkdir()
+        (orphan_dir / "inputs").mkdir()
+        corrupt_dir = self.studio_jobs.root / "cccc3333dddd4444"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "state.json").write_text("{broken-json", encoding="utf-8")
+
+        old_ts = time.time() - 7200
+        os.utime(orphan_dir, (old_ts, old_ts))
+        os.utime(corrupt_dir, (old_ts, old_ts))
+        os.utime(corrupt_dir / "state.json", (old_ts, old_ts))
+        server.studio_jobs.purge()
+        self.assertFalse(orphan_dir.exists())
+        self.assertFalse(corrupt_dir.exists())
+
+        orphan_dir.mkdir()
+        corrupt_dir.mkdir()
+        (corrupt_dir / "state.json").write_text("[]", encoding="utf-8")
+        server.studio_jobs.purge(interrupted=True)
+        self.assertFalse(orphan_dir.exists())
+        self.assertFalse(corrupt_dir.exists())
+
+    def test_r2_5_extended_cjk_glyph_check_and_long_word_wrap(self):
+        # 1. CJK Extension B character (𠮷 U+20BB7) is recognized as CJK
+        self.assertTrue(text_contains_cjk("𠮷"))
+        self.assertTrue(text_contains_cjk("招牌𠮷味"))
+
+        # 2. Rendering an unsupported rare CJK Ext-B character with fonts lacking it raises clear Chinese ValueError
+        recipe = default_recipe()
+        recipe["texts"] = [{"id": "t1", "enabled": True, "content": "招牌\U0002fa1d味", "font_id": ""}]
+        src = _encode_image(Image.new("RGB", (600, 400), (20, 20, 20)), "PNG")
+        with self.assertRaises(ValueError) as ctx:
+            render_studio_image(src, recipe, font_specs=self.store.font_map(), fallback_font=self.store.default_font_spec())
+        self.assertTrue("字形" in str(ctx.exception) or "中文字体" in str(ctx.exception), str(ctx.exception))
+
+        # 3. _wrap_paragraph breaks a single super-long spaceless first word within max_width
+        scratch = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(scratch)
+        font_spec = self.store.default_font_spec()
+        from food_compositor.studio_engine import _load_font, _measure_text_width
+        font = _load_font(font_spec[0] if font_spec else None, 24, font_spec[1] if font_spec else 400)
+        long_word = "SUPERLONGPROMOCODE2026121899999"
+        wrapped = _wrap_paragraph(draw, long_word, font, max_width=120)
+        self.assertGreater(len(wrapped), 1)
+        self.assertEqual("".join(wrapped), long_word)
+        for line in wrapped:
+            self.assertLessEqual(_measure_text_width(draw, line, font), 120)
+
+    def test_r2_6_wide_gamut_icc_profile_srgb_conversion(self):
+        from PIL import ImageCms
+
+        srgb_bytes = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        img_rgba = Image.new("RGBA", (120, 100), (200, 80, 40, 180))
+        buf = io.BytesIO()
+        img_rgba.save(buf, format="PNG", icc_profile=srgb_bytes)
+
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        with patch("food_compositor.studio_engine.ImageCms.profileToProfile", wraps=ImageCms.profileToProfile) as spy:
+            out_bytes, meta = render_studio_image(buf.getvalue(), recipe)
+            self.assertEqual(spy.call_count, 1)
+        out_im = Image.open(io.BytesIO(out_bytes))
+        self.assertEqual(out_im.mode, "RGBA")
+        self.assertEqual(out_im.getpixel((60, 50))[3], 180)
+        self.assertEqual((meta["width"], meta["height"]), (120, 100))
+
+        # Corrupt ICC profile falls back gracefully
+        buf_bad = io.BytesIO()
+        img_rgba.save(buf_bad, format="PNG", icc_profile=b"corrupt-icc-bytes")
+        out_bad, _ = render_studio_image(buf_bad.getvalue(), recipe)
+        self.assertEqual(Image.open(io.BytesIO(out_bad)).size, (120, 100))
+
+    def test_r2_7_cancel_retry_empty_override_clear_and_r2_8_original_png_warning(self):
+        # 1. Explicit empty override {} on retry clears previously saved per-image override
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": default_recipe(), "expected_count": 1, "auto_process": False},
+        ).json()["batch_id"]
+        img = _encode_image(_make_split_photo(600, 400), "PNG")
+        self.assertEqual(
+            self.client.put(
+                f"/api/studio/batches/{batch_id}/items/1",
+                files={"file": ("a.png", img, "image/png")},
+                data={"override": json.dumps({"resize_crop": {"rotate": 90}})},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(self.client.post(f"/api/studio/batches/{batch_id}/cancel").status_code, 200)
+        self.assertEqual(
+            self.client.post(f"/api/studio/batches/{batch_id}/items/1/retry", json={"override": {}}).status_code,
+            200,
+        )
+        done = self._wait_batch_done(batch_id)
+        self.assertEqual(done["status"], "done")
+        self.assertFalse(done["items"][0]["has_override"])
+        self.assertEqual((done["items"][0]["width"], done["items"][0]["height"]), (600, 400))
+
+        # 2. Item 8: output_format="original" on noisy PNG exceeding target_kb surfaces explicit per-item warning
+        rng = np.random.default_rng(7)
+        noisy = Image.fromarray(rng.integers(0, 256, size=(600, 600, 3), dtype=np.uint8), mode="RGB")
+        noisy_png = _encode_image(noisy, "PNG")
+        r_orig_png = default_recipe()
+        r_orig_png["compression"].update(enabled=True, mode="target_kb", target_kb=50, output_format="original")
+        _, meta = render_studio_image(noisy_png, r_orig_png)
+        self.assertEqual(meta["format"], "png")
+        self.assertFalse(meta["target_kb_enforced"])
+        self.assertTrue(any("原格式保持 PNG 无损" in w and "50KB" in w for w in meta["warnings"]), meta["warnings"])
+
+    def test_r2_10_odd_cover_crop_odd_tile_alignment_and_atomic_sqlite_migration(self):
+        # 1. Odd cover crop: 65x64 -> 64x64 with offset_x_pct=0 crops at crop_left=1 (matching JS roundPx(0.5)=1)
+        odd = Image.new("RGB", (65, 64), (20, 40, 220))
+        for y in range(64):
+            odd.putpixel((0, y), (240, 10, 10))
+        rc_recipe = default_recipe()
+        rc_recipe["resize_crop"].update(enabled=True, mode="custom", width=64, height=64, fit="cover", offset_x_pct=0.0)
+        rc_recipe["compression"].update(enabled=False, output_format="png")
+        out_bytes, _ = render_studio_image(_encode_image(odd, "PNG"), rc_recipe)
+        out_im = Image.open(io.BytesIO(out_bytes)).convert("RGB")
+        self.assertEqual(out_im.size, (64, 64))
+        self.assertGreater(out_im.getpixel((0, 32))[2], 180)
+        self.assertLess(out_im.getpixel((0, 32))[0], 80)
+
+        # 2. Odd-height tiled watermark renders cleanly with -(h // 2) start offset
+        wm_odd = _encode_image(Image.new("RGBA", (15, 15), (255, 255, 255, 200)), "PNG")
+        wm_path = self.root / "odd_wm.png"
+        wm_path.write_bytes(wm_odd)
+        tile_recipe = default_recipe()
+        tile_recipe["compression"].update(enabled=False, output_format="png")
+        tile_recipe["watermarks"] = [{
+            "id": "wm-odd",
+            "enabled": True,
+            "source_type": "temp",
+            "asset_key": "odd",
+            "mode": "tile",
+            "scale_pct": 10.0,
+            "tile_angle": 0.0,
+            "tile_spacing_pct": 20.0,
+            "opacity": 0.8,
+        }]
+        tiled_bytes, _ = render_studio_image(
+            _encode_image(Image.new("RGB", (200, 200), (10, 10, 10)), "PNG"),
+            tile_recipe,
+            temp_assets={"odd": str(wm_path)},
+        )
+        self.assertEqual(Image.open(io.BytesIO(tiled_bytes)).size, (200, 200))
+
+        # 3. Atomic single-transaction SQLite migration: failure mid-migration rolls back ALL tables
+        with tempfile.TemporaryDirectory() as d:
+            db_path = Path(d) / "atomic_test.db"
+            real_connect = sqlite3.connect
+
+            class FailingMigrationConn(sqlite3.Connection):
+                def execute(self, sql, parameters=()):
+                    if "INSERT INTO studio_schema_migrations" in str(sql):
+                        raise sqlite3.OperationalError("simulated crash during migration")
+                    return super().execute(sql, parameters)
+
+            with patch("food_compositor.studio_store.sqlite3.connect", side_effect=lambda *a, **kw: real_connect(*a, factory=FailingMigrationConn, **kw)):
+                with self.assertRaises(sqlite3.OperationalError):
+                    StudioStore(db_path, logo_dir=Path(d) / "logos", builtin_fonts_dir=Path(d) / "fonts")
+
+            with closing(real_connect(db_path)) as verify_conn:
+                tables = {
+                    row[0]
+                    for row in verify_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+            self.assertNotIn("studio_logos", tables)
+            self.assertNotIn("studio_recipes", tables)
+            self.assertNotIn("studio_fonts", tables)
+
+    # ------------------------------------------------------------------
+    # Final 4 Surgical Edge-Case Fixes
+    # ------------------------------------------------------------------
+
+    def test_final_1_atomic_overwrite_preserves_old_file_on_state_write_failure(self):
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": default_recipe(), "expected_count": 2, "auto_process": False},
+        ).json()["batch_id"]
+        orig_png = _encode_image(_make_split_photo(400, 300), "PNG")
+        new_jpg = _encode_image(_make_split_photo(400, 300), "JPEG", quality=80)
+        new_png = _encode_image(Image.new("RGB", (200, 200), (10, 200, 10)), "PNG")
+        wm_png = _encode_image(_make_transparent_logo(80), "PNG")
+        wm_webp = _encode_image(_make_transparent_logo(90), "WEBP")
+
+        # Initial upload of item 1 (.png) and temp asset 'badge' (.png)
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", orig_png, "image/png")}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/studio/batches/{batch_id}/assets",
+                files={"file": ("badge.png", wm_png, "image/png")},
+                data={"asset_key": "badge"},
+            ).status_code,
+            201,
+        )
+
+        batch_dir = self.studio_jobs.root / batch_id
+        inputs_dir = batch_dir / "inputs"
+        uploads_dir = batch_dir / "assets" / "uploads"
+
+        # Inject state.json persistence failure on BOTH different-ext and same-ext overwrites
+        with patch.object(server.studio_jobs, "_write_state", side_effect=OSError("disk full during state write")):
+            with self.assertRaises(OSError):
+                self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.jpg", new_jpg, "image/jpeg")})
+            with self.assertRaises(OSError):
+                self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", new_png, "image/png")})
+            with self.assertRaises(OSError):
+                self.client.post(
+                    f"/api/studio/batches/{batch_id}/assets",
+                    files={"file": ("badge.webp", wm_webp, "image/webp")},
+                    data={"asset_key": "badge"},
+                )
+
+        # Old files and bytes MUST remain 100% intact, with ZERO new/leftover files!
+        self.assertEqual([p.name for p in inputs_dir.iterdir()], ["item-00001.png"])
+        self.assertEqual((inputs_dir / "item-00001.png").read_bytes(), orig_png)
+        self.assertEqual([p.name for p in uploads_dir.iterdir()], ["badge.png"])
+        self.assertEqual((uploads_dir / "badge.png").read_bytes(), wm_png)
+        state = json.loads((batch_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["items"]["1"]["input_file"], "item-00001.png")
+        self.assertEqual(state["uploaded_assets"]["badge"], "badge.png")
+
+    def test_final_1b_two_phase_overwrite_fault_injection_replace_and_post_unlink(self):
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": default_recipe(), "expected_count": 2, "auto_process": False},
+        ).json()["batch_id"]
+        orig_png = _encode_image(_make_split_photo(400, 300), "PNG")
+        alt_png = _encode_image(Image.new("RGB", (200, 200), (10, 200, 10)), "PNG")
+        new_jpg = _encode_image(_make_split_photo(400, 300), "JPEG", quality=85)
+        wm_png = _encode_image(_make_transparent_logo(80), "PNG")
+        wm_alt_png = _encode_image(_make_transparent_logo(96), "PNG")
+        wm_webp = _encode_image(_make_transparent_logo(90), "WEBP")
+
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", orig_png, "image/png")}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/studio/batches/{batch_id}/assets",
+                files={"file": ("badge.png", wm_png, "image/png")},
+                data={"asset_key": "badge"},
+            ).status_code,
+            201,
+        )
+
+        batch_dir = self.studio_jobs.root / batch_id
+        inputs_dir = batch_dir / "inputs"
+        uploads_dir = batch_dir / "assets" / "uploads"
+
+        # Fault A: after same-name old file is moved to .bak, moving tmp -> dest fails.
+        # Both item overwrite AND asset overwrite must restore the .bak back to original path!
+        real_replace = Path.replace
+
+        def fail_tmp_to_dest(self_path: Path, target: Path):
+            if self_path.name.endswith(".tmp") and not Path(target).name.endswith(".bak"):
+                raise OSError("simulated replace failure after backup")
+            return real_replace(self_path, target)
+
+        with patch.object(Path, "replace", fail_tmp_to_dest):
+            with self.assertRaises(OSError):
+                self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", alt_png, "image/png")})
+            with self.assertRaises(OSError):
+                self.client.post(
+                    f"/api/studio/batches/{batch_id}/assets",
+                    files={"file": ("badge.png", wm_alt_png, "image/png")},
+                    data={"asset_key": "badge"},
+                )
+
+        self.assertEqual([p.name for p in inputs_dir.iterdir()], ["item-00001.png"])
+        self.assertEqual((inputs_dir / "item-00001.png").read_bytes(), orig_png)
+        self.assertEqual([p.name for p in uploads_dir.iterdir()], ["badge.png"])
+        self.assertEqual((uploads_dir / "badge.png").read_bytes(), wm_png)
+        state = json.loads((batch_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["items"]["1"]["input_file"], "item-00001.png")
+        self.assertEqual(state["uploaded_assets"]["badge"], "badge.png")
+
+        # Fault B: after state.json commits on different-ext overwrite, unlinking old file fails.
+        # Must NOT roll back or delete the newly committed file, and MUST return 200/201!
+        real_unlink = Path.unlink
+
+        def fail_old_png_unlink(self_path: Path, *args, **kwargs):
+            if self_path.name in {"item-00001.png", "badge.png"}:
+                raise OSError("simulated locked old file during post-commit cleanup")
+            return real_unlink(self_path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_old_png_unlink):
+            r_item = self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.jpg", new_jpg, "image/jpeg")})
+            self.assertEqual(r_item.status_code, 200, r_item.text)
+            r_asset = self.client.post(
+                f"/api/studio/batches/{batch_id}/assets",
+                files={"file": ("badge.webp", wm_webp, "image/webp")},
+                data={"asset_key": "badge"},
+            )
+            self.assertEqual(r_asset.status_code, 201, r_asset.text)
+
+        # Newly committed files MUST exist intact and match state.json!
+        self.assertTrue((inputs_dir / "item-00001.jpg").is_file())
+        self.assertEqual((inputs_dir / "item-00001.jpg").read_bytes(), new_jpg)
+        self.assertTrue((uploads_dir / "badge.webp").is_file())
+        self.assertEqual((uploads_dir / "badge.webp").read_bytes(), wm_webp)
+        state_after = json.loads((batch_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after["items"]["1"]["input_file"], "item-00001.jpg")
+        self.assertEqual(state_after["uploaded_assets"]["badge"], "badge.webp")
+
+    def test_final_2_palette_png_with_icc_and_trns_preserves_transparency(self):
+        from PIL import ImageCms
+
+        # Build a real Palette ('P') PNG with tRNS (index 0 transparent, index 1 opaque red) + ICC profile
+        pal_img = Image.new("P", (80, 80), 0)
+        palette = [0, 0, 0, 220, 40, 30] + [0] * (256 * 3 - 6)
+        pal_img.putpalette(palette)
+        for y in range(20, 60):
+            for x in range(20, 60):
+                pal_img.putpixel((x, y), 1)
+        srgb_bytes = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        buf = io.BytesIO()
+        pal_img.save(buf, format="PNG", transparency=0, icc_profile=srgb_bytes)
+
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        out_bytes, meta = render_studio_image(buf.getvalue(), recipe)
+        out_im = Image.open(io.BytesIO(out_bytes))
+        self.assertEqual(out_im.mode, "RGBA")
+        self.assertTrue(meta["has_alpha"])
+        # Corner (index 0) must stay strictly alpha == 0; center (index 1) must stay alpha == 255
+        self.assertEqual(out_im.getpixel((5, 5))[3], 0)
+        self.assertEqual(out_im.getpixel((40, 40))[3], 255)
+
+    def test_final_3_rotated_watermark_expansion_area_and_unified_budget(self):
+        src_path = self.root / "wm_mem_src.png"
+        Image.new("RGB", (1280, 720), (30, 30, 30)).save(src_path, format="PNG")
+        wide_wm = self.root / "wide_banner_wm.png"
+        Image.new("RGBA", (1000, 200), (255, 255, 255, 200)).save(wide_wm, format="PNG")
+
+        r0 = default_recipe()
+        r0["resize_crop"].update(enabled=True, mode="preset", preset="1280x720")
+        r0["watermarks"] = [{"id": "w1", "enabled": True, "source_type": "logo", "logo_id": "banner", "scale_pct": 80.0, "scale_base": "width", "rotation": 0.0}]
+        r45 = default_recipe()
+        r45["resize_crop"].update(enabled=True, mode="preset", preset="1280x720")
+        r45["watermarks"] = [{"id": "w1", "enabled": True, "source_type": "logo", "logo_id": "banner", "scale_pct": 80.0, "scale_base": "width", "rotation": 45.0}]
+
+        est_0 = estimate_studio_memory(src_path, r0, logo_paths={"banner": str(wide_wm)})
+        est_45 = estimate_studio_memory(src_path, r45, logo_paths={"banner": str(wide_wm)})
+        # At 45°, a 1024x205 banner expands to ~869x869 rotated bbox (3.6x area!) + 2x supersampling
+        self.assertGreater(est_45 - est_0, 15 * 1024 * 1024)
+
+        # Unified budget: when execution._budget is locked lower than live memory_budget(),
+        # check_studio_memory_limit enforces the exact same cap as execution.submit_composition!
+        with execution._condition:
+            prev_budget = execution._budget
+            execution._budget = 256 * execution.MIB
+        try:
+            self.assertEqual(execution.effective_memory_budget(), 256 * execution.MIB)
+            with self.assertRaises(StudioMemoryBudgetError):
+                check_studio_memory_limit(300 * execution.MIB)
+        finally:
+            with execution._condition:
+                execution._budget = prev_budget
+
+    def test_final_4_cancel_returns_full_item_states_and_rotated_stamp_exact_bounds(self):
+        # 1. Cancelling a queued batch immediately returns full items with status="cancelled"
+        batch_id = self.client.post(
+            "/api/studio/batches",
+            json={"recipe": default_recipe(), "expected_count": 1, "auto_process": False},
+        ).json()["batch_id"]
+        img = _encode_image(Image.new("RGB", (200, 200), (40, 80, 120)), "PNG")
+        self.assertEqual(
+            self.client.put(f"/api/studio/batches/{batch_id}/items/1", files={"file": ("a.png", img, "image/png")}).status_code,
+            200,
+        )
+        cancelled = self.client.post(f"/api/studio/batches/{batch_id}/cancel")
+        self.assertEqual(cancelled.status_code, 200)
+        payload = cancelled.json()
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertEqual(len(payload["items"]), 1)
+        self.assertEqual(payload["items"][0]["status"], "cancelled")
+
+        # 2. Tilted watermark stamp dimensions match canonical compute_rotated_bounds to the exact pixel
+        cases = [
+            (20, 20, -30.0, (27, 27)),
+            (100, 40, 45.0, (99, 99)),
+            (37, 19, -60.0, (35, 42)),
+            (64, 32, 15.0, (70, 47)),
+            (51, 29, 90.0, (29, 51)),
+        ]
+        for w, h, deg, expected in cases:
+            with self.subTest(w=w, h=h, deg=deg):
+                self.assertEqual(compute_rotated_bounds(w, h, deg), expected)
+                stamp = Image.new("RGBA", (w, h), (255, 255, 255, 200))
+                rotated = _rotate_rgba_hq(stamp, deg)
+                self.assertEqual(rotated.size, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

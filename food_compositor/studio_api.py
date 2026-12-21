@@ -1,0 +1,1673 @@
+"""Template Studio REST API & streaming batch orchestration.
+
+Mounted into ``server.py`` under ``/api/studio``. Reuses the shared bounded
+``ProcessPoolExecutor`` (``execution.py``), disk space guard (``storage_guard.py``),
+cooperative cancellation (``cancellation.py``), and foreground activity signal
+(``activity.py``) so 2-core / 3.5GB hosts stay safe under load.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import tempfile
+import time
+import uuid
+import zipfile
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Lock
+from typing import Annotated, Any, Callable, Optional
+from urllib.parse import quote, unquote
+
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from PIL import Image, UnidentifiedImageError
+from starlette.concurrency import run_in_threadpool
+
+from .activity import foreground_work
+from .cancellation import CompositionCancelled, cancellation_scope
+from .execution import submit_composition, worker_count
+from .storage_guard import StorageFull, ensure_space
+from .studio_engine import (
+    MAX_STUDIO_INPUT_PIXELS,
+    StudioMemoryBudgetError,
+    check_studio_memory_limit,
+    estimate_studio_memory,
+    merge_recipe_override,
+    render_studio_image,
+    validate_override,
+    validate_recipe,
+)
+from .studio_store import LogoInUseError, StudioStore
+
+LOGGER = logging.getLogger(__name__)
+
+_BATCH_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_ASSET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
+_FINISHED_STATUSES = {"done", "failed", "cancelled"}
+_MAX_LOGO_BYTES = 20 * 1024 * 1024
+_MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+_DEFAULT_RETENTION_HOURS = int(os.environ.get("STUDIO_BATCH_RETENTION_HOURS", "24"))
+
+
+def _safe_child_path(allowed_dir: Path, filename: str) -> Path:
+    """Resolve ``filename`` inside ``allowed_dir`` and strictly reject path escape."""
+    clean = Path(filename or "").name
+    if not clean or clean in {".", ".."} or clean != filename:
+        raise HTTPException(status_code=400, detail="非法文件路径")
+    allowed_resolved = allowed_dir.resolve()
+    target = (allowed_resolved / clean).resolve()
+    if not target.is_relative_to(allowed_resolved) or target == allowed_resolved:
+        raise HTTPException(status_code=400, detail="非法文件路径")
+    return target
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _repair_utf8(value: str | None) -> str | None:
+    if not value:
+        return value
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return value
+
+
+def _sanitize_stem(filename: str | None, fallback: str = "image") -> str:
+    name = (_repair_utf8(filename) or "").replace("\\", "/").rsplit("/", 1)[-1]
+    stem = Path(name).stem
+    cleaned = _SAFE_FILENAME_RE.sub("_", stem).strip(" ._")[:60].rstrip(" ._")
+    return cleaned or fallback
+
+
+def _safe_input_suffix(filename: str | None) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif", ".heic", ".heif", ".avif"}:
+        return suffix
+    return ".img"
+
+
+def _file_etag(path: Path) -> str:
+    stat = path.stat()
+    raw = f"{stat.st_ino}-{stat.st_mtime_ns}-{stat.st_size}".encode("ascii")
+    return f'"{hashlib.sha256(raw).hexdigest()[:24]}"'
+
+
+def _build_output_filename(
+    index: int,
+    original_name: str,
+    name_prefix: str,
+    naming_mode: str,
+    output_format: str,
+    total_hint: int,
+) -> str:
+    ext = ".png" if output_format == "png" else ".jpg"
+    seq_width = max(3, len(str(max(1, total_hint))))
+    seq = f"{index:0{seq_width}d}"
+    stem = _sanitize_stem(original_name, fallback=f"img_{seq}")
+    clean_prefix = _SAFE_FILENAME_RE.sub("_", (name_prefix or "").strip()).strip(" ._")[:40]
+    if naming_mode == "sequence":
+        return f"{clean_prefix}_{seq}{ext}" if clean_prefix else f"{seq}{ext}"
+    if clean_prefix:
+        return f"{clean_prefix}_{seq}_{stem}{ext}"
+    return f"{seq}_{stem}{ext}"
+
+
+def _render_studio_preview_worker(
+    source_path: str,
+    recipe: dict[str, Any],
+    override: dict[str, Any] | None,
+    logo_paths: dict[str, str],
+    temp_assets: dict[str, str],
+    font_specs: dict[str, tuple[str, int]],
+    fallback_font: tuple[str, int] | None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Top-level pickleable worker for single-image precision previews."""
+    return render_studio_image(
+        source_path,
+        recipe,
+        override=override,
+        logo_paths=logo_paths,
+        temp_assets=temp_assets,
+        font_specs=font_specs,
+        fallback_font=fallback_font,
+    )
+
+
+def _render_studio_item_worker(
+    source_path: str,
+    output_dir: str,
+    output_stem: str,
+    recipe: dict[str, Any],
+    override: dict[str, Any] | None,
+    logo_paths: dict[str, str],
+    temp_assets: dict[str, str],
+    font_specs: dict[str, tuple[str, int]],
+    fallback_font: tuple[str, int] | None,
+    cancel_marker: str | None = None,
+) -> dict[str, Any]:
+    """Top-level pickleable worker for batch items running inside ProcessPoolExecutor."""
+    def execute() -> dict[str, Any]:
+        data, meta = render_studio_image(
+            source_path,
+            recipe,
+            override=override,
+            logo_paths=logo_paths,
+            temp_assets=temp_assets,
+            font_specs=font_specs,
+            fallback_font=fallback_font,
+        )
+        ext = ".png" if meta["format"] == "png" else ".jpg"
+        dest_dir = Path(output_dir)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        ensure_space(dest_dir, len(data) + 65536)
+        final_name = f"{output_stem}{ext}"
+        dest = dest_dir / final_name
+        tmp = dest_dir / f".{final_name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return {**meta, "output_file": final_name}
+
+    if cancel_marker:
+        with cancellation_scope(cancel_marker):
+            return execute()
+    return execute()
+
+
+async def _read_json_body(request: Request, *, max_bytes: int = _MAX_JSON_BODY_BYTES, allow_empty: bool = False) -> dict[str, Any]:
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > max_bytes:
+            raise HTTPException(status_code=413, detail="请求体过大")
+    if not body.strip():
+        if allow_empty:
+            return {}
+        raise HTTPException(status_code=400, detail="请求体不能为空")
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise HTTPException(status_code=400, detail="JSON 请求格式不正确") from None
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    return parsed
+
+
+class StudioJobs:
+    """Controller for Template Studio assets, recipes, previews, and streaming batches."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        store: StudioStore,
+        get_owner: Callable[[Request, Response | None], str | None],
+        save_upload: Callable[..., Any],
+        *,
+        get_username: Callable[[Request], str | None] | None = None,
+        save_to_template_library: Callable[..., dict[str, Any]] | None = None,
+        max_files: int = 1000,
+        max_file_mb: int = 200,
+        max_batch_bytes: int = 8192 * 1024 * 1024,
+    ):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.store = store
+        self.get_owner = get_owner
+        self.save_upload = save_upload
+        self.get_username = get_username
+        self.save_to_template_library = save_to_template_library
+        self.max_files = max_files
+        self.max_file_mb = max_file_mb
+        self.max_file_bytes = max_file_mb * 1024 * 1024
+        self.max_batch_bytes = max_batch_bytes
+        self._locks = [Lock() for _ in range(64)]
+        self._runner_lock = Lock()
+        self._running: dict[str, str] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._shutting_down = False
+        self.router = self._build_router()
+
+    def startup(self) -> None:
+        """Reset shutdown flag on app lifespan startup (supports repeated TestClient lifespans)."""
+        with self._runner_lock:
+            self._shutting_down = False
+
+    async def shutdown(self) -> None:
+        """Gracefully wait for any detached background batch runners on app shutdown."""
+        with self._runner_lock:
+            self._shutting_down = True
+            tasks = list(self._bg_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @property
+    def tmp_root(self) -> Path:
+        path = self.root / "_tmp"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _make_temp_dir(self, prefix: str) -> Path:
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(self.tmp_root)))
+
+    def lock(self, batch_id: str) -> Lock:
+        return self._locks[hash(batch_id) % len(self._locks)]
+
+    def _batch_dir(self, batch_id: str) -> Path:
+        if not _BATCH_ID_RE.fullmatch(batch_id or ""):
+            raise HTTPException(status_code=404, detail="模板工坊批次不存在")
+        path = (self.root / batch_id).resolve()
+        if path.parent != self.root.resolve() or not path.is_dir():
+            raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
+        return path
+
+    def _state_path(self, batch_dir: Path) -> Path:
+        return batch_dir / "state.json"
+
+    def _read_state(self, batch_dir: Path) -> dict[str, Any]:
+        path = self._state_path(batch_dir)
+        for attempt in range(8):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
+                return data
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期") from None
+            except (PermissionError, json.JSONDecodeError):
+                if attempt == 7:
+                    raise
+                time.sleep(0.02)
+        raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
+
+    def _write_state(self, batch_dir: Path, state: dict[str, Any]) -> None:
+        path = self._state_path(batch_dir)
+        tmp = path.with_name(f"state.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        for attempt in range(10):
+            try:
+                tmp.replace(path)
+                return
+            except OSError:
+                if attempt == 9:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                time.sleep(0.02)
+
+    def _owned_state(self, batch_id: str, request: Request) -> tuple[Path, dict[str, Any]]:
+        batch_dir = self._batch_dir(batch_id)
+        state = self._read_state(batch_dir)
+        owner = state.get("owner")
+        if not owner or owner != self.get_owner(request, None):
+            raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
+        return batch_dir, state
+
+    def _snapshot_batch_logos(
+        self,
+        batch_dir: Path,
+        recipe: dict[str, Any],
+        logo_snapshots: dict[str, str],
+        override: dict[str, Any] | None = None,
+    ) -> None:
+        """Snapshot every public logo referenced by ``recipe`` (including disabled layers
+        that a per-image override might later enable) into ``batch_dir/assets/logos/`` and
+        record the exact filename in ``logo_snapshots`` so deleting a public logo never
+        breaks an in-flight batch or item retry and no wildcard glob is ever used."""
+        logos_dir = batch_dir / "assets" / "logos"
+        logos_dir.mkdir(parents=True, exist_ok=True)
+        effective = merge_recipe_override(recipe, override) if override else recipe
+        logo_ids: set[str] = set()
+        for src_recipe in (recipe, effective):
+            for wm in src_recipe.get("watermarks", []):
+                if wm.get("source_type") == "logo" and wm.get("logo_id"):
+                    lid = str(wm["logo_id"]).strip()
+                    if not _ASSET_KEY_RE.fullmatch(lid):
+                        raise HTTPException(status_code=400, detail=f"水印 logo_id 格式无效：{lid}")
+                    logo_ids.add(lid)
+        for lid in logo_ids:
+            existing_name = logo_snapshots.get(lid)
+            if existing_name:
+                existing_path = _safe_child_path(logos_dir, existing_name)
+                if existing_path.is_file():
+                    continue
+            resolved = self.store.resolve_logo_path(lid)
+            if resolved is None or not resolved.is_file():
+                # Only fail immediately if currently enabled; disabled missing logos fail if enabled later.
+                if any(
+                    wm.get("enabled", True) and wm.get("source_type") == "logo" and wm.get("logo_id") == lid
+                    for wm in effective.get("watermarks", [])
+                ):
+                    raise HTTPException(status_code=400, detail=f"水印 Logo 不存在或已被删除：{lid}")
+                continue
+            size = resolved.stat().st_size
+            ensure_space(logos_dir, size + 65536)
+            suffix = _safe_input_suffix(resolved.name)
+            filename = f"{lid}{suffix}"
+            dest = _safe_child_path(logos_dir, filename)
+            tmp = _safe_child_path(logos_dir, f".{lid}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                shutil.copyfile(resolved, tmp)
+                tmp.replace(dest)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+            logo_snapshots[lid] = filename
+
+    def _resolve_recipe_resources(
+        self,
+        recipe: dict[str, Any],
+        *,
+        logos_dir: Path | None = None,
+        uploads_dir: Path | None = None,
+        logo_snapshots: dict[str, str] | None = None,
+        uploaded_assets: dict[str, str] | None = None,
+        override: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, tuple[str, int]], tuple[str, int] | None]:
+        effective = merge_recipe_override(recipe, override) if override else recipe
+        logo_paths: dict[str, str] = {}
+        temp_assets: dict[str, str] = {}
+        for wm in effective.get("watermarks", []):
+            if not wm.get("enabled", True):
+                continue
+            if wm["source_type"] == "logo":
+                lid = str(wm.get("logo_id", "")).strip()
+                if lid and not _ASSET_KEY_RE.fullmatch(lid):
+                    raise HTTPException(status_code=400, detail=f"水印 logo_id 格式无效：{lid}")
+                if lid and lid not in logo_paths:
+                    snap: Path | None = None
+                    if logos_dir is not None and logo_snapshots and lid in logo_snapshots:
+                        candidate = _safe_child_path(logos_dir, str(logo_snapshots[lid]))
+                        if candidate.is_file():
+                            snap = candidate
+                    resolved = snap if snap is not None else self.store.resolve_logo_path(lid)
+                    if resolved is None:
+                        raise HTTPException(status_code=400, detail=f"水印 Logo 不存在或已被删除：{lid}")
+                    logo_paths[lid] = str(resolved)
+            else:
+                key = str(wm.get("asset_key", "")).strip()
+                if key and not _ASSET_KEY_RE.fullmatch(key):
+                    raise HTTPException(status_code=400, detail=f"水印 asset_key 格式无效：{key}")
+                if key and key not in temp_assets and uploads_dir is not None and uploaded_assets and key in uploaded_assets:
+                    candidate = _safe_child_path(uploads_dir, str(uploaded_assets[key]))
+                    if candidate.is_file():
+                        temp_assets[key] = str(candidate)
+        font_specs = self.store.font_map()
+        fallback_font = self.store.default_font_spec()
+        return logo_paths, temp_assets, font_specs, fallback_font
+
+    def _summarize_state(self, batch_id: str, state: dict[str, Any]) -> dict[str, Any]:
+        items_dict: dict[str, dict[str, Any]] = state.get("items", {})
+        ordered_items = [items_dict[k] for k in sorted(items_dict, key=lambda x: int(x))]
+        public_items = []
+        succeeded = failed = processing = queued = cancelled = 0
+        for item in ordered_items:
+            st = item.get("status", "queued")
+            if st == "done":
+                succeeded += 1
+            elif st == "failed":
+                failed += 1
+            elif st == "processing":
+                processing += 1
+            elif st == "cancelled":
+                cancelled += 1
+            else:
+                queued += 1
+            idx = int(item["index"])
+            public_items.append({
+                "index": idx,
+                "status": st,
+                "original_name": item.get("original_name", ""),
+                "output_name": item.get("output_name"),
+                "original_bytes": int(item.get("original_bytes", 0)),
+                "output_bytes": item.get("output_bytes"),
+                "width": item.get("width"),
+                "height": item.get("height"),
+                "original_width": item.get("original_width"),
+                "original_height": item.get("original_height"),
+                "format": item.get("format"),
+                "quality": item.get("quality"),
+                "luma_priority": item.get("luma_priority"),
+                "warnings": item.get("warnings", []),
+                "has_override": bool(item.get("override")),
+                "error": item.get("error"),
+                "output_url": f"/api/studio/batches/{batch_id}/items/{idx}/output" if st == "done" else None,
+            })
+
+        uploaded = len(ordered_items)
+        total = uploaded if state.get("upload_complete") else max(int(state.get("expected_count", 0)), uploaded)
+        done = succeeded + failed + cancelled
+        return {
+            "id": batch_id,
+            "batch_id": batch_id,
+            "status": state["status"],
+            "upload_complete": bool(state.get("upload_complete")),
+            "auto_process": bool(state.get("auto_process", True)),
+            "expected_count": int(state.get("expected_count", 0)),
+            "total": total,
+            "uploaded": uploaded,
+            "done": done,
+            "succeeded": succeeded,
+            "failed": failed,
+            "processing": processing,
+            "queued": queued,
+            "cancelled": cancelled,
+            "name_prefix": state.get("name_prefix", ""),
+            "naming_mode": state.get("naming_mode", "original"),
+            "created_at": state.get("created_at"),
+            "finished_at": state.get("finished_at"),
+            "error": state.get("error"),
+            "items": public_items,
+            "status_url": f"/api/studio/batches/{batch_id}",
+            "download_url": f"/api/studio/batches/{batch_id}/download",
+            "save_to_templates_url": f"/api/studio/batches/{batch_id}/save-to-templates",
+        }
+
+    def _schedule_runner(self, batch_id: str) -> bool:
+        """Schedule a detached asyncio task so HTTP upload slots release immediately."""
+        runner_token = uuid.uuid4().hex
+        with self._runner_lock:
+            if self._shutting_down or batch_id in self._running:
+                return False
+            self._running[batch_id] = runner_token
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self._run_batch_async(batch_id, runner_token))
+        except RuntimeError:
+            with self._runner_lock:
+                if self._running.get(batch_id) == runner_token:
+                    self._running.pop(batch_id, None)
+            raise
+        with self._runner_lock:
+            self._bg_tasks.add(task)
+        task.add_done_callback(lambda t, bid=batch_id, tok=runner_token: self._on_bg_task_done(t, bid, tok))
+        return True
+
+    def _on_bg_task_done(self, task: asyncio.Task[Any], batch_id: str, runner_token: str) -> None:
+        with self._runner_lock:
+            self._bg_tasks.discard(task)
+            if self._running.get(batch_id) == runner_token:
+                self._running.pop(batch_id, None)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                LOGGER.exception("模板工坊后台任务异常", exc_info=exc)
+
+    async def _run_batch_async(self, batch_id: str, runner_token: str) -> None:
+        await run_in_threadpool(self._run_batch, batch_id, runner_token)
+
+    def _run_batch(self, batch_id: str, runner_token: str) -> None:
+        batch_dir = self.root / batch_id
+        cancel_marker = batch_dir / "cancel.requested"
+        futures: dict[Future[dict[str, Any]], int] = {}
+
+        def check_cancel() -> None:
+            if cancel_marker.exists():
+                raise CompositionCancelled("任务已取消")
+
+        def claim_next_items(
+            limit: int,
+        ) -> list[tuple[int, dict[str, Any], dict[str, Any], dict[str, str], dict[str, str]]]:
+            if limit <= 0 or cancel_marker.exists():
+                return []
+            claimed: list[tuple[int, dict[str, Any], dict[str, Any], dict[str, str], dict[str, str]]] = []
+            with self.lock(batch_id):
+                state = self._read_state(batch_dir)
+                if state["status"] in {"cancelled", "cancelling"} or cancel_marker.exists():
+                    return []
+                items = state["items"]
+                logo_snaps = dict(state.get("logo_snapshots", {}))
+                uploaded_assets = dict(state.get("uploaded_assets", {}))
+                for key in sorted(items, key=lambda x: int(x)):
+                    if len(claimed) >= limit:
+                        break
+                    item = items[key]
+                    if item["status"] == "queued":
+                        item["status"] = "processing"
+                        item["error"] = None
+                        claimed.append((int(key), dict(item), state["recipe"], logo_snaps, uploaded_assets))
+                if claimed:
+                    if state["upload_complete"] and state["status"] != "processing":
+                        state["status"] = "processing"
+                    self._write_state(batch_dir, state)
+            return claimed
+
+        def record_completion(idx: int, future: Future[dict[str, Any]]) -> None:
+            key = str(idx)
+            with self._runner_lock:
+                if self._running.get(batch_id) != runner_token:
+                    return
+                with self.lock(batch_id):
+                    state = self._read_state(batch_dir)
+                    item = state["items"].get(key)
+                    if item is None:
+                        return
+                    if future.cancelled():
+                        item["status"] = "cancelled"
+                        item["error"] = None
+                    else:
+                        try:
+                            meta = future.result()
+                        except CompositionCancelled:
+                            item["status"] = "cancelled"
+                            item["error"] = None
+                        except Exception as exc:
+                            item["status"] = "failed"
+                            item["error"] = str(exc) or "图片处理失败"
+                        else:
+                            total_hint = max(int(state.get("expected_count", 1)), len(state["items"]))
+                            item["status"] = "done"
+                            item["error"] = None
+                            item["output_file"] = meta["output_file"]
+                            item["output_name"] = _build_output_filename(
+                                idx,
+                                item.get("original_name", ""),
+                                state.get("name_prefix", ""),
+                                state.get("naming_mode", "original"),
+                                meta["format"],
+                                total_hint,
+                            )
+                            item["output_bytes"] = int(meta["bytes"])
+                            item["width"] = int(meta["width"])
+                            item["height"] = int(meta["height"])
+                            item["original_width"] = int(meta.get("original_width", 0))
+                            item["original_height"] = int(meta.get("original_height", 0))
+                            item["format"] = meta["format"]
+                            item["quality"] = meta.get("quality")
+                            item["luma_priority"] = bool(meta.get("luma_priority", False))
+                            item["warnings"] = list(meta.get("warnings", []))
+                    self._write_state(batch_dir, state)
+
+        try:
+            with foreground_work():
+                while True:
+                    if cancel_marker.exists():
+                        for fut in list(futures):
+                            fut.cancel()
+                        break
+
+                    capacity = max(1, worker_count()) - len(futures)
+                    claimed = claim_next_items(capacity)
+                    for idx, item, recipe, logo_snaps, uploaded_assets in claimed:
+                        try:
+                            item_override = item.get("override")
+                            logo_paths, temp_assets, font_specs, fallback_font = self._resolve_recipe_resources(
+                                recipe,
+                                logos_dir=batch_dir / "assets" / "logos",
+                                uploads_dir=batch_dir / "assets" / "uploads",
+                                logo_snapshots=logo_snaps,
+                                uploaded_assets=uploaded_assets,
+                                override=item_override,
+                            )
+                            source_path = _safe_child_path(batch_dir / "inputs", item["input_file"])
+                            ensure_space(batch_dir, 2 * 1024 * 1024)
+                            est_bytes = estimate_studio_memory(
+                                source_path,
+                                recipe,
+                                override=item_override,
+                                logo_paths=logo_paths,
+                                temp_assets=temp_assets,
+                            )
+                            check_studio_memory_limit(est_bytes)
+                            fut = submit_composition(
+                                _render_studio_item_worker,
+                                str(source_path),
+                                str(batch_dir / "outputs"),
+                                f"item-{idx:05d}",
+                                recipe,
+                                item_override,
+                                logo_paths,
+                                temp_assets,
+                                font_specs,
+                                fallback_font,
+                                str(cancel_marker),
+                                estimated_bytes=est_bytes,
+                                cancel_check=check_cancel,
+                            )
+                            futures[fut] = idx
+                        except CompositionCancelled:
+                            with self.lock(batch_id):
+                                state = self._read_state(batch_dir)
+                                if str(idx) in state["items"]:
+                                    state["items"][str(idx)]["status"] = "cancelled"
+                                    self._write_state(batch_dir, state)
+                            break
+                        except Exception as exc:
+                            detail = exc.detail if isinstance(exc, HTTPException) else (str(exc) or "提交处理失败")
+                            with self.lock(batch_id):
+                                state = self._read_state(batch_dir)
+                                if str(idx) in state["items"]:
+                                    state["items"][str(idx)]["status"] = "failed"
+                                    state["items"][str(idx)]["error"] = str(detail)
+                                    self._write_state(batch_dir, state)
+
+                    if not futures:
+                        # Atomically verify ownership + whether anything else is queued or if we can finalize/exit.
+                        with self._runner_lock:
+                            if self._running.get(batch_id) != runner_token:
+                                return
+                            with self.lock(batch_id):
+                                state = self._read_state(batch_dir)
+                                has_queued = any(it["status"] == "queued" for it in state["items"].values())
+                                if has_queued and not cancel_marker.exists():
+                                    continue
+                                if cancel_marker.exists():
+                                    for it in state["items"].values():
+                                        if it["status"] in {"queued", "processing"}:
+                                            it["status"] = "cancelled"
+                                    state["status"] = "cancelled"
+                                    state["error"] = None
+                                    state["finished_at"] = _utc_now()
+                                    self._write_state(batch_dir, state)
+                                elif state.get("upload_complete"):
+                                    succeeded = sum(1 for it in state["items"].values() if it["status"] == "done")
+                                    if succeeded > 0:
+                                        state["status"] = "done"
+                                        state["error"] = None
+                                    else:
+                                        state["status"] = "failed"
+                                        state["error"] = "批次中所有图片均处理失败，请检查原图或配方设置后重试"
+                                    state["finished_at"] = _utc_now()
+                                    self._write_state(batch_dir, state)
+                            self._running.pop(batch_id, None)
+                        return
+
+                    completed, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for fut in completed:
+                        idx = futures.pop(fut)
+                        record_completion(idx, fut)
+        except Exception:
+            LOGGER.exception("模板工坊批处理运行异常：%s", batch_id)
+            with self._runner_lock:
+                if self._running.get(batch_id) == runner_token:
+                    with self.lock(batch_id):
+                        try:
+                            state = self._read_state(batch_dir)
+                            state["status"] = "failed"
+                            state["error"] = "批处理发生内部错误，请重试"
+                            state["finished_at"] = _utc_now()
+                            self._write_state(batch_dir, state)
+                        except Exception:
+                            pass
+        finally:
+            if futures:
+                if cancel_marker.exists():
+                    for fut in futures:
+                        fut.cancel()
+                wait(futures)
+                for fut, idx in list(futures.items()):
+                    record_completion(idx, fut)
+            with self._runner_lock:
+                is_owner = self._running.get(batch_id) == runner_token
+                if is_owner and cancel_marker.exists():
+                    with self.lock(batch_id):
+                        try:
+                            state = self._read_state(batch_dir)
+                            for it in state["items"].values():
+                                if it["status"] in {"queued", "processing"}:
+                                    it["status"] = "cancelled"
+                            state["status"] = "cancelled"
+                            state["error"] = None
+                            state["finished_at"] = _utc_now()
+                            self._write_state(batch_dir, state)
+                        except Exception:
+                            pass
+                if is_owner:
+                    self._running.pop(batch_id, None)
+
+    def purge(self, *, interrupted: bool = False) -> None:
+        """Clean expired runtime/studio batches, corrupt/orphaned dirs, stale ``_tmp`` dirs, and mark interrupted ones on boot."""
+        if not self.root.is_dir():
+            return
+        now = datetime.now(timezone.utc)
+        # Clean transient preview/logo/download temp directories under runtime/studio/_tmp/
+        tmp_dir = self.root / "_tmp"
+        if tmp_dir.is_dir():
+            for entry in tmp_dir.iterdir():
+                try:
+                    age_sec = now.timestamp() - entry.stat().st_mtime
+                    if interrupted or age_sec > 3600:
+                        if entry.is_dir():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+                except OSError:
+                    LOGGER.warning("模板工坊临时目录清理失败：%s", entry.name, exc_info=True)
+        retention = timedelta(hours=max(1, _DEFAULT_RETENTION_HOURS))
+        root_resolved = self.root.resolve()
+        for batch_dir in list(self.root.iterdir()):
+            if not batch_dir.is_dir() or batch_dir.name == "_tmp":
+                continue
+            batch_id = batch_dir.name
+            if not _BATCH_ID_RE.fullmatch(batch_id) or batch_dir.resolve().parent != root_resolved:
+                continue
+            with self._runner_lock:
+                if batch_id in self._running:
+                    continue
+            state_file = self._state_path(batch_dir)
+            if not state_file.is_file():
+                try:
+                    age_sec = now.timestamp() - batch_dir.stat().st_mtime
+                    if interrupted or age_sec > 3600:
+                        shutil.rmtree(batch_dir, ignore_errors=True)
+                except OSError:
+                    LOGGER.warning("模板工坊孤立目录清理失败：%s", batch_id, exc_info=True)
+                continue
+            try:
+                with self.lock(batch_id):
+                    try:
+                        state = self._read_state(batch_dir)
+                    except (json.JSONDecodeError, ValueError, HTTPException):
+                        age_sec = now.timestamp() - max(batch_dir.stat().st_mtime, state_file.stat().st_mtime)
+                        if interrupted or age_sec > 3600:
+                            shutil.rmtree(batch_dir, ignore_errors=True)
+                        continue
+                    if interrupted and state.get("status") in {"uploading", "processing", "cancelling"}:
+                        cancelled = (batch_dir / "cancel.requested").exists()
+                        for it in state.get("items", {}).values():
+                            if it.get("status") in {"queued", "processing"}:
+                                it["status"] = "cancelled" if cancelled else "failed"
+                                if not cancelled:
+                                    it["error"] = "服务重启导致处理中断，请重试"
+                        state["status"] = "cancelled" if cancelled else "failed"
+                        state["error"] = None if cancelled else "服务重启导致该批次中断，请重新上传处理"
+                        state["finished_at"] = now.isoformat()
+                        self._write_state(batch_dir, state)
+                        continue
+                    if state.get("status") == "uploading":
+                        last_activity = state.get("updated_at") or state.get("created_at")
+                        if last_activity and datetime.fromisoformat(last_activity) + timedelta(hours=2) <= now:
+                            shutil.rmtree(batch_dir, ignore_errors=True)
+                        continue
+                    if state.get("status") in _FINISHED_STATUSES:
+                        stamp = state.get("finished_at") or state.get("created_at")
+                        if stamp and datetime.fromisoformat(stamp) + retention <= now:
+                            shutil.rmtree(batch_dir, ignore_errors=True)
+                            continue
+                    for stale_zip in batch_dir.glob("download-*.zip"):
+                        if now.timestamp() - stale_zip.stat().st_mtime > 3600:
+                            stale_zip.unlink(missing_ok=True)
+            except (OSError, ValueError, KeyError, HTTPException):
+                LOGGER.warning("模板工坊批次清理失败：%s", batch_id, exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Router Definition
+    # ------------------------------------------------------------------
+
+    def _build_router(self) -> APIRouter:
+        router = APIRouter(prefix="/api/studio", tags=["模板工坊"])
+
+        # -------------------- Fonts --------------------
+        @router.get("/fonts")
+        def list_fonts() -> JSONResponse:
+            return JSONResponse(
+                {"fonts": self.store.list_fonts(), "default_font_id": self.store.default_font_id()},
+                headers={"Cache-Control": "private, no-store"},
+            )
+
+        @router.get("/fonts/{font_id}/file")
+        def get_font_file(font_id: str, request: Request) -> Response:
+            record = self.store.get_font(font_id)
+            resolved = self.store.resolve_font(font_id)
+            if record is None or resolved is None:
+                raise HTTPException(status_code=404, detail="字体不存在")
+            font_path, _weight = resolved
+            etag = _file_etag(font_path)
+            headers = {
+                "ETag": etag,
+                "Cache-Control": "public, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            }
+            if request.headers.get("if-none-match") == etag:
+                return Response(status_code=304, headers=headers)
+            return FileResponse(font_path, media_type=record["mime_type"], headers=headers)
+
+        # -------------------- Public Logo Library --------------------
+        @router.get("/logos")
+        def list_logos(category: str | None = None) -> JSONResponse:
+            return JSONResponse(
+                {"logos": self.store.list_logos(category=category)},
+                headers={"Cache-Control": "private, no-store"},
+            )
+
+        @router.post("/logos", status_code=201)
+        async def upload_logo(
+            request: Request,
+            file: Annotated[UploadFile, File(description="Logo 图片（推荐透明底 PNG）")],
+            name: Annotated[Optional[str], Form()] = None,
+            category: Annotated[str, Form()] = "general",
+        ) -> dict[str, Any]:
+            temp_dir = self._make_temp_dir("logo-")
+            try:
+                dest = temp_dir / f"upload{_safe_input_suffix(file.filename)}"
+                await self.save_upload(file, dest, current_total=0, total_limit=_MAX_LOGO_BYTES)
+                username = (await run_in_threadpool(self.get_username, request)) if self.get_username else None
+                try:
+                    record = await run_in_threadpool(
+                        self.store.create_logo,
+                        dest,
+                        name=_repair_utf8(name),
+                        category=_repair_utf8(category) or "general",
+                        created_by=username or "",
+                        original_filename=_repair_utf8(file.filename),
+                    )
+                except StorageFull as exc:
+                    raise HTTPException(status_code=507, detail=str(exc)) from None
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                return record
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+        @router.get("/logos/{logo_id}/file")
+        def get_logo_file(logo_id: str, request: Request) -> Response:
+            record = self.store.get_logo(logo_id)
+            path = self.store.resolve_logo_path(logo_id)
+            if record is None or path is None:
+                raise HTTPException(status_code=404, detail="Logo 不存在")
+            etag = _file_etag(path)
+            headers = {
+                "ETag": etag,
+                "Cache-Control": "public, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            }
+            if request.headers.get("if-none-match") == etag:
+                return Response(status_code=304, headers=headers)
+            return FileResponse(path, media_type=record["mime_type"], headers=headers)
+
+        @router.delete("/logos/{logo_id}")
+        def delete_logo(logo_id: str, force: bool = False) -> dict[str, str]:
+            try:
+                deleted = self.store.delete_logo(logo_id, force=force)
+            except LogoInUseError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            if not deleted:
+                raise HTTPException(status_code=404, detail="Logo 不存在")
+            return {"status": "deleted", "id": logo_id}
+
+        # -------------------- Team Recipe Library --------------------
+        @router.get("/recipes")
+        def list_recipes(business_tag: str | None = None) -> JSONResponse:
+            return JSONResponse(
+                {"recipes": self.store.list_recipes(business_tag=business_tag)},
+                headers={"Cache-Control": "private, no-store"},
+            )
+
+        @router.post("/recipes", status_code=201)
+        async def create_recipe(request: Request) -> dict[str, Any]:
+            payload = await _read_json_body(request)
+            name = payload.get("name")
+            if not isinstance(name, str):
+                raise HTTPException(status_code=400, detail="请提供有效的配方名称")
+            recipe_raw = payload.get("recipe")
+            if recipe_raw is None and isinstance(payload.get("recipe_json"), str):
+                try:
+                    recipe_raw = json.loads(payload["recipe_json"])
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="recipe_json 格式不正确") from None
+            if recipe_raw is None:
+                raise HTTPException(status_code=400, detail="请提供 recipe 配方数据")
+            description = payload.get("description", "")
+            business_tag = payload.get("business_tag", "general")
+            if not isinstance(description, str) or not isinstance(business_tag, str):
+                raise HTTPException(status_code=400, detail="配方描述或标签格式不正确")
+            username = (await run_in_threadpool(self.get_username, request)) if self.get_username else None
+            try:
+                return await run_in_threadpool(
+                    self.store.create_recipe,
+                    name=name,
+                    recipe=recipe_raw,
+                    description=description,
+                    business_tag=business_tag,
+                    created_by=username or "",
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        @router.put("/recipes/{recipe_id}")
+        async def update_recipe(recipe_id: str, request: Request) -> dict[str, Any]:
+            payload = await _read_json_body(request)
+            name = payload.get("name")
+            description = payload.get("description")
+            business_tag = payload.get("business_tag")
+            recipe_raw = payload.get("recipe")
+            if recipe_raw is None and "recipe_json" in payload and isinstance(payload["recipe_json"], str):
+                try:
+                    recipe_raw = json.loads(payload["recipe_json"])
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="recipe_json 格式不正确") from None
+            if (name is not None and not isinstance(name, str)) or (
+                description is not None and not isinstance(description, str)
+            ) or (business_tag is not None and not isinstance(business_tag, str)):
+                raise HTTPException(status_code=400, detail="配方字段格式不正确")
+            try:
+                updated = await run_in_threadpool(
+                    self.store.update_recipe,
+                    recipe_id,
+                    name=name,
+                    description=description,
+                    recipe=recipe_raw,
+                    business_tag=business_tag,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if updated is None:
+                raise HTTPException(status_code=404, detail="配方不存在")
+            return updated
+
+        @router.delete("/recipes/{recipe_id}")
+        def delete_recipe(recipe_id: str) -> dict[str, str]:
+            if not self.store.delete_recipe(recipe_id):
+                raise HTTPException(status_code=404, detail="配方不存在")
+            return {"status": "deleted", "id": recipe_id}
+
+        # -------------------- Single-Image Precision Preview --------------------
+        @router.post("/preview")
+        async def preview_image(
+            image: Annotated[UploadFile, File(description="待预览原图")],
+            recipe: Annotated[str, Form(description="Recipe JSON 字符串")],
+            override: Annotated[Optional[str], Form(description="可选单图覆盖 JSON")] = None,
+            watermark_files: Annotated[Optional[list[UploadFile]], File(description="可选临时水印 PNG")] = None,
+            watermark_keys: Annotated[Optional[str], Form(description="与 watermark_files 对应的 asset_key JSON 数组")] = None,
+        ) -> Response:
+            try:
+                parsed_recipe = validate_recipe(json.loads(recipe))
+                parsed_override = validate_override(json.loads(override)) if (override and override.strip()) else None
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc) or "配方或覆盖参数格式不正确") from None
+
+            temp_dir = self._make_temp_dir("preview-")
+            try:
+                source_path = temp_dir / f"source{_safe_input_suffix(image.filename)}"
+                original_bytes = await self.save_upload(image, source_path)
+
+                uploads_dir = temp_dir / "assets" / "uploads"
+                uploaded_assets: dict[str, str] = {}
+                if watermark_files:
+                    uploads_dir.mkdir(parents=True, exist_ok=True)
+                    keys: list[str] = []
+                    if watermark_keys:
+                        try:
+                            parsed_keys = json.loads(watermark_keys)
+                            if isinstance(parsed_keys, list):
+                                keys = [str(k) for k in parsed_keys]
+                        except ValueError:
+                            raise HTTPException(status_code=400, detail="watermark_keys 格式不正确") from None
+                    for idx, wm_upload in enumerate(watermark_files):
+                        key = (keys[idx] if idx < len(keys) else _sanitize_stem(wm_upload.filename, fallback=f"temp-{idx+1}")).strip()
+                        if not _ASSET_KEY_RE.fullmatch(key):
+                            raise HTTPException(status_code=400, detail=f"临时水印键名无效：{key}")
+                        wm_filename = f"{key}{_safe_input_suffix(wm_upload.filename)}"
+                        wm_dest = _safe_child_path(uploads_dir, wm_filename)
+                        await self.save_upload(wm_upload, wm_dest, current_total=0, total_limit=_MAX_LOGO_BYTES)
+                        uploaded_assets[key] = wm_filename
+
+                logo_paths, temp_assets, font_specs, fallback_font = self._resolve_recipe_resources(
+                    parsed_recipe,
+                    uploads_dir=uploads_dir if uploads_dir.is_dir() else None,
+                    uploaded_assets=uploaded_assets,
+                    override=parsed_override,
+                )
+
+                try:
+                    est_bytes = estimate_studio_memory(
+                        source_path,
+                        parsed_recipe,
+                        override=parsed_override,
+                        logo_paths=logo_paths,
+                        temp_assets=temp_assets,
+                    )
+                    check_studio_memory_limit(est_bytes)
+                    data, meta = await run_in_threadpool(
+                        lambda: submit_composition(
+                            _render_studio_preview_worker,
+                            str(source_path),
+                            parsed_recipe,
+                            parsed_override,
+                            logo_paths,
+                            temp_assets,
+                            font_specs,
+                            fallback_font,
+                            estimated_bytes=est_bytes,
+                        ).result()
+                    )
+                except StudioMemoryBudgetError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from None
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                except StorageFull as exc:
+                    raise HTTPException(status_code=507, detail=str(exc)) from None
+                except Exception:
+                    LOGGER.exception("模板工坊单图预览渲染失败")
+                    raise HTTPException(status_code=500, detail="预览渲染失败，请稍后重试") from None
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+            meta["original_bytes"] = original_bytes
+            headers = {
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Studio-Width": str(meta["width"]),
+                "X-Studio-Height": str(meta["height"]),
+                "X-Studio-Format": str(meta["format"]),
+                "X-Studio-Bytes": str(meta["bytes"]),
+                "X-Studio-Original-Bytes": str(original_bytes),
+                "X-Studio-Quality": str(meta.get("quality", "")),
+                "X-Studio-Luma-Priority": "1" if meta.get("luma_priority") else "0",
+                "X-Studio-Metadata": quote(json.dumps(meta, ensure_ascii=False), safe=""),
+            }
+            return Response(data, media_type=meta["mime_type"], headers=headers)
+
+        # -------------------- Streaming Batches --------------------
+        @router.post("/batches", status_code=201)
+        async def create_batch(request: Request) -> JSONResponse:
+            payload = await _read_json_body(request)
+            recipe_raw = payload.get("recipe")
+            if recipe_raw is None:
+                raise HTTPException(status_code=400, detail="请提供 recipe 配方数据")
+            try:
+                recipe = validate_recipe(recipe_raw)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+
+            expected_count = payload.get("expected_count", 1)
+            if isinstance(expected_count, bool) or not isinstance(expected_count, int) or not (1 <= expected_count <= self.max_files):
+                raise HTTPException(status_code=400, detail=f"expected_count 必须是 1 至 {self.max_files} 的整数")
+
+            name_prefix = payload.get("name_prefix", "")
+            if not isinstance(name_prefix, str) or len(name_prefix) > 60:
+                raise HTTPException(status_code=400, detail="名称前缀不能超过 60 个字符")
+            naming_mode = str(payload.get("naming_mode", "original")).strip().lower()
+            if naming_mode not in {"original", "sequence"}:
+                raise HTTPException(status_code=400, detail="naming_mode 必须是 original 或 sequence")
+            auto_process = payload.get("auto_process", True)
+            if not isinstance(auto_process, bool):
+                raise HTTPException(status_code=400, detail="auto_process 必须是布尔值")
+
+            # Verify referenced logos exist early.
+            self._resolve_recipe_resources(recipe)
+
+            try:
+                ensure_space(self.root, 2 * 1024 * 1024)
+            except StorageFull as exc:
+                raise HTTPException(status_code=507, detail=str(exc)) from None
+
+            batch_id = uuid.uuid4().hex[:16]
+            batch_dir = self.root / batch_id
+            batch_dir.mkdir(parents=True, exist_ok=False)
+            try:
+                (batch_dir / "inputs").mkdir()
+                (batch_dir / "outputs").mkdir()
+                (batch_dir / "assets" / "logos").mkdir(parents=True)
+                (batch_dir / "assets" / "uploads").mkdir(parents=True)
+
+                logo_snapshots: dict[str, str] = {}
+                self._snapshot_batch_logos(batch_dir, recipe, logo_snapshots)
+
+                username = (await run_in_threadpool(self.get_username, request)) if self.get_username else None
+                now = _utc_now()
+                state: dict[str, Any] = {
+                    "id": batch_id,
+                    "owner": None,
+                    "username": username,
+                    "status": "uploading",
+                    "upload_complete": False,
+                    "auto_process": auto_process,
+                    "expected_count": expected_count,
+                    "name_prefix": name_prefix.strip(),
+                    "naming_mode": naming_mode,
+                    "recipe": recipe,
+                    "logo_snapshots": logo_snapshots,
+                    "uploaded_assets": {},
+                    "asset_sizes": {},
+                    "uploaded_bytes": 0,
+                    "items": {},
+                    "created_at": now,
+                    "updated_at": now,
+                    "finished_at": None,
+                    "error": None,
+                }
+                summary = self._summarize_state(batch_id, state)
+                response = JSONResponse(summary, status_code=201, headers={"Cache-Control": "private, no-store"})
+                state["owner"] = self.get_owner(request, response)
+                self._write_state(batch_dir, state)
+                return response
+            except BaseException:
+                shutil.rmtree(batch_dir, ignore_errors=True)
+                raise
+
+        @router.post("/batches/{batch_id}/assets", status_code=201)
+        async def upload_batch_asset(
+            batch_id: str,
+            request: Request,
+            file: Annotated[UploadFile, File(description="批次临时水印图片")],
+            asset_key: Annotated[Optional[str], Form()] = None,
+        ) -> dict[str, Any]:
+            batch_dir, state = self._owned_state(batch_id, request)
+            if state["status"] in _FINISHED_STATUSES or (batch_dir / "cancel.requested").exists():
+                raise HTTPException(status_code=409, detail="批次已结束或已取消")
+            key = (asset_key or uuid.uuid4().hex[:12]).strip()
+            if not _ASSET_KEY_RE.fullmatch(key):
+                raise HTTPException(status_code=400, detail="临时素材键名格式不正确")
+            uploads_dir = batch_dir / "assets" / "uploads"
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            filename = f"{key}{_safe_input_suffix(file.filename)}"
+            dest = _safe_child_path(uploads_dir, filename)
+            tmp_dest = _safe_child_path(uploads_dir, f".{key}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                size_bytes = await self.save_upload(file, tmp_dest, current_total=0, total_limit=_MAX_LOGO_BYTES)
+                try:
+                    with Image.open(tmp_dest) as img:
+                        if img.width * img.height > MAX_STUDIO_INPUT_PIXELS:
+                            raise ValueError(f"水印像素数不能超过 {MAX_STUDIO_INPUT_PIXELS // 10000} 万")
+                        width, height = int(img.width), int(img.height)
+                except (ValueError, UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc) or "无效的水印图片文件") from None
+            except BaseException:
+                tmp_dest.unlink(missing_ok=True)
+                raise
+
+            backed_up = False
+            moved_new = False
+            backup_dest: Path | None = None
+            old_to_delete: Path | None = None
+            with self.lock(batch_id):
+                # Phase 1: pre-commit staging + atomic state.json persistence (rollback on any failure)
+                try:
+                    latest = self._read_state(batch_dir)
+                    if latest["status"] in _FINISHED_STATUSES or (batch_dir / "cancel.requested").exists():
+                        raise HTTPException(status_code=409, detail="批次已结束或已取消")
+                    uploaded_assets = latest.setdefault("uploaded_assets", {})
+                    asset_sizes = latest.setdefault("asset_sizes", {})
+                    prev_bytes = int(asset_sizes.get(key, 0))
+                    new_total = max(0, int(latest.get("uploaded_bytes", 0)) - prev_bytes) + size_bytes
+                    if new_total > self.max_batch_bytes:
+                        raise HTTPException(status_code=413, detail="批次总上传大小超过上限")
+                    old_filename = uploaded_assets.get(key)
+                    if old_filename and old_filename == filename and dest.is_file():
+                        backup_dest = _safe_child_path(uploads_dir, f".{key}.{uuid.uuid4().hex[:8]}.bak")
+                        dest.replace(backup_dest)
+                        backed_up = True
+                    elif old_filename and old_filename != filename:
+                        old_to_delete = _safe_child_path(uploads_dir, old_filename)
+                    tmp_dest.replace(dest)
+                    moved_new = True
+                    uploaded_assets[key] = filename
+                    asset_sizes[key] = size_bytes
+                    latest["uploaded_bytes"] = new_total
+                    latest["updated_at"] = _utc_now()
+                    self._write_state(batch_dir, latest)
+                except BaseException:
+                    if moved_new:
+                        try:
+                            dest.unlink(missing_ok=True)
+                        except OSError:
+                            LOGGER.warning("回滚清理新水印文件失败：%s", dest.name, exc_info=True)
+                    if backed_up and backup_dest is not None and backup_dest.is_file():
+                        try:
+                            backup_dest.replace(dest)
+                        except OSError:
+                            LOGGER.warning("回滚恢复旧水印文件失败：%s", dest.name, exc_info=True)
+                    try:
+                        tmp_dest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                # Phase 2: post-commit best-effort cleanup (never triggers rollback or 500)
+                for stale in (backup_dest, old_to_delete):
+                    if stale is not None:
+                        try:
+                            stale.unlink(missing_ok=True)
+                        except OSError:
+                            LOGGER.warning("提交后清理旧水印文件失败（已忽略）：%s", stale.name, exc_info=True)
+            return {"asset_key": key, "width": width, "height": height, "size_bytes": size_bytes}
+
+        @router.put("/batches/{batch_id}/items/{index}")
+        async def upload_batch_item(
+            batch_id: str,
+            index: int,
+            request: Request,
+        ) -> dict[str, Any]:
+            batch_dir, state = self._owned_state(batch_id, request)
+            if not (1 <= index <= self.max_files) or index > int(state["expected_count"]):
+                raise HTTPException(status_code=404, detail="图片序号超出批次范围")
+            if state["status"] in _FINISHED_STATUSES or state.get("upload_complete") or (batch_dir / "cancel.requested").exists():
+                raise HTTPException(status_code=409, detail="批次已结束、已取消或已确认上传完毕")
+
+            content_type = request.headers.get("content-type", "").lower()
+            override_dict: dict[str, Any] = {}
+            original_name = f"image_{index:03d}.jpg"
+            input_path = batch_dir / "inputs" / f"item-{index:05d}.part"
+
+            with self.lock(batch_id):
+                state = self._read_state(batch_dir)
+                current_total = int(state.get("uploaded_bytes", 0))
+
+            if content_type.startswith("multipart/form-data"):
+                form = await request.form()
+                try:
+                    upload = form.get("file") or form.get("image")
+                    if upload is None or not hasattr(upload, "read"):
+                        raise HTTPException(status_code=400, detail="请上传图片文件字段 file")
+                    raw_filename = form.get("filename") or getattr(upload, "filename", None)
+                    original_name = (_repair_utf8(str(raw_filename)) if raw_filename else original_name).replace("\\", "/").rsplit("/", 1)[-1]
+                    raw_override = form.get("override")
+                    if raw_override is not None and str(raw_override).strip():
+                        try:
+                            override_dict = validate_override(json.loads(str(raw_override)))
+                        except (ValueError, TypeError, RecursionError) as exc:
+                            raise HTTPException(status_code=400, detail=str(exc) or "单图覆盖参数格式不正确") from None
+                    final_name = f"item-{index:05d}{_safe_input_suffix(original_name)}"
+                    temp_dest = batch_dir / "inputs" / f".{final_name}.{uuid.uuid4().hex[:8]}.tmp"
+                    written = await self.save_upload(
+                        upload,
+                        temp_dest,
+                        current_total=current_total,
+                        total_limit=self.max_batch_bytes,
+                        cancel_marker=batch_dir / "cancel.requested",
+                    )
+                finally:
+                    await form.close()
+            else:
+                header_name = request.headers.get("x-studio-filename")
+                if header_name:
+                    original_name = unquote(header_name).replace("\\", "/").rsplit("/", 1)[-1]
+                header_override = request.headers.get("x-studio-override")
+                if header_override:
+                    try:
+                        override_dict = validate_override(json.loads(unquote(header_override)))
+                    except (ValueError, TypeError, RecursionError) as exc:
+                        raise HTTPException(status_code=400, detail=str(exc) or "单图覆盖参数格式不正确") from None
+                final_name = f"item-{index:05d}{_safe_input_suffix(original_name)}"
+                temp_dest = batch_dir / "inputs" / f".{final_name}.{uuid.uuid4().hex[:8]}.tmp"
+                written = 0
+                max_allowed = min(self.max_file_bytes, self.max_batch_bytes - current_total)
+                if max_allowed <= 0:
+                    raise HTTPException(status_code=413, detail="批次总上传大小超过上限")
+                try:
+                    with temp_dest.open("wb") as handle:
+                        async for chunk in request.stream():
+                            if (batch_dir / "cancel.requested").exists():
+                                raise CompositionCancelled("任务已取消")
+                            written += len(chunk)
+                            if written > max_allowed:
+                                raise HTTPException(status_code=413, detail="上传图片超过大小限制")
+                            try:
+                                ensure_space(batch_dir, len(chunk))
+                            except StorageFull as exc:
+                                raise HTTPException(status_code=507, detail=str(exc)) from None
+                            handle.write(chunk)
+                except CompositionCancelled:
+                    temp_dest.unlink(missing_ok=True)
+                    raise HTTPException(status_code=409, detail="任务已取消") from None
+                except BaseException:
+                    temp_dest.unlink(missing_ok=True)
+                    raise
+                if written == 0:
+                    temp_dest.unlink(missing_ok=True)
+                    raise HTTPException(status_code=400, detail="上传的图片文件为空")
+
+            final_dest = batch_dir / "inputs" / final_name
+            should_run = False
+            backed_up = False
+            moved_new = False
+            backup_dest: Path | None = None
+            old_to_delete: Path | None = None
+            with self.lock(batch_id):
+                # Phase 1: pre-commit staging + atomic state.json persistence (rollback on any failure)
+                try:
+                    state = self._read_state(batch_dir)
+                    if state["status"] in _FINISHED_STATUSES or state.get("upload_complete") or (batch_dir / "cancel.requested").exists():
+                        raise HTTPException(status_code=409, detail="批次已结束、已取消或已确认上传完毕")
+                    existing = state["items"].get(str(index))
+                    if existing and existing.get("status") in {"processing", "done"}:
+                        raise HTTPException(status_code=409, detail="该序号图片正在处理或已完成，不能覆盖")
+                    prev_bytes = int(existing.get("original_bytes", 0)) if existing else 0
+                    new_total = max(0, int(state.get("uploaded_bytes", 0)) - prev_bytes) + written
+                    if new_total > self.max_batch_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"批次总上传大小不能超过 {max(1, self.max_batch_bytes // 1024 // 1024)} MB",
+                        )
+                    if override_dict:
+                        self._snapshot_batch_logos(
+                            batch_dir, state["recipe"], state.setdefault("logo_snapshots", {}), override_dict
+                        )
+                    old_input_file = existing.get("input_file") if existing else None
+                    if old_input_file and old_input_file == final_name and final_dest.is_file():
+                        backup_dest = _safe_child_path(batch_dir / "inputs", f".{final_name}.{uuid.uuid4().hex[:8]}.bak")
+                        final_dest.replace(backup_dest)
+                        backed_up = True
+                    elif old_input_file and old_input_file != final_name:
+                        old_to_delete = _safe_child_path(batch_dir / "inputs", old_input_file)
+                    temp_dest.replace(final_dest)
+                    moved_new = True
+                    state["uploaded_bytes"] = new_total
+                    state["updated_at"] = _utc_now()
+                    state["items"][str(index)] = {
+                        "index": index,
+                        "status": "queued",
+                        "original_name": original_name,
+                        "input_file": final_name,
+                        "original_bytes": written,
+                        "override": override_dict,
+                        "output_file": None,
+                        "output_name": None,
+                        "output_bytes": None,
+                        "width": None,
+                        "height": None,
+                        "format": None,
+                        "quality": None,
+                        "luma_priority": None,
+                        "warnings": [],
+                        "error": None,
+                    }
+                    self._write_state(batch_dir, state)
+                    should_run = bool(state.get("auto_process", True))
+                except BaseException:
+                    if moved_new:
+                        try:
+                            final_dest.unlink(missing_ok=True)
+                        except OSError:
+                            LOGGER.warning("回滚清理新原图文件失败：%s", final_dest.name, exc_info=True)
+                    if backed_up and backup_dest is not None and backup_dest.is_file():
+                        try:
+                            backup_dest.replace(final_dest)
+                        except OSError:
+                            LOGGER.warning("回滚恢复旧原图文件失败：%s", final_dest.name, exc_info=True)
+                    try:
+                        temp_dest.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                # Phase 2: post-commit best-effort cleanup (never triggers rollback or 500)
+                for stale in (backup_dest, old_to_delete):
+                    if stale is not None:
+                        try:
+                            stale.unlink(missing_ok=True)
+                        except OSError:
+                            LOGGER.warning("提交后清理旧原图文件失败（已忽略）：%s", stale.name, exc_info=True)
+
+            if should_run:
+                self._schedule_runner(batch_id)
+
+            return {
+                "batch_id": batch_id,
+                "index": index,
+                "status": "queued",
+                "original_name": original_name,
+                "original_bytes": written,
+                "has_override": bool(override_dict),
+            }
+
+        @router.post("/batches/{batch_id}/start")
+        async def start_batch(batch_id: str, request: Request) -> JSONResponse:
+            batch_dir, _ = self._owned_state(batch_id, request)
+            need_runner = False
+            with self.lock(batch_id):
+                state = self._read_state(batch_dir)
+                if (batch_dir / "cancel.requested").exists() or state["status"] in {"cancelled", "cancelling"}:
+                    raise HTTPException(status_code=409, detail="批次已取消")
+                if not state["items"]:
+                    raise HTTPException(status_code=400, detail="请至少上传 1 张图片后再开始处理")
+                state["upload_complete"] = True
+                state["updated_at"] = _utc_now()
+                pending = any(it["status"] in {"queued", "processing"} for it in state["items"].values())
+                if pending:
+                    state["status"] = "processing"
+                    need_runner = True
+                elif state["status"] not in _FINISHED_STATUSES:
+                    succeeded = sum(1 for it in state["items"].values() if it["status"] == "done")
+                    state["status"] = "done" if succeeded > 0 else "failed"
+                    state["error"] = None if succeeded > 0 else "批次中所有图片均处理失败，请检查原图或配方设置后重试"
+                    state["finished_at"] = _utc_now()
+                self._write_state(batch_dir, state)
+                summary = self._summarize_state(batch_id, state)
+            if need_runner:
+                self._schedule_runner(batch_id)
+            return JSONResponse(summary, headers={"Cache-Control": "private, no-store"})
+
+        @router.get("/batches/{batch_id}")
+        def get_batch_status(batch_id: str, request: Request) -> JSONResponse:
+            _batch_dir, state = self._owned_state(batch_id, request)
+            return JSONResponse(
+                self._summarize_state(batch_id, state),
+                headers={"Cache-Control": "private, no-store"},
+            )
+
+        @router.post("/batches/{batch_id}/items/{index}/retry")
+        async def retry_batch_item(
+            batch_id: str,
+            index: int,
+            request: Request,
+        ) -> dict[str, Any]:
+            payload = await _read_json_body(request, allow_empty=True)
+            new_override = None
+            if "override" in payload:
+                try:
+                    new_override = validate_override(payload["override"])
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+
+            batch_dir, _ = self._owned_state(batch_id, request)
+            with self.lock(batch_id):
+                state = self._read_state(batch_dir)
+                if state["status"] == "cancelling":
+                    raise HTTPException(status_code=409, detail="批次正在取消中，暂不能重试")
+                item = state["items"].get(str(index))
+                if item is None:
+                    raise HTTPException(status_code=404, detail="图片序号不存在")
+                if item["status"] not in {"failed", "cancelled"}:
+                    raise HTTPException(status_code=409, detail="仅失败或已取消的图片支持单张重试")
+                source_path = _safe_child_path(batch_dir / "inputs", item["input_file"])
+                if not source_path.is_file():
+                    raise HTTPException(status_code=410, detail="原图文件已清理，请重新上传")
+                (batch_dir / "cancel.requested").unlink(missing_ok=True)
+                if new_override is not None:
+                    item["override"] = new_override
+                    self._snapshot_batch_logos(
+                        batch_dir, state["recipe"], state.setdefault("logo_snapshots", {}), new_override
+                    )
+                item["status"] = "queued"
+                item["error"] = None
+                # Retrying after a terminal state (including mid-upload cancel) must finalize upload_complete
+                # so the runner transitions the batch cleanly to done/failed instead of stalling in uploading.
+                if state["status"] in _FINISHED_STATUSES or state.get("upload_complete"):
+                    state["upload_complete"] = True
+                    state["status"] = "processing"
+                else:
+                    state["status"] = "uploading"
+                state["error"] = None
+                state["finished_at"] = None
+                state["updated_at"] = _utc_now()
+                self._write_state(batch_dir, state)
+
+            self._schedule_runner(batch_id)
+            return {"batch_id": batch_id, "index": index, "status": "queued"}
+
+        @router.post("/batches/{batch_id}/cancel")
+        def cancel_batch(batch_id: str, request: Request) -> JSONResponse:
+            batch_dir, _ = self._owned_state(batch_id, request)
+            with self._runner_lock:
+                is_running = batch_id in self._running
+                with self.lock(batch_id):
+                    state = self._read_state(batch_dir)
+                    if state["status"] not in _FINISHED_STATUSES:
+                        (batch_dir / "cancel.requested").touch(exist_ok=True)
+                        if is_running:
+                            state["status"] = "cancelling"
+                        else:
+                            for it in state["items"].values():
+                                if it["status"] in {"queued", "processing"}:
+                                    it["status"] = "cancelled"
+                            state["status"] = "cancelled"
+                            state["error"] = None
+                            state["finished_at"] = _utc_now()
+                        state["updated_at"] = _utc_now()
+                        self._write_state(batch_dir, state)
+                    return JSONResponse(
+                        self._summarize_state(batch_id, state),
+                        headers={"Cache-Control": "private, no-store"},
+                    )
+
+        @router.get("/batches/{batch_id}/items/{index}/output")
+        def get_item_output(batch_id: str, index: int, request: Request, download: bool = False) -> FileResponse:
+            batch_dir, state = self._owned_state(batch_id, request)
+            item = state["items"].get(str(index))
+            if item is None or item.get("status") != "done" or not item.get("output_file"):
+                raise HTTPException(status_code=404, detail="成品图片尚未生成或不存在")
+            output_path = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
+            if output_path.parent != (batch_dir / "outputs").resolve() or not output_path.is_file():
+                raise HTTPException(status_code=404, detail="成品图片已过期或不存在")
+            media_type = "image/png" if item.get("format") == "png" else "image/jpeg"
+            out_name = item.get("output_name") or output_path.name
+            headers = {
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            }
+            if download:
+                headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(out_name, safe='')}"
+            return FileResponse(output_path, media_type=media_type, headers=headers)
+
+        @router.get("/batches/{batch_id}/download")
+        def download_batch_zip(
+            batch_id: str,
+            request: Request,
+            background_tasks: BackgroundTasks,
+            indices: str | None = None,
+        ) -> FileResponse:
+            batch_dir, state = self._owned_state(batch_id, request)
+            selected_set: set[int] | None = None
+            if indices is not None and indices.strip():
+                if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", indices.strip()):
+                    raise HTTPException(status_code=400, detail="indices 参数格式不正确")
+                selected_set = {int(part) for part in indices.strip().split(",")}
+
+            done_items = [
+                state["items"][k]
+                for k in sorted(state["items"], key=lambda x: int(x))
+                if state["items"][k].get("status") == "done"
+                and (selected_set is None or int(k) in selected_set)
+            ]
+            if not done_items:
+                raise HTTPException(status_code=409, detail="当前批次没有可下载的已完成图片")
+
+            beijing = timezone(timedelta(hours=8))
+            day_tag = datetime.now(beijing).strftime("%Y%m%d")
+            prefix = _SAFE_FILENAME_RE.sub("_", state.get("name_prefix", "")).strip(" ._")[:32]
+            folder_name = f"{prefix}-{day_tag}" if prefix else f"template-studio-{day_tag}-{batch_id[:6]}"
+            zip_filename = f"{folder_name}.zip"
+            zip_path = self.tmp_root / f"download-{batch_id}-{uuid.uuid4().hex[:12]}.zip"
+            used_names: set[str] = set()
+            try:
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as archive:
+                    for item in done_items:
+                        src = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
+                        if src.parent != (batch_dir / "outputs").resolve() or not src.is_file():
+                            continue
+                        member_name = item.get("output_name") or src.name
+                        if member_name in used_names:
+                            p = Path(member_name)
+                            member_name = f"{p.stem}_{item['index']}{p.suffix}"
+                        used_names.add(member_name)
+                        with src.open("rb") as incoming, archive.open(f"{folder_name}/{member_name}", "w", force_zip64=True) as outgoing:
+                            while chunk := incoming.read(1024 * 1024):
+                                ensure_space(self.tmp_root, len(chunk) + 4096)
+                                outgoing.write(chunk)
+                background_tasks.add_task(zip_path.unlink, missing_ok=True)
+                return FileResponse(
+                    zip_path,
+                    media_type="application/zip",
+                    headers={
+                        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(zip_filename, safe='')}",
+                        "Cache-Control": "private, no-store",
+                    },
+                    background=background_tasks,
+                )
+            except StorageFull as exc:
+                zip_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=507, detail=str(exc)) from None
+            except BaseException:
+                zip_path.unlink(missing_ok=True)
+                raise
+
+        @router.post("/batches/{batch_id}/save-to-templates")
+        async def save_batch_to_templates(batch_id: str, request: Request) -> dict[str, Any]:
+            if self.save_to_template_library is None:
+                raise HTTPException(status_code=503, detail="共享模板库未启用")
+            payload = await _read_json_body(request, allow_empty=True)
+            indices = payload.get("indices")
+            selected_set: set[int] | None = None
+            if indices is not None:
+                if not isinstance(indices, list) or any(isinstance(i, bool) or not isinstance(i, int) for i in indices):
+                    raise HTTPException(status_code=400, detail="indices 必须是整数数组")
+                selected_set = set(indices)
+            prefix = payload.get("name_prefix")
+            if prefix is None:
+                prefix = payload.get("tag", "")
+            if not isinstance(prefix, str) or len(prefix) > 60:
+                raise HTTPException(status_code=400, detail="模板名称前缀不能超过 60 个字符")
+            clean_prefix = prefix.strip()
+
+            batch_dir, state = self._owned_state(batch_id, request)
+            done_items = [
+                state["items"][k]
+                for k in sorted(state["items"], key=lambda x: int(x))
+                if state["items"][k].get("status") == "done"
+                and (selected_set is None or int(k) in selected_set)
+            ]
+            if not done_items:
+                raise HTTPException(status_code=409, detail="没有可存入模板库的已完成图片")
+
+            saved_records: list[dict[str, Any]] = []
+            failed: list[dict[str, Any]] = []
+            effective_prefix = clean_prefix or state.get("name_prefix", "").strip()
+
+            for item in done_items:
+                src = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
+                if src.parent != (batch_dir / "outputs").resolve() or not src.is_file():
+                    failed.append({"index": int(item["index"]), "error": "成品文件不存在"})
+                    continue
+                base_stem = Path(item.get("output_name") or item.get("original_name") or f"模板{item['index']}").stem
+                if clean_prefix and not base_stem.startswith(clean_prefix):
+                    template_name = f"{clean_prefix}-{base_stem}"[:80]
+                elif effective_prefix and not base_stem.startswith(effective_prefix):
+                    template_name = f"{effective_prefix}-{base_stem}"[:80]
+                else:
+                    template_name = base_stem[:80]
+                try:
+                    record = await run_in_threadpool(
+                        self.save_to_template_library,
+                        src,
+                        name=template_name,
+                        source="template_studio",
+                    )
+                    saved_records.append(record)
+                except HTTPException:
+                    # Propagate OSS configuration / availability errors (e.g. 503) directly.
+                    if not saved_records:
+                        raise
+                    failed.append({"index": int(item["index"]), "error": "共享模板库暂时不可用"})
+                except Exception as exc:
+                    LOGGER.warning("模板工坊批量入库单张失败：%s/%s", batch_id, item["index"], exc_info=True)
+                    failed.append({"index": int(item["index"]), "error": str(exc) or "入库失败"})
+
+            return {
+                "saved_count": len(saved_records),
+                "template_ids": [str(rec["id"]) for rec in saved_records],
+                "templates": saved_records,
+                "failed": failed,
+            }
+
+        return router

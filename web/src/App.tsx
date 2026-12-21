@@ -17,6 +17,7 @@ import { followTask, taskResponse, TaskRequestError, loadRecentComposition, auto
 import { ExportProgress, type ExportState } from './ExportProgress'
 
 const NamingTool = lazy(() => import('./NamingTool'))
+const TemplateStudio = lazy(() => import('./TemplateStudio'))
 
 type Mode = 'auto' | 'overlay' | 'cutout' | 'template_replace'
 type TemplateMode = 'auto' | 'overlay' | 'cutout'
@@ -279,7 +280,7 @@ export function TemplateLibrary({
                 <span className="template-card-preview-hint"><Icon name="zoom" size={12} /> 预览</span>
               </button>
               <button className="template-card-check" type="button" disabled={busy || selectedIds.includes(item.id)} onClick={() => onSelect(item)} aria-pressed={selectedIds.includes(item.id)} aria-label={selectedIds.includes(item.id) ? `模板 ${item.name} 已在队列中` : `选择模板 ${item.name}`}><Icon name="check" size={11} /></button>
-              <div className="template-card-meta"><strong title={item.name}>{item.name}</strong><small>{selectedIds.includes(item.id) ? '已在队列中' : item.source === 'template_replace' ? '模板替换生成 · 可勾选' : '已上传模板 · 可勾选'}</small></div>
+              <div className="template-card-meta"><strong title={item.name}>{item.name}</strong><small>{selectedIds.includes(item.id) ? '已在队列中' : item.source === 'template_replace' ? '模板替换生成 · 可勾选' : item.source === 'template_studio' ? '模板工坊生成 · 可勾选' : '已上传模板 · 可勾选'}</small></div>
               <button className="template-card-delete" type="button" onClick={() => onDelete(item)} aria-label={`删除模板 ${item.name}`}><Icon name="close" size={12} /></button>
             </article>
           ))}
@@ -575,6 +576,7 @@ function App() {
   const [account, setAccount] = useState<Account | null>()
   const [accountOpen, setAccountOpen] = useState(false)
   const [converterOpen, setConverterOpen] = useState(false)
+  const [studioOpen, setStudioOpen] = useState(false)
   const [namingOpen, setNamingOpen] = useState<boolean | null>(null)
   const [resultAction, setResultAction] = useState('')
   const [resultNotice, setResultNotice] = useState('')
@@ -632,7 +634,7 @@ function App() {
     noticeTimerRef.current = window.setTimeout(() => setLibraryNotice(''), 3600)
   }
   const templateRetryRef = useRef<number | undefined>(undefined)
-  const loadTemplates = async (force = false, attempt = 0) => {
+  const loadTemplates = async (force = false, attempt = 0): Promise<boolean> => {
     window.clearTimeout(templateRetryRef.current)
     try {
       const response = await fetch(`/api/templates${force ? '?refresh=true' : ''}`, { signal: AbortSignal.timeout(20_000) })
@@ -642,7 +644,7 @@ function App() {
         if (response.status === 503 && attempt < 3) {
           flashNotice('模板目录正在同步，稍后自动重试')
           templateRetryRef.current = window.setTimeout(() => { void loadTemplates(false, attempt + 1) }, 3000)
-          return
+          return false
         }
         throw new Error(message)
       }
@@ -650,15 +652,17 @@ function App() {
       setTemplates(payload.templates || [])
       setError('')
       if (payload.stale) flashNotice('已显示上次成功加载的模板，可稍后点击刷新更新')
+      return true
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '模板库读取失败')
+      return false
     } finally {
       setLibraryLoading(false)
     }
   }
   useEffect(() => { void loadTemplates(); return () => window.clearTimeout(templateRetryRef.current) }, [])
   useEffect(() => {
-    if (accountOpen || (!lightbox && !pickerOpen && !slotEditorOpen && !archiveOpen && !converterOpen)) return
+    if (accountOpen || (!lightbox && !pickerOpen && !slotEditorOpen && !archiveOpen && !converterOpen && !studioOpen)) return
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') {
         if (lightbox) setLightbox(null)
@@ -674,7 +678,7 @@ function App() {
       document.body.style.overflow = previousOverflow
       document.removeEventListener('keydown', closeOnEscape)
     }
-  }, [lightbox, pickerOpen, slotEditorOpen, archiveOpen, converterOpen, accountOpen])
+  }, [lightbox, pickerOpen, slotEditorOpen, archiveOpen, converterOpen, studioOpen, accountOpen])
   useEffect(() => {
     fetch('/api/demo-available')
       .then((response) => response.ok ? response.json() : { available: false })
@@ -1200,6 +1204,7 @@ function App() {
           <span>FRAME<span>/</span>FOOD</span>
         </a>
         <div className="topbar-right">
+          <button className="toolbar-button studio-entry" type="button" onClick={() => setStudioOpen(true)}>模板工坊</button>
           <button className="toolbar-button" type="button" onClick={() => setNamingOpen(true)}>命名器</button>
           <button className="toolbar-button" type="button" onClick={() => setConverterOpen(true)}>照片格式转换</button>
           <button className="toolbar-button archive-entry" type="button" onClick={() => setArchiveOpen(true)}>合成空间站</button>
@@ -1357,7 +1362,7 @@ function App() {
                 </div>}
               </div>
             ) : (
-              <IdleHistoryWall paused={!!lightbox || accountOpen || archiveOpen || converterOpen || !!namingOpen || pickerOpen || slotEditorOpen} onPreview={setLightbox} />
+              <IdleHistoryWall paused={!!lightbox || accountOpen || archiveOpen || converterOpen || studioOpen || !!namingOpen || pickerOpen || slotEditorOpen} onPreview={setLightbox} />
             )}
           </div>
           {resultUrl ? (
@@ -1413,6 +1418,40 @@ function App() {
       )}
       {namingOpen !== null && <Suspense fallback={null}>
         <NamingTool open={namingOpen} onClose={() => setNamingOpen(false)} />
+      </Suspense>}
+      {studioOpen && <Suspense fallback={null}>
+        <TemplateStudio
+          onClose={() => setStudioOpen(false)}
+          onSavedToTemplates={async (savedTemplates, { jumpToCompose }) => {
+            const refreshed = await loadTemplates(true)
+            if (jumpToCompose && savedTemplates.length > 0) {
+              const picked = await pickFromLibrary(savedTemplates)
+              if (!picked) {
+                return {
+                  ok: false,
+                  warning: '已存入共享模板库，但自动载入到海报合成队列失败，请返回后手动刷新并选择模板',
+                }
+              }
+              setStudioOpen(false)
+              if (!refreshed) {
+                flashNotice(`已带入 ${savedTemplates.length} 个模板，但刷新模板库列表失败，请手动刷新`)
+                return {
+                  ok: true,
+                  warning: '已存入并带入队列，但刷新模板库列表失败，请手动刷新',
+                }
+              }
+              flashNotice(`已从模板工坊带入 ${savedTemplates.length} 个模板，可直接合成海报`)
+              return { ok: true }
+            }
+            if (!refreshed) {
+              return {
+                ok: false,
+                warning: '已存入共享模板库，但刷新模板库列表失败，请手动刷新',
+              }
+            }
+            return { ok: true }
+          }}
+        />
       </Suspense>}
       {converterOpen && <PhotoConverter onClose={() => setConverterOpen(false)} />}
       {archiveOpen && <CompositionArchive onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}

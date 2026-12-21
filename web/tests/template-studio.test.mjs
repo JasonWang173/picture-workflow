@@ -1,0 +1,534 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { fileURLToPath } from 'node:url'
+import { build } from 'rolldown'
+
+async function load(name) {
+  const result = await build({
+    input: fileURLToPath(new URL(`../src/${name}.ts`, import.meta.url)),
+    write: false,
+    platform: 'node',
+    output: { format: 'esm' },
+  })
+  const js = result.output.find((item) => item.type === 'chunk').code
+  return import(`data:text/javascript;base64,${Buffer.from(js).toString('base64')}`)
+}
+
+const recipeMod = await load('studioRecipe')
+const canvasMod = await load('studioCanvas')
+const requestMod = await load('studioRequest')
+
+test('studioRecipe defaults, override merge immutability, feature count and undo/redo history', () => {
+  const base = recipeMod.createDefaultRecipe()
+  assert.equal(base.version, 1)
+  assert.equal(base.compression.enabled, true)
+  assert.equal(base.compression.target_kb, 300)
+  assert.equal(recipeMod.countEnabledFeatures(base), 1)
+
+  const wm = recipeMod.createDefaultWatermark({ id: 'wm-1', logo_id: 'logo-abc', offset_x_pct: -3, offset_y_pct: -3 })
+  const txt = recipeMod.createDefaultText({ id: 'txt-1', content: '默认标语', offset_y_pct: -5 })
+  const rich = {
+    ...base,
+    resize_crop: { ...base.resize_crop, enabled: true, mode: 'preset', preset: '1280x720' },
+    watermarks: [wm],
+    texts: [txt],
+  }
+  assert.equal(recipeMod.countEnabledFeatures(rich), 4)
+
+  const summary = recipeMod.summarizeRecipeFeatures(rich)
+  assert.deepEqual(summary.featureLabels, ['裁剪/尺寸/旋转', '水印 ×1', '文字 ×1', '保真压缩'])
+  assert.match(summary.sizeLabel, /1280 × 720/)
+  assert.match(summary.compressionLabel, /≤ 300 KB/)
+
+  // Per-image override merge does NOT mutate base recipe
+  const ov = recipeMod.patchImageOverride(undefined, {
+    resize_crop: { offset_x_pct: 25, rotate: 90 },
+    watermarks: { 'wm-1': { anchor: 'top_left', offset_x_pct: 4 } },
+    texts: { 'txt-1': { content: '单图定制文案', offset_y_pct: -12 } },
+  })
+  assert.equal(recipeMod.hasImageOverride(ov), true)
+  assert.equal(recipeMod.hasImageOverride({ resize_crop: {}, watermarks: {}, texts: {} }), false)
+
+  const merged = recipeMod.mergeRecipeOverride(rich, ov)
+  assert.equal(rich.resize_crop.offset_x_pct, 0)
+  assert.equal(rich.texts[0].content, '默认标语')
+  assert.equal(merged.resize_crop.offset_x_pct, 25)
+  assert.equal(merged.resize_crop.rotate, 90)
+  assert.equal(merged.watermarks[0].anchor, 'top_left')
+  assert.equal(merged.watermarks[0].offset_x_pct, 4)
+  assert.equal(merged.texts[0].content, '单图定制文案')
+  assert.equal(merged.texts[0].offset_y_pct, -12)
+
+  // Immutable Undo/Redo history with bounded cap and replacePresent
+  let hist = recipeMod.createHistory(1, 3)
+  assert.equal(recipeMod.canUndo(hist), false)
+  assert.equal(recipeMod.canRedo(hist), false)
+  hist = recipeMod.pushHistory(hist, 2)
+  hist = recipeMod.pushHistory(hist, 3)
+  hist = recipeMod.pushHistory(hist, 4)
+  hist = recipeMod.pushHistory(hist, 5)
+  assert.equal(hist.past.length, 3) // bounded at limit=3
+  hist = recipeMod.replaceHistoryPresent(hist, 55)
+  assert.equal(hist.present, 55)
+  assert.equal(hist.past.length, 3)
+
+  hist = recipeMod.undoHistory(hist)
+  assert.equal(hist.present, 4)
+  assert.equal(recipeMod.canRedo(hist), true)
+  hist = recipeMod.redoHistory(hist)
+  assert.equal(hist.present, 55)
+  hist = recipeMod.undoHistory(hist)
+  hist = recipeMod.pushHistory(hist, 99) // clears redo branch
+  assert.equal(recipeMod.canRedo(hist), false)
+  assert.equal(hist.present, 99)
+})
+
+test('studioCanvas coordinates match backend studio_engine.py formulas 1:1', () => {
+  // 1. Rotation swap + cover crop focal offset parity with studio_engine._apply_geometry
+  const rcCover = {
+    ...recipeMod.createDefaultRecipe().resize_crop,
+    enabled: true,
+    mode: 'custom',
+    width: 400,
+    height: 400,
+    fit: 'cover',
+    rotate: 90,
+    offset_y_pct: -100,
+  }
+  // 800x400 rotated 90° -> 400x800; cover into 400x400 -> scaledW=400, scaledH=800, slackY=400.
+  const topPlacement = canvasMod.computeImagePlacement(800, 400, rcCover)
+  assert.equal(topPlacement.transformedW, 400)
+  assert.equal(topPlacement.transformedH, 800)
+  assert.equal(topPlacement.cropTop, 0)
+  assert.equal(topPlacement.drawY, 0)
+
+  const midPlacement = canvasMod.computeImagePlacement(800, 400, { ...rcCover, offset_y_pct: 0 })
+  assert.equal(midPlacement.cropTop, 200)
+  assert.equal(midPlacement.drawY, -200)
+
+  const botPlacement = canvasMod.computeImagePlacement(800, 400, { ...rcCover, offset_y_pct: 100 })
+  assert.equal(botPlacement.cropTop, 400)
+  assert.equal(botPlacement.drawY, -400)
+
+  // Dragging image down by +100px in cover mode shifts crop window up -> offset_y_pct moves from 0 to -50
+  const dragged = canvasMod.applyCropDragDelta(midPlacement, 0, 0, 0, 100)
+  assert.equal(dragged.offset_y_pct, -50)
+
+  // 2. Contain letterboxing parity
+  const rcContain = {
+    ...recipeMod.createDefaultRecipe().resize_crop,
+    enabled: true,
+    mode: 'custom',
+    width: 600,
+    height: 600,
+    fit: 'contain',
+    offset_x_pct: 0,
+    offset_y_pct: 0,
+  }
+  const contain = canvasMod.computeImagePlacement(600, 300, rcContain)
+  assert.equal(contain.scaledW, 600)
+  assert.equal(contain.scaledH, 300)
+  assert.equal(contain.drawX, 0)
+  assert.equal(contain.drawY, 150)
+
+  // 3. Nine-grid anchor formula parity with studio_engine.compute_anchor_position + inverse round-trip
+  const W = 1280
+  const H = 720
+  const ew = 200
+  const eh = 80
+  assert.deepEqual(canvasMod.computeAnchorPosition(W, H, ew, eh, 'top_left', 3, 5), {
+    x: Math.round(0.03 * W),
+    y: Math.round(0.05 * H),
+  })
+  assert.deepEqual(canvasMod.computeAnchorPosition(W, H, ew, eh, 'bottom_right', -3, -3), {
+    x: Math.round(W - ew - 0.03 * W),
+    y: Math.round(H - eh - 0.03 * H),
+  })
+  assert.deepEqual(canvasMod.computeAnchorPosition(W, H, ew, eh, 'center', 0, 0), {
+    x: (W - ew) / 2,
+    y: (H - eh) / 2,
+  })
+
+  for (const anchor of Object.keys(recipeMod.ANCHOR_COORDS)) {
+    const pos = canvasMod.computeAnchorPosition(W, H, ew, eh, anchor, -7.5, 11.25)
+    const inv = canvasMod.inverseAnchorOffset(W, H, ew, eh, anchor, pos.x, pos.y)
+    const roundTrip = canvasMod.computeAnchorPosition(W, H, ew, eh, anchor, inv.offset_x_pct, inv.offset_y_pct)
+    assert.ok(Math.abs(roundTrip.x - pos.x) <= 1)
+    assert.ok(Math.abs(roundTrip.y - pos.y) <= 1)
+  }
+
+  // 4. CJK-aware wrapping & hit-test z-order
+  const lines = canvasMod.wrapTextParagraph('招牌红烧肉配秘制梅干菜测试', 60, (s) => s.length * 12)
+  assert.equal(lines.length, 3)
+  assert.ok(lines.every((l) => l.length <= 5))
+
+  const hit = canvasMod.hitTestCanvas(
+    [
+      { kind: 'watermark', id: 'wm-1', x: 100, y: 100, w: 120, h: 120, anchor: 'top_left' },
+      { kind: 'text', id: 'txt-1', x: 110, y: 110, w: 120, h: 40, anchor: 'top_left' },
+    ],
+    130,
+    125,
+  )
+  assert.deepEqual({ kind: hit.kind, id: hit.id }, { kind: 'text', id: 'txt-1' })
+})
+
+test('studioRequest local folder export writes into fresh timestamped subfolder without overwriting originals', async () => {
+  const folderName = requestMod.formatExportSubfolderName(Date.UTC(2026, 11, 18, 8, 30, 45))
+  assert.equal(folderName, '模板工坊导出_20261218_163045')
+
+  // Mock FileSystemDirectoryHandle tree
+  const writtenFiles = new Map()
+  const createdSubfolders = []
+  const makeDir = (name, existingDirs = new Set(), existingFiles = new Set()) => ({
+    name,
+    async getDirectoryHandle(child, opts) {
+      if (!opts?.create && !existingDirs.has(child)) {
+        const err = new Error('missing')
+        err.name = 'NotFoundError'
+        throw err
+      }
+      existingDirs.add(child)
+      createdSubfolders.push(child)
+      return makeDir(child, new Set(), existingFiles)
+    },
+    async getFileHandle(filename, opts) {
+      if (!opts?.create && !existingFiles.has(filename)) {
+        const err = new Error('missing')
+        err.name = 'NotFoundError'
+        throw err
+      }
+      existingFiles.add(filename)
+      return {
+        async createWritable() {
+          const chunks = []
+          return {
+            async write(blob) {
+              chunks.push(new Uint8Array(await blob.arrayBuffer()))
+            },
+            async close() {
+              writtenFiles.set(`${name}/${filename}`, chunks)
+            },
+            async abort() {},
+          }
+        },
+      }
+    },
+  })
+
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/items/2/output')) {
+      return new Response('missing', { status: 404 })
+    }
+    return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { 'Content-Type': 'image/jpeg' } })
+  }
+  try {
+    const batch = {
+      id: '0123456789abcdef',
+      batch_id: '0123456789abcdef',
+      status: 'done',
+      items: [
+        { index: 1, status: 'done', output_name: 'dish.jpg', format: 'jpeg', output_url: '/api/studio/batches/0123456789abcdef/items/1/output' },
+        { index: 2, status: 'done', output_name: 'dish.jpg', format: 'jpeg', output_url: '/api/studio/batches/0123456789abcdef/items/2/output' },
+        { index: 3, status: 'done', output_name: 'dish.jpg', format: 'jpeg', output_url: '/api/studio/batches/0123456789abcdef/items/3/output' },
+      ],
+    }
+    // Pre-populate an existing 'dish.jpg' on disk to verify we NEVER overwrite existing files
+    const result = await requestMod.exportStudioBatchToLocalFolder(batch, {
+      pickDirectory: async () => makeDir('root', new Set(), new Set(['dish.jpg'])),
+    })
+    assert.equal(createdSubfolders.length, 1)
+    assert.match(result.folderName, /^模板工坊导出_\d{8}_\d{6}_[a-z0-9]{4}$/)
+    assert.equal(result.succeeded, 2)
+    assert.equal(result.failed.length, 1)
+    assert.equal(result.failed[0].index, 2)
+    assert.equal(writtenFiles.has(`${result.folderName}/dish.jpg`), false)
+    assert.equal(writtenFiles.has(`${result.folderName}/dish_1.jpg`), true)
+    assert.equal(writtenFiles.has(`${result.folderName}/dish_2.jpg`), true)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('runStreamingStudioBatch uploads temp assets, bounded items with overrides, starts and polls to done', async () => {
+  const calls = []
+  let pollStep = 0
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method || 'GET'
+    const path = String(url)
+    calls.push(`${method} ${path}`)
+    if (method === 'POST' && path === '/api/studio/batches') {
+      return new Response(JSON.stringify({ id: '0123456789abcdef', batch_id: '0123456789abcdef', status: 'uploading', total: 2, uploaded: 0, done: 0, succeeded: 0, failed: 0, items: [] }), { status: 201 })
+    }
+    if (method === 'POST' && path.endsWith('/assets')) {
+      return new Response(JSON.stringify({ asset_key: 'badge-1', width: 64, height: 64, size_bytes: 12 }), { status: 201 })
+    }
+    if (method === 'PUT' && path.includes('/items/')) {
+      const form = init.body
+      assert.ok(form instanceof FormData)
+      if (path.endsWith('/items/1')) {
+        assert.equal(JSON.parse(String(form.get('override'))).resize_crop.offset_x_pct, 20)
+      }
+      return new Response(JSON.stringify({ batch_id: '0123456789abcdef', index: 1, status: 'queued' }), { status: 200 })
+    }
+    if (method === 'POST' && path.endsWith('/start')) {
+      return new Response(JSON.stringify({ id: '0123456789abcdef', batch_id: '0123456789abcdef', status: 'processing', total: 2, uploaded: 2, done: 1, succeeded: 1, failed: 0, items: [] }), { status: 200 })
+    }
+    if (method === 'GET' && path === '/api/studio/batches/0123456789abcdef') {
+      pollStep += 1
+      return new Response(JSON.stringify({
+        id: '0123456789abcdef',
+        batch_id: '0123456789abcdef',
+        status: pollStep >= 1 ? 'done' : 'processing',
+        total: 2,
+        uploaded: 2,
+        done: 2,
+        succeeded: 2,
+        failed: 0,
+        items: [],
+      }), { status: 200 })
+    }
+    throw new Error(`Unexpected fetch: ${method} ${path}`)
+  }
+  try {
+    const recipe = recipeMod.createDefaultRecipe()
+    recipe.watermarks = [recipeMod.createDefaultWatermark({ id: 'wm-t', source_type: 'temp', asset_key: 'badge-1' })]
+    const uploads = []
+    const tempMap = new Map([['badge-1', new File(['png'], 'badge.png', { type: 'image/png' })]])
+    const finalStatus = await requestMod.runStreamingStudioBatch({
+      items: [
+        { file: new File(['a'], 'a.jpg', { type: 'image/jpeg' }), override: { resize_crop: { offset_x_pct: 20 } } },
+        { file: new File(['b'], 'b.jpg', { type: 'image/jpeg' }) },
+      ],
+      recipe,
+      tempWatermarks: tempMap,
+      namePrefix: '双12',
+      onUploadProgress: (done, total) => uploads.push([done, total]),
+    })
+    assert.equal(finalStatus.status, 'done')
+    assert.equal(finalStatus.succeeded, 2)
+    assert.deepEqual(uploads, [[1, 2], [2, 2]])
+    assert.ok(calls.includes('POST /api/studio/batches/0123456789abcdef/assets'))
+    assert.ok(calls.includes('PUT /api/studio/batches/0123456789abcdef/items/1'))
+    assert.ok(calls.includes('PUT /api/studio/batches/0123456789abcdef/items/2'))
+    assert.ok(calls.includes('POST /api/studio/batches/0123456789abcdef/start'))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('P1/P2 fixes: half-pixel rounding, dimension bounds, watermark cap, PNG warning, override temp asset, and concurrent local folder export', async () => {
+  // P2-11: Half-pixel rounding matches backend _round_px (round half up)
+  assert.equal(canvasMod.roundPx(40.5), 41)
+  assert.equal(canvasMod.roundPx(41.5), 42)
+  assert.deepEqual(canvasMod.computeAnchorPosition(101, 101, 20, 20, 'center', 0, 0), { x: 41, y: 41 })
+  assert.deepEqual(canvasMod.computeAnchorPosition(103, 103, 20, 20, 'center', 0, 0), { x: 42, y: 42 })
+
+  // P1-10: Dimension parity & 8MP / 4096px validation + watermark MAX_OUTPUT_EDGE clamp
+  const percentDims = canvasMod.resolveCanvasDimensions(2500, 2000, {
+    ...recipeMod.createDefaultRecipe().resize_crop,
+    enabled: true,
+    mode: 'percent',
+    percent: 200,
+  })
+  assert.deepEqual({ canvasW: percentDims.canvasW, canvasH: percentDims.canvasH }, { canvasW: 5000, canvasH: 4000 })
+  assert.match(canvasMod.validateCanvasDimensions(percentDims.canvasW, percentDims.canvasH), /4096/)
+  assert.match(canvasMod.validateCanvasDimensions(3500, 3500), /8\.0MP/)
+  assert.equal(canvasMod.validateCanvasDimensions(1280, 720), null)
+
+  // Very tall watermark is proportionally clamped within MAX_OUTPUT_EDGE (4096)
+  const wmSize = canvasMod.resolveWatermarkSize(4000, 2000, 100, 500, 50, 'width')
+  assert.ok(wmSize.targetW <= 4096 && wmSize.targetH <= 4096)
+  assert.equal(wmSize.targetH, 4096)
+
+  // P1-9: PNG + target_kb surfaces explicit lossless warning
+  const pngRecipe = recipeMod.createDefaultRecipe()
+  pngRecipe.compression = { enabled: true, mode: 'target_kb', target_kb: 300, quality: 92, output_format: 'png' }
+  const pngSummary = recipeMod.summarizeRecipeFeatures(pngRecipe)
+  assert.ok(pngSummary.pngTargetKbWarning)
+  assert.match(pngSummary.pngTargetKbWarning, /无损 PNG/)
+  assert.match(pngSummary.compressionLabel, /仅对 JPG 生效/)
+
+  // P1-6: Temp watermark disabled in base recipe but enabled via per-image override MUST still be uploaded
+  const uploadedAssets = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method || 'GET'
+    const path = String(url)
+    if (method === 'POST' && path === '/api/studio/batches') {
+      return new Response(JSON.stringify({ id: 'aaaa1111bbbb2222', batch_id: 'aaaa1111bbbb2222', status: 'uploading', total: 1, uploaded: 0, done: 0, succeeded: 0, failed: 0, items: [] }), { status: 201 })
+    }
+    if (method === 'POST' && path.endsWith('/assets')) {
+      uploadedAssets.push(String(init.body.get('asset_key')))
+      return new Response(JSON.stringify({ asset_key: 'ov-badge', width: 64, height: 64, size_bytes: 12 }), { status: 201 })
+    }
+    if (method === 'PUT' && path.includes('/items/')) {
+      return new Response(JSON.stringify({ batch_id: 'aaaa1111bbbb2222', index: 1, status: 'queued' }), { status: 200 })
+    }
+    if (method === 'POST' && path.endsWith('/start')) {
+      return new Response(JSON.stringify({ id: 'aaaa1111bbbb2222', batch_id: 'aaaa1111bbbb2222', status: 'done', total: 1, uploaded: 1, done: 1, succeeded: 1, failed: 0, items: [] }), { status: 200 })
+    }
+    if (path.includes('/items/1/output')) {
+      return new Response(new Uint8Array([9, 8, 7]), { status: 200 })
+    }
+    throw new Error(`Unexpected fetch: ${method} ${path}`)
+  }
+  try {
+    const ovRecipe = recipeMod.createDefaultRecipe()
+    ovRecipe.watermarks = [
+      recipeMod.createDefaultWatermark({ id: 'wm-ov', enabled: false, source_type: 'temp', asset_key: 'ov-badge' }),
+    ]
+    await requestMod.runStreamingStudioBatch({
+      items: [
+        {
+          file: new File(['img'], 'a.jpg', { type: 'image/jpeg' }),
+          override: { watermarks: { 'wm-ov': { enabled: true } } },
+        },
+      ],
+      recipe: ovRecipe,
+      tempWatermarks: new Map([['ov-badge', new File(['png'], 'ov.png', { type: 'image/png' })]]),
+    })
+    assert.deepEqual(uploadedAssets, ['ov-badge'])
+
+    // P1-8: Pre-acquired parentDir skips showDirectoryPicker AND concurrent exports in the same ms create distinct subfolders
+    const existingDirs = new Set()
+    const sharedParent = {
+      name: 'shared-root',
+      async getDirectoryHandle(child, opts) {
+        await new Promise((r) => setTimeout(r, 5))
+        if (!opts?.create && !existingDirs.has(child)) {
+          const err = new Error('missing')
+          err.name = 'NotFoundError'
+          throw err
+        }
+        existingDirs.add(child)
+        const files = new Set()
+        return {
+          name: child,
+          async getFileHandle(filename, fopts) {
+            if (!fopts?.create && !files.has(filename)) {
+              const err = new Error('missing')
+              err.name = 'NotFoundError'
+              throw err
+            }
+            files.add(filename)
+            return {
+              async createWritable() {
+                return { async write() {}, async close() {}, async abort() {} }
+              },
+            }
+          },
+        }
+      },
+    }
+    const mkBatch = (id) => ({
+      id,
+      batch_id: id,
+      status: 'done',
+      items: [{ index: 1, status: 'done', output_name: 'a.jpg', format: 'jpeg', output_url: `/api/studio/batches/${id}/items/1/output` }],
+    })
+    const [exp1, exp2] = await Promise.all([
+      requestMod.exportStudioBatchToLocalFolder(mkBatch('1111aaaa2222bbbb'), { parentDir: sharedParent }),
+      requestMod.exportStudioBatchToLocalFolder(mkBatch('3333cccc4444dddd'), { parentDir: sharedParent }),
+    ])
+    assert.notEqual(exp1.folderName, exp2.folderName)
+    assert.match(exp1.folderName, /^模板工坊导出_\d{8}_\d{6}_[a-z0-9]{4}/)
+    assert.match(exp2.folderName, /^模板工坊导出_\d{8}_\d{6}_[a-z0-9]{4}/)
+    assert.equal(exp1.succeeded, 1)
+    assert.equal(exp2.succeeded, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('Round-2 convergence: long word break, odd cover parity, original PNG hint, explicit override clear, and upload 429 retry/abort', async () => {
+  // 1. Long spaceless first word breaks character-by-character within maxWidth
+  const longLines = canvasMod.wrapTextParagraph('SUPERLONGWORD1234567890', 50, (s) => s.length * 10)
+  assert.ok(longLines.length > 1)
+  assert.equal(longLines.join(''), 'SUPERLONGWORD1234567890')
+  assert.ok(longLines.every((l) => l.length * 10 <= 50))
+
+  // 2. Odd 65x64 -> 64x64 cover crop parity (cropLeft === 1, drawX === -1)
+  const oddPlacement = canvasMod.computeImagePlacement(65, 64, {
+    ...recipeMod.createDefaultRecipe().resize_crop,
+    enabled: true,
+    mode: 'custom',
+    width: 64,
+    height: 64,
+    fit: 'cover',
+    offset_x_pct: 0,
+    offset_y_pct: 0,
+  })
+  assert.equal(oddPlacement.cropLeft, 1)
+  assert.equal(oddPlacement.drawX, -1)
+
+  // 2b. Tilted watermark rotated bounds exact 1px parity with backend studio_engine._rotate_rgba_hq
+  assert.deepEqual(canvasMod.computeRotatedBounds(20, 20, -30), { width: 27, height: 27 })
+  assert.deepEqual(canvasMod.computeRotatedBounds(100, 40, 45), { width: 99, height: 99 })
+  assert.deepEqual(canvasMod.computeRotatedBounds(37, 19, -60), { width: 35, height: 42 })
+  assert.deepEqual(canvasMod.computeRotatedBounds(64, 32, 15), { width: 70, height: 47 })
+  assert.deepEqual(canvasMod.computeRotatedBounds(51, 29, 90), { width: 29, height: 51 })
+
+  // 3. originalPngHint shown when output_format='original' + target_kb
+  const origRec = recipeMod.createDefaultRecipe()
+  origRec.compression = { enabled: true, mode: 'target_kb', target_kb: 300, quality: 92, output_format: 'original' }
+  const origSummary = recipeMod.summarizeRecipeFeatures(origRec)
+  assert.ok(origSummary.originalPngHint)
+  assert.match(origSummary.originalPngHint, /PNG/)
+
+  // 4. retryStudioBatchItem sends explicit `{ override: {} }` when clearing (null/{}), omits body when undefined
+  const retryBodies = []
+  let item1Attempts = 0
+  let cancelledBatch = false
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method || 'GET'
+    const path = String(url)
+    if (path.endsWith('/retry')) {
+      retryBodies.push(init.body ?? null)
+      return new Response(JSON.stringify({ status: 'queued' }), { status: 200 })
+    }
+    if (method === 'POST' && path === '/api/studio/batches') {
+      return new Response(JSON.stringify({ id: '9999aaaa8888bbbb', batch_id: '9999aaaa8888bbbb', status: 'uploading', total: 2, uploaded: 0, done: 0, succeeded: 0, failed: 0, items: [] }), { status: 201 })
+    }
+    if (method === 'PUT' && path.endsWith('/items/1')) {
+      item1Attempts += 1
+      if (item1Attempts === 1) {
+        return new Response(JSON.stringify({ detail: 'busy' }), { status: 429, headers: { 'Retry-After': '0.01' } })
+      }
+      return new Response(JSON.stringify({ status: 'queued' }), { status: 200 })
+    }
+    if (method === 'PUT' && path.endsWith('/items/2')) {
+      return new Response(JSON.stringify({ detail: 'bad file' }), { status: 400 })
+    }
+    if (method === 'POST' && path.endsWith('/cancel')) {
+      cancelledBatch = true
+      return new Response(JSON.stringify({ status: 'cancelled' }), { status: 200 })
+    }
+    throw new Error(`Unexpected fetch: ${method} ${path}`)
+  }
+  try {
+    await requestMod.retryStudioBatchItem('9999aaaa8888bbbb', 1, null)
+    await requestMod.retryStudioBatchItem('9999aaaa8888bbbb', 1, {})
+    await requestMod.retryStudioBatchItem('9999aaaa8888bbbb', 1)
+    assert.deepEqual(retryBodies, ['{"override":{}}', '{"override":{}}', null])
+
+    // 5. Dual-lane upload retries transient 429 on lane 1, and cancels server batch cleanly when lane 2 fails 400
+    await assert.rejects(
+      () =>
+        requestMod.runStreamingStudioBatch({
+          items: [
+            { file: new File(['a'], 'a.jpg', { type: 'image/jpeg' }) },
+            { file: new File(['b'], 'b.jpg', { type: 'image/jpeg' }) },
+          ],
+          recipe: recipeMod.createDefaultRecipe(),
+        }),
+      /bad file/,
+    )
+    assert.equal(cancelledBatch, true)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
