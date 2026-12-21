@@ -632,11 +632,8 @@ class StudioAPITest(unittest.TestCase):
         ]
         for p in self.patches:
             p.start()
-        server.studio_jobs.startup()
         self.client = TestClient(server.app)
         self.client.__enter__()
-        self.other_client = TestClient(server.app)
-        self.other_client.__enter__()
 
     def _wait_batch_done(self, batch_id: str, timeout: float = 10.0) -> dict:
         deadline = time.monotonic() + timeout
@@ -651,7 +648,6 @@ class StudioAPITest(unittest.TestCase):
         self.fail(f"Batch {batch_id} did not finish within {timeout}s; last={last}")
 
     def tearDown(self):
-        self.other_client.__exit__(None, None, None)
         self.client.__exit__(None, None, None)
         for p in reversed(self.patches):
             p.stop()
@@ -899,9 +895,11 @@ class StudioAPITest(unittest.TestCase):
         self.assertTrue(bool(by_idx[2]["error"]))
         self.assertEqual(by_idx[3]["status"], "done")
 
-        # 4. Workspace isolation: another client without cookie gets 404
-        self.assertEqual(self.other_client.get(f"/api/studio/batches/{batch_id}").status_code, 404)
-        self.assertEqual(self.other_client.get(f"/api/studio/batches/{batch_id}/download").status_code, 404)
+        # 4. Use a fresh cookie jar without starting a second lifespan on another
+        # event loop. Only the main client should shut down the shared runners.
+        with closing(TestClient(server.app)) as other:
+            self.assertEqual(other.get(f"/api/studio/batches/{batch_id}").status_code, 404)
+            self.assertEqual(other.get(f"/api/studio/batches/{batch_id}/download").status_code, 404)
 
         # 5. Single-item retry after fixing the corrupt input file on disk (simulating transient error recovery)
         valid_img2 = _encode_image(_make_split_photo(1000, 1000), "JPEG", quality=92)
