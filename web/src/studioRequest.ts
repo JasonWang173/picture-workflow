@@ -178,11 +178,8 @@ export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
   // Target limits on both renderers are decimal KB (300 KB = 300,000 bytes).
   if (bytes >= 1_000_000) return `${Math.floor(bytes / 1000) / 1000} MB`
-  if (bytes >= 1000) {
-    // Do not round a valid 299,999 byte result up to the strict 300 KB limit.
-    const rounded = Number((bytes / 1000).toFixed(1))
-    return `${rounded * 1000 > bytes && Number.isInteger(rounded) ? bytes / 1000 : rounded} KB`
-  }
+  // Preserve all bytes, including results just below the exclusive limit.
+  if (bytes >= 1000) return `${bytes / 1000} KB`
   return `${bytes} B`
 }
 
@@ -297,6 +294,7 @@ export async function requestStudioPreview(params: {
     format?: string
     bytes?: number
     original_bytes?: number
+    target_kb?: number | null
     quality?: number | null
     has_alpha?: boolean
     subsampling?: number | null
@@ -318,13 +316,20 @@ export async function requestStudioPreview(params: {
     throw new Error('预览文件大小异常或体积超限，请重新处理')
   }
   const originalBytes = Number(meta.original_bytes ?? response.headers.get('X-Studio-Original-Bytes') ?? params.file.size)
+  const config = params.recipe.compression
+  const format = String(meta.format ?? response.headers.get('X-Studio-Format') ?? '')
+  if (originalBytes !== params.file.size || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
+    || !['jpeg', 'png', 'webp'].includes(format) || (config.output_format !== 'original' && format !== config.output_format)
+    || (meta.target_kb !== undefined && meta.target_kb !== (config.enabled ? config.target_kb : null))) {
+    throw new Error('预览与当前图片或输出设置不一致，请重新处理')
+  }
   const qualityRaw = meta.quality ?? response.headers.get('X-Studio-Quality')
   return {
     blob,
     url: URL.createObjectURL(blob),
     width,
     height,
-    format: String(meta.format ?? response.headers.get('X-Studio-Format') ?? 'jpeg'),
+    format,
     bytes,
     originalBytes,
     quality: qualityRaw != null && qualityRaw !== '' ? Number(qualityRaw) : null,

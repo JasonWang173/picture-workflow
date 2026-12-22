@@ -939,13 +939,26 @@ class StudioJobs:
 
         @router.post("/preflight")
         async def preflight(request: Request) -> dict[str, Any]:
-            # Only unique, non-ASCII glyphs are needed, never full images or recipes.
+            # Older clients sent a bare font -> glyphs map. Validate the shared
+            # output settings once per batch, without rendering any image here.
             groups = await _read_json_body(request, max_bytes=65536)
-            if len(groups) > 32 or any(not _ASSET_KEY_RE.fullmatch(k) or not isinstance(v, str)
-                                       or len(v) > 1024 for k, v in groups.items()):
+            output = {}
+            if isinstance(groups.get("glyphs"), dict) or isinstance(groups.get("compression"), dict):
+                try:
+                    recipe = validate_recipe({"compression": groups.get("compression")})
+                    kb = target_kb(recipe)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                output = {"compression": recipe["compression"], "target_bytes": kb * 1000 if kb else None}
+                groups = groups.get("glyphs", {})
+            if not isinstance(groups, dict) or len(groups) > 32 or any(
+                not _ASSET_KEY_RE.fullmatch(k) or not isinstance(v, str) or len(v) > 1024 for k, v in groups.items()
+            ):
                 raise HTTPException(status_code=400, detail="字体预检参数无效")
             if sum(map(len, groups.values())) > 2048:
                 raise HTTPException(status_code=400, detail="请分组检查字体")
+            if not groups:
+                return {"missing": {}, "unavailable": [], **output}
 
             def check_fonts() -> dict[str, Any]:
                 with self._glyph_lock:
@@ -963,7 +976,7 @@ class StudioJobs:
                                     continue
                             if absent:
                                 missing[key] = absent
-                    return {"missing": missing, "unavailable": unavailable}
+                    return {"missing": missing, "unavailable": unavailable, **output}
 
             return await run_in_threadpool(check_fonts)
 
@@ -1235,6 +1248,7 @@ class StudioJobs:
                             estimated_bytes=est_bytes,
                         ).result()
                     )
+                    check_output_size(len(data), target_kb(parsed_recipe), meta.get("bytes"))
                 except StudioMemoryBudgetError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from None
                 except ValueError as exc:

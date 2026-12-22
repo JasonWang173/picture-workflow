@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 import server
-from food_compositor import core, execution, oss_rest
+from food_compositor import core, execution, oss_rest, studio_compression
 from food_compositor.request_limits import RequestLimits
 from food_compositor.storage_guard import StorageFull
 from food_compositor.studio_api import StudioJobs, _render_studio_item_worker
@@ -702,13 +702,24 @@ class StudioEngineTest(unittest.TestCase):
         noisy_bytes = _make_noisy_food_canvas(1080, 1920)
         self.assertGreater(len(noisy_bytes), 400_000)
 
-        # Target 300KB strictly met at exact 1080x1920
+        # Locked dimensions keep the original contract even when Q62 would not fit.
         recipe_300 = default_recipe()
         recipe_300["compression"].update(enabled=True, mode="target_kb", target_kb=300, output_format="jpeg")
+        recipe_300["resize_crop"].update(enabled=True, mode="percent", percent=100)
         out_300, meta_300 = render_studio_image(noisy_bytes, recipe_300)
         self.assertEqual((meta_300["width"], meta_300["height"]), (1080, 1920))
         self.assertLess(len(out_300), 300_000)
         self.assertTrue(out_300.startswith(b"\xff\xd8") and out_300.endswith(b"\xff\xd9"))
+
+        # The same image without a lock should retain detail at the new clarity floor.
+        recipe_300["resize_crop"]["enabled"] = False
+        flexible, meta = render_studio_image(noisy_bytes, recipe_300)
+        self.assertLess(len(flexible), 300_000)
+        self.assertGreaterEqual(meta["quality"], 62)
+        self.assertGreaterEqual(meta["width"], 1080 * 0.94)
+        self.assertAlmostEqual(meta["width"] / meta["height"], 1080 / 1920, places=3)
+        if meta["width"] != 1080:
+            self.assertIn("按比例缩小", " ".join(meta["warnings"]))
 
         # Custom target 150KB strictly met
         recipe_150 = default_recipe()
@@ -718,7 +729,7 @@ class StudioEngineTest(unittest.TestCase):
         self.assertLess(meta_150["width"], 1080)
         self.assertAlmostEqual(meta_150["width"] / meta_150["height"], 1080 / 1920, places=3)
         self.assertIn("按比例缩小", " ".join(meta_150["warnings"]))
-        self.assertGreaterEqual(meta_150["quality"], 55)
+        self.assertGreaterEqual(meta_150["quality"], 62)
 
         # Uncompressed JPEG uses quality=94, subsampling=0
         recipe_hq = default_recipe()
@@ -763,16 +774,103 @@ class StudioEngineTest(unittest.TestCase):
         image = Image.fromarray(rng.integers(0, 256, (2160, 3840, 3), dtype=np.uint8))
         raw = _encode_image(image, "JPEG", quality=93)
         self.assertGreater(len(raw), 1_500_000)
+        clarity = {}
         for strategy in ("clarity", "compact"):
             for kb in (300, 150, 80):
                 with self.subTest(strategy=strategy, kb=kb):
                     out, meta = render_studio_image(raw, {"compression": {"strategy": strategy, "target_kb": kb}})
                     self.assertLess(len(out), kb * 1000)
-                    self.assertGreaterEqual(meta["quality"], 55 if strategy == "clarity" else 45)
+                    self.assertGreaterEqual(meta["quality"], 62 if strategy == "clarity" else 45)
+                    if strategy == "clarity":
+                        clarity[kb] = len(out)
+                    else:
+                        self.assertLessEqual(len(out), clarity[kb])
                     self.assertEqual(meta["bytes"], len(out))
                     with Image.open(io.BytesIO(out)) as decoded:
                         self.assertEqual(decoded.size, (meta["width"], meta["height"]))
                         self.assertAlmostEqual(decoded.width / decoded.height, 16 / 9, delta=0.004)
+
+    def test_shared_png_reduction_preserves_soft_edges_and_compact_size(self):
+        # A noisy gradient with a transparent border and a translucent ring.
+        rng = np.random.default_rng(412)
+        x, y = np.meshgrid(np.arange(720), np.arange(600))
+        radius = np.hypot(x - 360, y - 300)
+        alpha = np.clip(255 * (253 - radius) / 3, 0, 255)
+        alpha[radius < 239] = 0
+        alpha = np.where(radius < 225, np.clip(255 * (225 - radius) / 7, 0, 255), alpha)
+        field = np.stack([238 - 185 * y / 600, 185 - 104 * y / 600, 69 + 103 * y / 600], axis=2)
+        image = Image.fromarray(np.clip(field + rng.normal(0, 6, field.shape), 0, 255).astype(np.uint8))
+        image.putalpha(Image.fromarray(alpha.astype(np.uint8)))
+        raw = _encode_image(image)
+        probes = []
+        for strategy in ("clarity", "compact"):
+            with patch.object(studio_compression, "_palette_png", wraps=studio_compression._palette_png) as palette:
+                out, meta = render_studio_image(raw, {"compression": {"strategy": strategy, "target_mb": 0.15}})
+                probes.append([(call.args[0].size, call.args[1]) for call in palette.call_args_list])
+            self.assertLess(len(out), 150_000)
+            self.assertTrue(meta["has_alpha"])
+            self.assertLess(meta["width"], 720)
+            with Image.open(io.BytesIO(out)) as decoded:
+                self.assertEqual(decoded.format, "PNG")
+                actual = decoded.convert("RGBA").getchannel("A")
+                expected = image.resize(decoded.size, Image.Resampling.LANCZOS).getchannel("A")
+                self.assertEqual(actual.tobytes(), expected.tobytes())
+            if strategy == "clarity":
+                baseline = len(out)
+            else:
+                self.assertLessEqual(len(out), baseline)
+        self.assertEqual(probes[0], probes[1][:len(probes[0])])
+        self.assertLessEqual(len(probes[1]), len(probes[0]) + 1)
+        self.assertEqual(len(probes[1]), len(set(probes[1])))
+
+    def test_jpeg_floor_respects_locked_dimensions_and_bounds_extra_compact_work(self):
+        image = Image.new("RGB", (800, 600))
+        comp = default_recipe()["compression"]
+        comp["target_kb"] = 10
+        probes = []
+
+        def encode(canvas, quality, sampling):
+            probes.append((canvas.size, quality, sampling))
+            ceiling = 56 if canvas.size == image.size else 64
+            return b"x" * (9000 + quality if quality <= ceiling else 10_000)
+
+        with patch.object(studio_compression, "_encode_jpeg", encode), \
+                patch.object(studio_compression, "_encode_luma_priority_jpeg", encode):
+            fixed, size = studio_compression.encode_limited(image, "jpeg", comp, False)
+            self.assertEqual((fixed.quality, size), (56, image.size))
+            probes.clear()
+            sharp, size = studio_compression.encode_limited(image, "jpeg", comp, True)
+            self.assertGreaterEqual(sharp.quality, 62)
+            self.assertLess(size[0], image.width)
+            shared = probes.copy()
+            probes.clear()
+            comp["strategy"] = "compact"
+            compact, reduced = studio_compression.encode_limited(image, "jpeg", comp, True)
+            self.assertEqual(reduced, size)
+            self.assertLessEqual(len(compact.data), len(sharp.data))
+            self.assertEqual(probes[:len(shared)], shared)
+            self.assertLessEqual(len(probes), len(shared) + 1)
+
+    def test_legacy_quality_ceiling_and_nonmonotone_compact_probe(self):
+        raw = _make_noisy_food_canvas(640, 480)
+        for fmt in ("jpeg", "webp"):
+            sizes = []
+            for strategy in ("clarity", "compact"):
+                data, meta = render_studio_image(raw, {"compression": {
+                    "mode": "quality", "quality": 55, "strategy": strategy, "target_kb": 40, "output_format": fmt,
+                }})
+                sizes.append(len(data))
+                self.assertLessEqual(meta["quality"], 55)
+                self.assertLess(len(data), 40_000)
+            self.assertLessEqual(sizes[1], sizes[0])
+        image = Image.new("RGB", (100, 100))
+        comp = default_recipe()["compression"]
+        comp.update(strategy="compact", target_kb=10)
+        # A smaller palette may compress worse. Keep the previous fitting bytes.
+        with patch.object(studio_compression, "_png_bytes", return_value=b"x" * 10_000), \
+                patch.object(studio_compression, "_palette_png", side_effect=[b"a" * 8000, b"b" * 9000]):
+            out, size = studio_compression.encode_limited(image, "png", comp, False)
+            self.assertEqual((out.data, size), (b"a" * 8000, image.size))
 
     def test_original_reuse_does_not_bypass_edits_formats_or_disabled_compression(self):
         raw = _encode_image(_make_split_photo(), "JPEG", quality=89)
@@ -1232,6 +1330,21 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(self.client.put(url, json=payload).status_code, 200)
         self.assertEqual(self.client.put(url, json={**payload, "name": "旧页面"}).status_code, 409)
         self.assertEqual(self.store.get_recipe(first["id"])["name"], "新版")
+
+    def test_preflight_validates_sqlite_compression_and_exclusive_decimal_budget(self):
+        path = "/api/studio/preflight"
+        for invalid in ({"target_mb": 0.009}, {"target_kb": 150, "target_mb": 0.15}, {"strategy": "bad"}):
+            self.assertEqual(self.client.post(path, json={"glyphs": {}, "compression": invalid}).status_code, 400)
+        comp = {"strategy": "compact", "target_mb": 0.15, "output_format": "jpg"}
+        saved = self.client.post("/api/studio/recipes", json={"name": "小于150", "recipe": {"compression": comp}}).json()
+        loaded = self.store.get_recipe(saved["id"])["recipe"]["compression"]
+        for payload in ({"compression": comp}, {"glyphs": {}, "compression": loaded}):
+            body = self.client.post(path, json=payload).json()
+            self.assertEqual(body["compression"], loaded)
+            self.assertEqual(body["target_bytes"], 150_000)
+            self.assertEqual(loaded["output_format"], "jpeg")
+        loaded["enabled"] = False
+        self.assertIsNone(self.client.post(path, json={"glyphs": {}, "compression": loaded}).json()["target_bytes"])
 
     def test_webp_preview_batch_partial_failure_and_export_guards(self):
         recipe = {"resize_crop": {"enabled": True, "mode": "custom", "width": 720, "height": 480},

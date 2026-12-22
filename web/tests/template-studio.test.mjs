@@ -156,6 +156,60 @@ test('decimal compression units, v1 strategies, undo and disabled settings', () 
   assert.equal(requestMod.previewStudioFilename('x.jpg', 1, 2, '', 'sequence', 1, 'webp'), '001.webp')
 })
 
+test('one shared draft keeps units, v1 ceilings and history independent until confirmation', () => {
+  const { compressionDraft, resolveCompression, normalizeRecipe } = recipeMod
+  const cfg = normalizeRecipe({ compression: { output_format: ' JPG ', mode: 'QUALITY', quality: 56, target_mb: 0.15 } }).compression
+  assert.equal(cfg.output_format, 'jpeg')
+  assert.equal(cfg.target_kb, 150)
+  assert.equal('target_mb' in cfg, false)
+  const invalid = normalizeRecipe({ compression: { target_mb: 0.0101 } }).compression
+  assert.equal(resolveCompression(invalid, compressionDraft(invalid)), null)
+  const draft = compressionDraft(cfg, 'MB')
+  assert.deepEqual(draft, { value: '0.15', unit: 'MB', strategy: 'compact' })
+  assert.equal(resolveCompression(cfg, draft), cfg)
+  assert.equal(resolveCompression(cfg, { ...draft, value: '0.009' }), null)
+  const changed = resolveCompression(cfg, { ...draft, strategy: 'clarity', value: '0.08' })
+  assert.deepEqual(changed, { ...cfg, target_kb: 80, strategy: 'clarity' })
+  assert.equal(cfg.target_kb, 150)
+  assert.equal(compressionDraft(changed, 'KB').value, '80')
+  const disabled = { ...cfg, enabled: false }
+  assert.equal(resolveCompression(disabled, { ...draft, value: '' }), disabled)
+  assert.equal(requestMod.formatBytes(100044), '100.044 KB')
+})
+
+test('preflight validates a cap even with no text and rejects mismatched strategies or byte units', async t => {
+  const recipe = recipeMod.createDefaultRecipe()
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const check = async (bytes, patch) => {
+    globalThis.fetch = async (url, opts) => {
+      assert.equal(url, '/api/studio/preflight')
+      assert.deepEqual(JSON.parse(opts.body), { glyphs: {}, compression: recipe.compression })
+      return Response.json({ missing: {}, unavailable: [], target_bytes: bytes,
+        compression: { preserve_format: false, ...recipe.compression, ...patch } })
+    }
+    return checks.preflightBatch([], { recipe, overrides: {} }, {}, new Map(), new Set(), new AbortController().signal, () => {})
+  }
+  await assert.rejects(check(307200), /预检不一致/)
+  await assert.rejects(check(300000, { strategy: 'compact' }), /预检不一致/)
+  await check(300000)
+  recipe.compression.enabled = false
+  await check(null)
+})
+
+test('preview rejects metadata from a different file, cap or explicit format', async t => {
+  const recipe = recipeMod.createDefaultRecipe()
+  recipe.compression.output_format = 'jpeg'
+  const file = new File(['abc'], 'x.jpg')
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  for (const patch of [{ original_bytes: 4 }, { target_kb: 80 }, { format: 'png' }, { width: 0 }]) {
+    const meta = { width: 1, height: 1, original_bytes: 3, format: 'jpeg', target_kb: 300, ...patch }
+    globalThis.fetch = async () => new Response('abc', { headers: { 'X-Studio-Metadata': encodeURIComponent(JSON.stringify(meta)) } })
+    await assert.rejects(requestMod.requestStudioPreview({ file, recipe }), /不一致/)
+  }
+})
+
 test('precision preview, legacy ZIP and failed results reject exact byte limits', async t => {
   const recipe = recipeMod.createDefaultRecipe()
   const file = new File(['abc'], 'x.jpg')
@@ -213,12 +267,13 @@ test('preflight checks every image using its own edits, deduplicates glyphs and 
     }
     globalThis.fetch = async (_, opts) => {
       packets.push(JSON.parse(opts.body))
-      return { ok: true, json: async () => ({ missing: {}, unavailable: [] }) }
+      return { ok: true, json: async () => ({ missing: {}, unavailable: [], target_bytes: 300000,
+        compression: { preserve_format: false, ...recipe.compression } }) }
     }
     const check = (overrides = {}) => checks.preflightBatch(queue, { recipe, overrides }, limits, temp, new Set(),
       new AbortController().signal, () => {})
     const first = await check()
-    assert.deepEqual(packets, [{ face: '咖啡' }])
+    assert.deepEqual(packets, [{ glyphs: { face: '咖啡' }, compression: recipe.compression }])
     assert.equal(first.usable, 1)
     assert.equal(first.issues[0].uid, 'large')
     assert.match(first.issues[0].reason, /5120/)

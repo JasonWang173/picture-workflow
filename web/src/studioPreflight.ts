@@ -109,19 +109,31 @@ export function usedAssetKeys(recipe: StudioRecipe): string[] {
   return recipe.watermarks.filter(w => w.enabled && w.source_type === 'temp' && w.asset_key).map(w => w.asset_key)
 }
 
-async function checkGlyphs(groups: Map<string, Set<string>>, signal: AbortSignal) {
+async function checkSettings(groups: Map<string, Set<string>>, compression: StudioRecipe['compression'], signal: AbortSignal) {
   const missing = new Map<string, Set<string>>()
   const unavailable = new Set<string>()
   // A single request normally covers the batch, even for repeated slogans.
   const packet: Record<string, string> = Object.create(null)
   let size = 0
+  let checkedOutput = false
   async function flush() {
-    if (!Object.keys(packet).length) return
+    if (checkedOutput && !Object.keys(packet).length) return
     const response = await fetch('/api/studio/preflight', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(packet), signal,
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ glyphs: packet, compression }), signal,
     })
-    if (!response.ok) throw new Error('字体预检失败，请稍后重试')
-    const data: { missing: Record<string, string[]>; unavailable: string[] } = await response.json()
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}))
+      throw new Error(problem.detail || '输出设置和字体预检失败，请稍后重试')
+    }
+    const data: { missing: Record<string, string[]>; unavailable: string[]
+      compression: StudioRecipe['compression']; target_bytes: number | null } = await response.json()
+    const expected = { preserve_format: false, ...compression }
+    if (data.target_bytes !== (compression.enabled ? compression.target_kb * 1000 : null)
+      || Object.entries(expected).some(([key, value]) => data.compression?.[key as keyof typeof expected] !== value)) {
+      throw new Error('压缩设置与服务器预检不一致，请刷新后重试')
+    }
+    checkedOutput = true
     for (const [key, chars] of Object.entries(data.missing)) {
       missing.set(key, new Set([...(missing.get(key) || []), ...chars]))
     }
@@ -161,7 +173,7 @@ export async function preflightBatch(
       groups.set(fontId, chars)
     }
   }
-  const { missing, unavailable } = await checkGlyphs(groups, signal)
+  const { missing, unavailable } = await checkSettings(groups, state.recipe.compression, signal)
   const used = new Set<string>()
   let bytes = 0
   let flattenCount = 0

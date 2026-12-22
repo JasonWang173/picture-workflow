@@ -162,6 +162,25 @@ export interface CompressionConfig {
   output_format: OutputFormat
 }
 
+export interface CompressionDraft {
+  unit: SizeUnit
+  value: string
+  strategy: CompressionStrategy
+}
+
+export function compressionDraft(config: CompressionConfig, unit: SizeUnit = config.target_kb >= 1000 ? 'MB' : 'KB'): CompressionDraft {
+  return { unit, value: String(config.target_kb / (unit === 'MB' ? 1000 : 1)), strategy: config.strategy }
+}
+
+/** Null blocks confirmation. An unchanged draft keeps the v1 quality ceiling and history entry. */
+export function resolveCompression(config: CompressionConfig, draft: CompressionDraft): CompressionConfig | null {
+  if (!config.enabled) return config
+  const kb = parseCompressionTarget(draft.value, draft.unit)
+  if (kb === null) return null
+  if (kb === config.target_kb && draft.strategy === config.strategy) return config
+  return { ...config, target_kb: kb, strategy: draft.strategy }
+}
+
 export interface StudioRecipe {
   version: 1
   resize_crop: ResizeCropConfig
@@ -291,7 +310,12 @@ export function normalizeRecipe(raw?: Partial<StudioRecipe> | null): StudioRecip
   const base = createDefaultRecipe()
   if (!raw || typeof raw !== 'object') return base
   const rc = raw.resize_crop && typeof raw.resize_crop === 'object' ? raw.resize_crop : {}
-  const comp: Partial<CompressionConfig> = raw.compression && typeof raw.compression === 'object' ? raw.compression : {}
+  const comp: Partial<CompressionConfig> & { target_mb?: number } =
+    raw.compression && typeof raw.compression === 'object' ? raw.compression : {}
+  const mode = String(comp.mode ?? 'target_kb').trim().toLowerCase() as CompressionMode
+  const format = String(comp.output_format ?? (comp.enabled === false ? 'jpeg' : 'original')).trim().toLowerCase()
+  const mb = comp.target_mb
+  const kb = mb == null ? base.compression.target_kb : parseCompressionTarget(String(mb), 'MB') ?? mb * 1000
   const watermarks = Array.isArray(raw.watermarks)
     ? raw.watermarks.map((w, i) => createDefaultWatermark({ ...w, id: w?.id || `wm-${i + 1}` }))
     : []
@@ -308,10 +332,13 @@ export function normalizeRecipe(raw?: Partial<StudioRecipe> | null): StudioRecip
     watermarks,
     texts,
     compression: {
-      ...base.compression,
-      ...comp,
-      strategy: comp.strategy ?? (comp.mode === 'quality' && (comp.quality ?? 92) <= 80 ? 'compact' : 'clarity'),
-      output_format: comp.output_format ?? (comp.enabled === false ? 'jpeg' : 'original'),
+      enabled: comp.enabled ?? base.compression.enabled,
+      mode,
+      quality: comp.quality ?? base.compression.quality,
+      strategy: comp.strategy ?? (mode === 'quality' && (comp.quality ?? 92) <= 80 ? 'compact' : 'clarity'),
+      target_kb: comp.target_kb ?? kb,
+      output_format: format === 'jpg' ? 'jpeg' : format as OutputFormat,
+      ...(comp.preserve_format != null && { preserve_format: comp.preserve_format }),
     },
   }
 }

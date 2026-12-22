@@ -71,11 +71,10 @@ def _search(encode: Callable[[int], Encoded], low: int, high: int, limit: int, b
     return best
 
 
-def _lossy(image: Image.Image, fmt: str, comp: dict, limit: int) -> Encoded:
-    """Probe the legibility floor first. Return that probe for sizing if it fails."""
-    compact = comp["strategy"] == "compact"
-    high = comp["quality"] if comp["mode"] == "quality" else (78 if compact else 96)
-    floor = min(high, 45 if compact else 55)
+def _lossy(image: Image.Image, fmt: str, comp: dict, limit: int, flexible: bool, last: bool) -> Encoded:
+    """Both strategies size from the same legibility probe, even on very dense images."""
+    high = comp["quality"] if comp["mode"] == "quality" else 96
+    floor = min(high, 62 if fmt == "jpeg" and flexible else 55)
 
     def encode(q: int, sampling: int = 2, luma: bool = False) -> Encoded:
         if fmt == "webp":
@@ -93,13 +92,21 @@ def _lossy(image: Image.Image, fmt: str, comp: dict, limit: int) -> Encoded:
             image.save(buf, "JPEG", quality=q, subsampling=sampling)
             return Encoded(buf.getvalue(), q, sampling)
 
-    prefer_luma = fmt == "jpeg" and not compact
+    best = _clarity(encode, floor, high, limit, fmt == "jpeg")
+    if comp["strategy"] == "compact" and (len(best.data) < limit or last):
+        # One extra probe at the final size. Lower quality is not guaranteed
+        # to yield fewer bytes, particularly when switching JPEG quantizers.
+        q = max(45, min(78, (best.quality or floor) - 10))
+        smaller = encode(q)
+        if len(smaller.data) < len(best.data):
+            return smaller
+    return best
+
+
+def _clarity(encode: Callable[..., Encoded], floor: int, high: int, limit: int, prefer_luma: bool) -> Encoded:
     best = encode(floor, luma=prefer_luma)
     if len(best.data) >= limit:
         return best
-    if compact:
-        # Leave some headroom without sacrificing dimensions for a soft target.
-        limit = max(len(best.data) + 1, limit * 4 // 5)
     if prefer_luma:
         if high >= 84:
             sharp = encode(84, 0)
@@ -153,25 +160,37 @@ def _palette_png(image: Image.Image, colors: int) -> bytes:
     return _png_bytes(result)
 
 
-def _png(image: Image.Image, compact: bool, limit: int, first: bool) -> Encoded:
+def _png(image: Image.Image, compact: bool, limit: int, first: bool, last: bool) -> Encoded:
     if first:
         lossless = _png_bytes(image, optimize=True)
         if len(lossless) < limit:
             return Encoded(lossless, 100)
         del lossless
-    # On reduced canvases try the smallest palette first to bound failed work.
-    colors = (128, 64, 32) if compact else (255, 128, 64)
-    best = None
-    for count in colors if first else reversed(colors):
+    # A shared 64-color probe drives reductions. Otherwise a 32-color probe
+    # can produce a larger compact canvas and invert the two final file sizes.
+    best = previous = None
+    palette = 64
+    for count in ((255, 128, 64) if first else (64, 128, 255)):
         check_cancelled()
         data = _palette_png(image, count)
         if len(data) < limit:
-            best = Encoded(data)
+            previous, best, palette = best if compact else None, data, count
             if first:
                 break
         elif not first:
             break
-    return best or Encoded(data)
+    if best is None:
+        if not compact or not last:
+            return Encoded(data)
+        best = data
+    if compact:
+        # Reuse the adjacent palette on a reduced canvas. At most one new
+        # candidate is needed, including for a size-locked 32-color fallback.
+        del data
+        smaller = previous or _palette_png(image, (palette + 1) // 2)
+        if len(smaller) < len(best):
+            best = smaller
+    return Encoded(best)
 
 
 def encode_limited(image: Image.Image, fmt: str, comp: dict, flexible: bool) -> tuple[Encoded, tuple[int, int]]:
@@ -182,11 +201,12 @@ def encode_limited(image: Image.Image, fmt: str, comp: dict, flexible: bool) -> 
     for step in range(MAX_REDUCTIONS + 1):
         check_cancelled()
         work = image if not step else image.resize(size, Image.Resampling.LANCZOS)
+        last = not flexible or step == MAX_REDUCTIONS or min(size) <= 64
         try:
             if fmt == "png":
-                result = _png(work, comp["strategy"] == "compact", limit, step == 0)
+                result = _png(work, comp["strategy"] == "compact", limit, step == 0, last)
             else:
-                result = _lossy(work, fmt, comp, limit)
+                result = _lossy(work, fmt, comp, limit, flexible, last)
         finally:
             if work is not image:
                 work.close()
@@ -194,10 +214,12 @@ def encode_limited(image: Image.Image, fmt: str, comp: dict, flexible: bool) -> 
         if actual < limit:
             return result, size
         del result
-        if not flexible or step == MAX_REDUCTIONS:
+        if last:
             break
         # Filtering texture reduces entropy too. A pure area estimate over-shrinks it.
-        factor = max(0.65, min(0.94, (limit / actual) ** 0.36))
+        # Leave room for a smaller correction near the JPEG clarity floor.
+        max_factor = 0.97 if fmt == "jpeg" and step < MAX_REDUCTIONS - 1 else 0.94
+        factor = max(0.65, min(max_factor, (limit / actual) ** 0.36))
         scale = max(64 / min(image.size), size[0] / image.width * factor)
         smaller = tuple(math.floor(n * scale + 0.5) for n in image.size)
         if min(smaller) < 64 or max(smaller) >= max(size):

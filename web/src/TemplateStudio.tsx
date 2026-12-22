@@ -12,7 +12,7 @@ import { StudioResults } from './StudioResults'
 import { StudioRecent } from './StudioRecent'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
-import { StudioCompression } from './StudioCompression'
+import { StudioCompression, StudioFormat } from './StudioCompression'
 import { NumberBox, StudioTextPanel, TextTools } from './StudioTextPanel'
 import { fontName, type FontState } from './studioFonts'
 import { importIssue, preflightBatch, usedAssetKeys, webpHasAlpha, type StudioLimits, type PreflightResult } from './studioPreflight'
@@ -44,6 +44,10 @@ import {
   canRedo,
   canUndo,
   countEnabledFeatures,
+  compressionDraft,
+  resolveCompression,
+  type CompressionDraft,
+  type SizeUnit,
   createDefaultRecipe,
   createDefaultText,
   createDefaultWatermark,
@@ -108,7 +112,7 @@ import {
 
 const tools = [
   ['all', '全部', LayoutGrid], ['recipes', '配方', Layers3], ['resize_crop', '裁剪', Crop],
-  ['texts', '文字', Type], ['watermarks', '水印', Stamp], ['layers', '图层', Grid2X2], ['compression', '输出', FileOutput],
+  ['texts', '文字', Type], ['watermarks', '水印', Stamp], ['layers', '图层', Grid2X2], ['compression', '文件处理', FileOutput],
 ] as const
 type CategoryTab = typeof tools[number][0]
 type TextHandle = 'nw' | 'ne' | 'sw' | 'se' | 'rotate'
@@ -164,6 +168,18 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const activeRecord = recipes.find(r => r.id === editState.recipeId)
   const activeRecipeId = activeRecord?.id
   const baseRecipe = editState.recipe
+  // Keep unconfirmed edits across tool and image switches, outside recipe history.
+  const compression = baseRecipe.compression
+  const [unit, setUnit] = useState<SizeUnit>()
+  const [draft, setDraft] = useState<CompressionDraft | null>(null)
+  const input = draft ?? compressionDraft(compression, unit)
+  const nextCompression = resolveCompression(compression, input)
+  const compressionPending = nextCompression !== compression
+  const previewAfterConfirm = useRef(false)
+  useLayoutEffect(() => {
+    setDraft(null)
+  }, [compression.target_kb, compression.strategy, compression.enabled, compression.mode, compression.quality])
+
   const currentOverride = selectedUid ? editState.overrides[selectedUid] : undefined
   const effectiveRecipe = useMemo(
     () => mergeRecipeOverride(baseRecipe, currentOverride),
@@ -173,13 +189,13 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   // ---- UI state ----
   const sliderDrag = useRef<'start' | 'moving' | null>(null)
   const [cropEditing, setCropEditing] = useState(true)
-  const [category, setCategory] = useState<CategoryTab>('all')
+  const [category, setCategory] = useState<CategoryTab>('compression')
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     recipes: false,
     resize_crop: false,
     watermarks: false,
     texts: true,
-    compression: false,
+    compression: true,
   })
   const [drawerOpen, setDrawerOpen] = useState(true)
   const [handlesHidden, setHandlesHidden] = useState(false)
@@ -196,12 +212,16 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const [showOriginal, setShowOriginal] = useState(false)
   const [zoomPct, setZoomPct] = useState<'fit' | 50 | 100 | 150>('fit')
   const [stageDragging, setStageDragging] = useState(false)
-  const [error, setError] = useState('')
+  const [generalError, setError] = useState('')
+  const [previewError, setPreviewError] = useState('')
+  const error = generalError || previewError
   const [notice, setNotice] = useState('')
 
   // ---- Server precision preview ----
   const [previewBusy, setPreviewBusy] = useState(false)
-  const [serverPreview, setServerPreview] = useState<StudioPreviewResult | null>(null)
+  const [measured, setMeasured] = useState<StudioPreviewResult | null>(null)
+  const [viewingPreview, setViewingPreview] = useState(false)
+  const serverPreview = viewingPreview ? measured : null
   const previewRequest = useRef<AbortController | null>(null)
   const serverPreviewRef = useRef<StudioPreviewResult | null>(null)
 
@@ -358,7 +378,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     return () => controller.abort()
   }, [checkAttempt])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!saveAllOpen) return
     const controller = new AbortController()
     setSkipIssues(false)
@@ -476,14 +496,17 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   }, [selectedItem])
 
   // An older precision render must never cover a newer edit.
-  useEffect(() => {
+  useLayoutEffect(() => {
     previewRequest.current?.abort()
+    previewRequest.current = null
+    setPreviewError('')
+    setMeasured(null)
     setPreviewBusy(false)
     setShowOriginal(false)
     if (serverPreviewRef.current) URL.revokeObjectURL(serverPreviewRef.current.url)
     serverPreviewRef.current = null
-    setServerPreview(null)
-  }, [effectiveRecipe, selectedUid, logos])
+    setViewingPreview(false)
+  }, [effectiveRecipe, selectedItem, logos, compressionPending])
 
   useEffect(() => {
     if (!notice) return
@@ -1042,6 +1065,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const applyRecipeRecord = (rec: StudioRecipeRecord) => {
     const normalized = normalizeRecipe(rec.recipe)
     if (overrideCount && !window.confirm('套用配方会重置这批图片的单图微调，可以撤销。继续套用吗？')) return
+    setDraft(null)
+    setUnit(undefined)
     commitEdit(() => ({ recipe: normalized, overrides: {}, recipeId: rec.id, recipeVersion: rec.updated_at }))
     setPerImageMode(false)
     const missingLogoWm = normalized.watermarks.find(
@@ -1061,7 +1086,15 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
   }
 
+  const requireConfirmed = () => {
+    if (!compressionPending) return true
+    chooseTool('compression')
+    setNotice('请先确认图片压缩设置。')
+    return false
+  }
+
   const openSaveRecipeModal = (create = false) => {
+    if (!requireConfirmed()) return
     setError('')
     setNewRecipeOnly(create)
     const current = create ? undefined : activeRecord
@@ -1144,16 +1177,17 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   // ---- Server Precision Preview Verification ----
   const handleServerPrecisionPreview = async () => {
-    if (!selectedItem || previewBusy) return
+    if (!selectedItem || previewRequest.current || !requireConfirmed()) return
     if (serverPreviewRef.current) {
       setShowOriginal(false)
       setError('')
-      setServerPreview(serverPreviewRef.current)
+      setViewingPreview(true)
       return
     }
     const controller = new AbortController()
     previewRequest.current = controller
     setPreviewBusy(true)
+    setPreviewError('')
     setError('')
     try {
       const result = await requestStudioPreview({
@@ -1163,19 +1197,44 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         override: currentOverride,
         tempWatermarks: tempWatermarksRef.current,
       })
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted || previewRequest.current !== controller) {
         URL.revokeObjectURL(result.url)
         return
       }
       serverPreviewRef.current = result
-      setServerPreview(result)
+      setMeasured(result)
+      setViewingPreview(true)
       setShowOriginal(false)
     } catch (err) {
-      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '服务端精准校验失败')
+      if (!controller.signal.aborted) setPreviewError(err instanceof Error ? err.message : '服务端精准校验失败')
     } finally {
-      if (previewRequest.current === controller) setPreviewBusy(false)
+      if (previewRequest.current === controller) {
+        previewRequest.current = null
+        setPreviewBusy(false)
+      }
     }
   }
+
+  const confirmCompression = () => {
+    if (!nextCompression || !compression.enabled || previewRequest.current) return
+    setUnit(input.unit)
+    setDraft(null)
+    setNotice(selectedItem ? '' : '已应用压缩设置，打开图片后可预览。')
+    if (!compressionPending) {
+      void handleServerPrecisionPreview()
+      return
+    }
+    previewAfterConfirm.current = !!selectedItem
+    mutateBaseRecipe(r => ({ ...r, compression: nextCompression }))
+  }
+
+  // The new recipe and the preview invalidation must commit before dispatch.
+  useEffect(() => {
+    if (previewAfterConfirm.current) {
+      previewAfterConfirm.current = false
+      void handleServerPrecisionPreview()
+    }
+  }, [compression])
 
   // ---- Streaming Batch Execution & 3 Export Modes ----
   const exportZip = async (batch: StudioBatchStatus, indices?: number[]) => {
@@ -1196,7 +1255,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   }
 
   const handleStartBatch = async () => {
-    if (!queue.length || importLocked) return
+    if (!queue.length || importLocked || compressionPending) return
     if (!preflight || preflight.error || !preflight.usable || (preflight.issues.length && !skipIssues)) return
     const excluded = new Set(preflight.issues.map(item => item.uid))
     const selectedQueue = queue.filter(item => !excluded.has(item.uid))
@@ -1371,7 +1430,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const queueByUid = useMemo(() => new Map(queue.map(q => [q.uid, q])), [queue])
   const linkedSource = (index: number) => queueByUid.get(batchLaunchItemsRef.current.get(index) ?? '')
   const handleRetryFailedItems = async (indices: number[], current: boolean) => {
-    if (!batchStatus || batchRunning || exportBusy || !indices.length) return
+    if (!batchStatus || batchRunning || exportBusy || !indices.length || (current && !requireConfirmed())) return
     const id = batchStatus.batch_id
     setError('')
     setNotice('')
@@ -1547,7 +1606,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     setOpenSections((prev) => ({ ...prev, [tab]: true }))
   }
   const toggleSection = (key: CategoryTab) => {
-    if (category !== 'all') setCategory('all')
+    if (key === 'compression') setSelectedCanvasLayer(null)
+    else if (category !== 'all') setCategory('all')
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }))
   }
   const { canvasW, canvasH } = resolveCanvasDimensions(
@@ -1557,8 +1617,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const imageH = serverPreview?.height ?? (showOriginal && loadedImage ? loadedImage.naturalHeight : canvasH)
   const zoom = zoomPct === 'fit' ? Math.min(areaSize.width / imageW, areaSize.height / imageH, 1) : zoomPct / 100
   const canvasStyle = { width: Math.max(1, Math.floor(imageW * zoom)), height: Math.max(1, Math.floor(imageH * zoom)) }
-  const inspecting = activeTxt && selectedCanvasLayer?.kind === 'text' && activeTxt.id === selectedCanvasLayer.id && !batchViewOpen
-  const inspectingWm = activeWm && selectedCanvasLayer?.kind === 'watermark' && activeWm.id === selectedCanvasLayer.id && !batchViewOpen
+  const fileTools = category === 'compression'
+  const inspecting = !fileTools && activeTxt && selectedCanvasLayer?.kind === 'text' && activeTxt.id === selectedCanvasLayer.id && !batchViewOpen
+  const inspectingWm = !fileTools && activeWm && selectedCanvasLayer?.kind === 'watermark' && activeWm.id === selectedCanvasLayer.id && !batchViewOpen
   const openImageWatermark = (id: string | null = null) => {
     replaceWatermarkId.current = id
     tempWmUploadRef.current?.click()
@@ -1591,7 +1652,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     && sampleCrop.background_color === 'transparent'
   const filenamePreview = previewStudioFilename(
     sample?.name || '示例.jpg', namingIndex + 1, namingQueue.length, namePrefix, namingMode, sequenceStart,
-    sample === selectedItem && serverPreview ? serverPreview.format as StudioRecipe['compression']['output_format']
+    sample === selectedItem && measured ? measured.format as StudioRecipe['compression']['output_format']
       : baseRecipe.compression.output_format === 'original' && baseRecipe.compression.enabled && !padded && /\.webp$/i.test(sample?.name ?? '')
         ? 'webp' : baseRecipe.compression.output_format, padded || (!!sample && alphaSource === sample.uid),
   )
@@ -1600,7 +1661,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       {baseRecipe.compression.output_format === 'jpeg' ? 'JPG 会把透明区域填为白色。保留透明背景请选择 PNG。' : '采用透明补边时，原图格式会自动输出 PNG。'}
     </small>}
     <div className="studio-field-row">
-      <strong>输出命名</strong>
+      {saveAllOpen && <strong>输出命名</strong>}
       <small className="studio-muted">按导入顺序编号</small>
     </div>
     <div className="studio-seg">
@@ -1620,7 +1681,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       </div>
     </div>
     <div className="studio-size-note">示例 <strong>{filenamePreview}</strong></div>
-    {baseRecipe.compression.output_format === 'original' &&
+    {saveAllOpen && baseRecipe.compression.output_format === 'original' &&
       <small className="studio-muted">{baseRecipe.compression.enabled
         ? '保留透明背景，不透明 PNG 可能转为 JPG。扩展名以成品为准。'
         : 'PNG 和透明图片导出为 PNG，其余为 JPG。'}</small>}
@@ -1664,67 +1725,73 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           <h2 className="studio-title">
             模板工坊
           </h2>
-          <details className="studio-active-tools"
-            onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false }}
-            onKeyDown={e => { if (e.key === 'Escape') e.currentTarget.open = false }}>
-            <summary className="studio-feature-badge">已选功能 {enabledFeatureCount}<ChevronDown size={13} /></summary>
-            <div>
-              {activeTools.length === 0 && <small>当前没有启用的编辑项</small>}
-              {activeTools.map(([tab, label, Icon]) => <button key={tab} type="button" onClick={e => {
-                const details = e.currentTarget.closest('details')
-                if (details) details.open = false
-                chooseTool(tab)
-              }}>
-                <Icon size={15} />{label}
-                <small>{tab === 'resize_crop' ? canvasW + ' × ' + canvasH :
-                  tab === 'compression' ? '小于 ' + baseRecipe.compression.target_kb + ' KB' :
-                    tab === 'texts' ? effectiveRecipe.texts.filter(t => t.enabled && t.content.trim()).length + ' 层' :
-                      effectiveRecipe.watermarks.filter(w => w.enabled && (w.asset_key || w.logo_id)).length + ' 层'}</small>
-              </button>)}
-            </div>
-          </details>
           {activeRecipeName && (
             <span className="studio-active-recipe-chip" title={`当前配方：${activeRecipeName}`}>
               配方：{activeRecipeName}
             </span>
           )}
         </div>
-
+        <div className="studio-topbar-center">
+          {batchViewOpen && batchStatus ? <strong>成品检查</strong> : <>
+            <details className="studio-active-tools"
+              onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false }}
+              onKeyDown={e => { if (e.key === 'Escape') e.currentTarget.open = false }}>
+              <summary className="studio-feature-badge">已选功能 {enabledFeatureCount}<ChevronDown size={13} /></summary>
+              <div>
+                {activeTools.length === 0 && <small>当前没有启用的编辑项</small>}
+                {activeTools.map(([tab, label, Icon]) => <button key={tab} type="button" onClick={e => {
+                  const details = e.currentTarget.closest('details')
+                  if (details) details.open = false
+                  chooseTool(tab)
+                }}>
+                  <Icon size={15} />{label}
+                  <small>{tab === 'resize_crop' ? canvasW + ' × ' + canvasH :
+                    tab === 'compression' ? (compressionPending ? '待确认' : '小于 ' + compression.target_kb + ' KB') :
+                      tab === 'texts' ? effectiveRecipe.texts.filter(t => t.enabled && t.content.trim()).length + ' 层' :
+                        effectiveRecipe.watermarks.filter(w => w.enabled && (w.asset_key || w.logo_id)).length + ' 层'}</small>
+                </button>)}
+              </div>
+            </details>
+            <button
+              type="button"
+              className="studio-btn"
+              disabled={!canUndo(history)}
+              onClick={() => setHistory((h) => undoHistory(h))}
+              title="撤销 (Ctrl+Z)"
+            >
+              <Undo2 size={16} />撤销
+            </button>
+            <button
+              type="button"
+              className="studio-btn"
+              disabled={!canRedo(history)}
+              onClick={() => setHistory((h) => redoHistory(h))}
+              title="重做 (Ctrl+Shift+Z)"
+            >
+              <Redo2 size={16} />重做
+            </button>
+          </>}
+        </div>
         <div className="studio-topbar-right">
           <button type="button" className="studio-btn" onClick={() => setRecentOpen(true)}
             disabled={batchRunning || !!exportBusy} aria-label="最近任务" title="最近任务">
             <History size={16} />最近任务
           </button>
-          {batchViewOpen && batchStatus ? <strong>成品检查</strong> : <>
-          <button
-            type="button"
-            className="studio-btn"
-            disabled={!canUndo(history)}
-            onClick={() => setHistory((h) => undoHistory(h))}
-            title="撤销 (Ctrl+Z)"
-          >
-            <Undo2 size={16} />撤销
-          </button>
-          <button
-            type="button"
-            className="studio-btn"
-            disabled={!canRedo(history)}
-            onClick={() => setHistory((h) => redoHistory(h))}
-            title="重做 (Ctrl+Shift+Z)"
-          >
-            <Redo2 size={16} />重做
-          </button>
-          <button type="button" className="studio-btn" onClick={() => openSaveRecipeModal()}>
-            <BookmarkPlus size={16} />存为配方
-          </button>
-          <button
-            type="button"
-            className="studio-btn studio-btn-primary"
-            disabled={!queue.length || importLocked}
-            onClick={() => { setError(''); setPreflight(undefined); setExportIntent('zip'); setSaveAllOpen(true) }}
-          >
-            <Download size={16} />{batchRunning ? '批处理中…' : `保存全部${queue.length ? ` (${queue.length})` : ''}`}
-          </button>
+          {!(batchViewOpen && batchStatus) && <>
+            <button type="button" className="studio-btn" onClick={() => openSaveRecipeModal()}>
+              <BookmarkPlus size={16} />存为配方
+            </button>
+            <button
+              type="button"
+              className="studio-btn studio-btn-primary"
+              disabled={!queue.length || importLocked}
+              onClick={() => {
+                if (!requireConfirmed()) return
+                setError(''); setPreflight(undefined); setExportIntent('zip'); setSaveAllOpen(true)
+              }}
+            >
+              <Download size={16} />{batchRunning ? '批处理中…' : `保存全部${queue.length ? ` (${queue.length})` : ''}`}
+            </button>
           </>}
         </div>
       </header>
@@ -1743,7 +1810,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             onClick={() => setDrawerOpen((value) => !value)}><PanelLeft size={18} /></button>
         </nav>
         <aside key={category} className="studio-drawer" aria-label="批处理参数面板">
-          {perImageMode && (showSection('recipes') || showSection('compression')) && (
+          {perImageMode && showSection('recipes') && (
             <div className="studio-warning-box">套用配方和输出设置会应用到整批图片。</div>
           )}
           {category === 'layers' && <StudioLayers recipe={effectiveRecipe} override={currentOverride} local={perImageMode}
@@ -1848,7 +1915,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                   editing={showCropFrame} toggle={() => {
                     chooseTool('resize_crop')
                     setCropEditing(!showCropFrame)
-                    if (serverPreview) setServerPreview(null)
+                    if (serverPreview) setViewingPreview(false)
                   }} />
               )}
             </section>
@@ -1994,47 +2061,32 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             </section>
           )}
 
-          {/* 5. 图片压缩与输出格式 */}
           {showSection('compression') && (
-            <section className={`studio-section ${baseRecipe.compression.enabled ? 'is-enabled' : ''}`}>
-              <div className="studio-section-head">
-                <button type="button" className="studio-section-title" aria-expanded={openSections.compression} onClick={() => toggleSection('compression')}>
-                  <FileOutput size={17} /> 图片压缩
-                  <ChevronDown size={15} />
-                </button>
-                <div className="studio-section-head-right" onClick={(e) => e.stopPropagation()}>
-                  <label className="studio-mini-switch">
-                    <input
-                      type="checkbox"
-                      aria-label="开启图片压缩"
-                      checked={baseRecipe.compression.enabled}
-                      onChange={(e) => {
-                        const enabled = e.target.checked
-                        mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, enabled } }))
-                        setOpenSections((prev) => ({ ...prev, compression: true }))
-                      }}
-                    />
-                    <span />
-                  </label>
-                </div>
-              </div>
-              {(openSections.compression) && (
-                <div className="studio-section-body">
-                  <StudioCompression config={baseRecipe.compression} originalBytes={selectedItem?.file.size}
-                    preview={serverPreview} busy={previewBusy} flexible={!crop.enabled || crop.mode === 'original'}
-                    change={patch => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, ...patch } }))} />
-                  {!saveAllOpen && namingControls}
-                </div>
-              )}
-            </section>
+            <div className="studio-file-tools" onFocusCapture={() => setSelectedCanvasLayer(null)}>
+              <h3>文件处理</h3>
+              <StudioCompression config={compression} open={openSections.compression} toggle={() => toggleSection('compression')}
+                draft={input} edit={setDraft} busy={previewBusy} flexible={!crop.enabled || crop.mode === 'original'}
+                confirm={confirmCompression} change={patch => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, ...patch } }))} />
+              <StudioFormat config={compression} change={output_format => mutateBaseRecipe(r => ({
+                ...r, compression: { ...r.compression, output_format, preserve_format: false },
+              }))} />
+              <details className="studio-file-section">
+                <summary>重命名<ChevronDown size={16} /></summary>
+                {!saveAllOpen && namingControls}
+              </details>
+            </div>
           )}
-
         </aside>
 
         {/* ---------------- Center Live Stage ---------------- */}
         <section className="studio-stage-wrap" aria-label="实时预览画布">
-          <div className="studio-stage-bar">
-            <div className="studio-stage-bar-group">
+          <div className={`studio-stage-bar ${fileTools ? 'is-file-tools' : ''}`}>
+            {selectedItem && <span className="studio-output-size" role="status" aria-label="原图与成品体积"
+              title={`${selectedItem.file.size} 字节 → ${measured ? measured.bytes + ' 字节' : previewBusy ? '处理中…' : '未处理'}`}>
+              {formatBytes(selectedItem.file.size)} <span aria-hidden="true">→</span>{' '}
+              <strong>{measured ? formatBytes(measured.bytes) : previewBusy ? '处理中…' : '未处理'}</strong>
+            </span>}
+            {!fileTools && <div className="studio-stage-bar-group studio-edit-scope">
               <button type="button" className={`studio-toggle-chip ${!perImageMode ? 'is-active' : ''}`}
                 onClick={() => setPerImageMode(false)}>批量编辑</button>
               <button type="button" className={`studio-toggle-chip ${perImageMode ? 'is-active' : ''}`}
@@ -2044,25 +2096,26 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
               {hasImageOverride(currentOverride) && (
                 <button type="button" className="studio-btn studio-btn-ghost" onClick={resetCurrentImageOverride}>重置本张</button>
               )}
-            </div>
+            </div>}
             <div className="studio-stage-bar-group">
-              <button type="button" className={`studio-toggle-chip ${showGuides ? 'is-active' : ''}`}
+              {!fileTools && <button type="button" className={`studio-toggle-chip ${showGuides ? 'is-active' : ''}`}
                 disabled={showCropFrame || !!serverPreview || showOriginal || batchViewOpen}
                 title="安全区参考线" aria-label="安全区参考线" aria-pressed={showGuides} onClick={() => setShowGuides((v) => !v)}>
                 <Grid2X2 size={15} /><span>参考线</span>
-              </button>
+              </button>}
               <button type="button" className={`studio-toggle-chip ${showOriginal ? 'is-active' : ''}`}
                 aria-label="对比原图" aria-pressed={showOriginal} disabled={!loadedImage || batchViewOpen}
                 onClick={() => {
-                  setServerPreview(null)
+                  setViewingPreview(false)
                   setShowOriginal((v) => !v)
                 }}>
                 <SplitSquareHorizontal size={15} /><span>{showOriginal ? '返回编辑' : '对比原图'}</span>
               </button>
-              <button type="button" className="studio-toggle-chip" aria-label="成品预览" title="服务端精准渲染"
-                disabled={!selectedItem || previewBusy || batchViewOpen} onClick={() => void handleServerPrecisionPreview()}>
-                <ScanLine size={16} /><span>{previewBusy ? '渲染中…' : '成品预览'}</span>
-              </button>
+              {(!fileTools || !compression.enabled || !openSections.compression || !drawerOpen) &&
+                <button type="button" className="studio-toggle-chip" aria-label="成品预览" title="服务端精准渲染"
+                  disabled={!selectedItem || previewBusy || batchViewOpen} onClick={() => void handleServerPrecisionPreview()}>
+                  <ScanLine size={16} /><span>{previewBusy ? '渲染中…' : '成品预览'}</span>
+                </button>}
               {batchStatus && (
                 <button type="button" className="studio-btn" onClick={() => setBatchViewOpen((v) => !v)}>
                   {batchViewOpen ? '返回画布' : '批处理结果'}
@@ -2291,19 +2344,18 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             <div className="studio-server-banner">
               <div>
                 <span>
-                  成品 {serverPreview.width} × {serverPreview.height} px · {qualityLabel(serverPreview.format, serverPreview.quality, serverPreview.hasAlpha, serverPreview.subsampling)} ·{' '}
-                  {formatBytes(serverPreview.originalBytes)} → <strong>{formatBytes(serverPreview.bytes)}</strong>
+                  {qualityLabel(serverPreview.format, serverPreview.quality, serverPreview.hasAlpha, serverPreview.subsampling)}
                   {serverPreview.lumaPriority ? ' · 亮度优先保真' : ''}
                 </span>
                 {serverPreview.warnings.length > 0 && (
-                  <div className="studio-warning-inline">⚠ {serverPreview.warnings.join('；')}</div>
+                  <div className="studio-warning-inline">⚠ {serverPreview.warnings.join(' ')}</div>
                 )}
               </div>
               <button
                 type="button"
                 className="studio-btn studio-btn-ghost"
                 onClick={() => {
-                  setServerPreview(null)
+                  setViewingPreview(false)
                 }}
               >
                 返回实时编辑
@@ -2335,7 +2387,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           {error && (
             <div className="studio-error-banner" role="alert">
               <span>{error}</span>
-              <button type="button" className="studio-btn studio-btn-ghost" onClick={() => setError('')}>
+              <button type="button" className="studio-btn studio-btn-ghost" onClick={() => { setError(''); setPreviewError('') }}>
                 ×
               </button>
             </div>
@@ -2374,18 +2426,19 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         <div className="studio-import-controls">
           <div className="studio-import-row">
             <button type="button" className="studio-btn" disabled={importLocked} onClick={() => void importImages(false)}>
-              <ImagePlus size={15} />添加图片
+              <ImagePlus size={15} />打开图片
             </button>
             <button type="button" className="studio-btn" disabled={importLocked} onClick={() => void importImages(true)}>
-              <FolderOpen size={15} />添加文件夹
+              <FolderOpen size={15} />打开文件夹
             </button>
-            {queue.length > 0 && (
-              <button type="button" className="studio-btn studio-btn-ghost" disabled={importLocked} onClick={clearQueue}>
-                清空 {queue.length} 张
-              </button>
-            )}
           </div>
-          <span className="studio-bottom-hint">{queue.length ? `已导入 ${queue.length} 张 · 微调 ${overrideCount} 张` : '支持多选图片或导入文件夹'}</span>
+          <span className="studio-bottom-hint">
+            ← → 切换图片 · {fileTools ? '文件处理应用到整批图片' : perImageMode ? '微调仅对当前图片生效' : '批量编辑应用到全部图片'}
+            {overrideCount > 0 && ` · 已微调 ${overrideCount} 张`}
+          </span>
+          <button type="button" className="studio-btn studio-btn-ghost" disabled={importLocked} onClick={clearQueue}>
+            <Trash2 size={14} />清空 {queue.length} 张
+          </button>
         </div>
 
         <div className="studio-thumb-strip">
@@ -2579,11 +2632,11 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
               <div className="studio-warning-box">{recipeSummary.originalPngHint}</div>
             )}
             <div className="studio-check" aria-live="polite">
-              {!preflight ? <span>正在检查图片尺寸、水印和字体… {checked} / {queue.length}</span> :
+              {!preflight ? <span>正在检查压缩设置、图片尺寸、水印和字体… {checked} / {queue.length}</span> :
                 preflight.error ? <div className="studio-warning-box">{preflight.error}
                   <button type="button" className="studio-btn" onClick={() => setCheckAttempt(n => n + 1)}>重新检查</button>
                 </div> : <>
-                  <strong>可处理 {preflight.usable} 张{preflight.issues.length ? ` · 需调整 ${preflight.issues.length} 张` : ' · 整批检查通过'}</strong>
+                  <strong>可处理 {preflight.usable} 张{preflight.issues.length ? ` · 需调整 ${preflight.issues.length} 张` : ' · 预检通过，体积以实际成品为准'}</strong>
                   {!!preflight.flattenCount && <div className="studio-warning-box">
                     {preflight.flattenCount} 张图片可能包含透明区域。当前 JPG 会填实底，用于叠加的海报模板建议选 PNG。
                     <button type="button" className="studio-btn" onClick={() => mutateBaseRecipe(r => ({
