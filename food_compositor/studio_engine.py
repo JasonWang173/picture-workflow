@@ -19,7 +19,10 @@ import numpy as np
 from PIL import Image, ImageCms, ImageDraw, ImageFilter, ImageFont, ImageOps, UnidentifiedImageError
 
 from .cancellation import check_cancelled
-from .core import MAX_INPUT_PIXELS, encode_jpeg_under_limit
+from .core import MAX_INPUT_PIXELS
+from .studio_compression import (
+    DEFAULT_TARGET_KB, EXTENSIONS, Encoded, check_output_size, encode_limited, parse_target_kb, target_kb,
+)
 from .execution import effective_memory_budget as execution_memory_budget
 from .image_conversion import capabilities as image_capabilities
 
@@ -30,9 +33,6 @@ MIN_OUTPUT_EDGE = 64
 MAX_OUTPUT_PIXELS = 8_000_000
 MAX_WATERMARKS = 16
 MAX_TEXTS = 24
-MIN_TARGET_KB = 50
-MAX_TARGET_KB = 5000
-DEFAULT_TARGET_KB = 300
 DEFAULT_UNCOMPRESSED_JPEG_QUALITY = 94
 TEXT_SUPERSAMPLE = 2
 MAX_TEXT_SS_PIXELS = 4_000_000  # Cap 2x supersampled RGBA text buffer (~16 MiB/layer)
@@ -299,9 +299,10 @@ def default_recipe() -> dict[str, Any]:
         "compression": {
             "enabled": True,
             "mode": "target_kb",
+            "strategy": "clarity",
             "target_kb": DEFAULT_TARGET_KB,
             "quality": 92,
-            "output_format": "jpeg",
+            "output_format": "original",
         },
     }
 
@@ -509,16 +510,25 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
     comp_mode = str(comp_raw.get("mode", "target_kb")).strip().lower()
     if comp_mode not in {"target_kb", "quality"}:
         raise ValueError("compression.mode 必须是 target_kb 或 quality")
-    output_format = str(comp_raw.get("output_format", "jpeg")).strip().lower()
+    enabled = _as_bool(comp_raw.get("enabled"), True)
+    output_format = str(comp_raw.get("output_format", "original" if enabled else "jpeg")).strip().lower()
     if output_format == "jpg":
         output_format = "jpeg"
-    if output_format not in {"jpeg", "png", "original"}:
-        raise ValueError("compression.output_format 必须是 jpeg、png 或 original")
+    if output_format != "original" and output_format not in EXTENSIONS:
+        raise ValueError("compression.output_format 必须是 jpeg、png、webp 或 original")
+    # v1 quality is a quality ceiling, never an exemption from the byte limit.
+    quality = _as_int(comp_raw.get("quality"), 92, 50, 100, "压缩质量")
+    legacy = "compact" if comp_mode == "quality" and quality <= 80 else "clarity"
+    strategy = comp_raw.get("strategy", legacy)
+    if strategy not in ("clarity", "compact"):
+        raise ValueError("compression.strategy 必须是 clarity 或 compact")
     compression = {
-        "enabled": _as_bool(comp_raw.get("enabled"), True),
+        "enabled": enabled,
         "mode": comp_mode,
-        "target_kb": _as_int(comp_raw.get("target_kb"), DEFAULT_TARGET_KB, MIN_TARGET_KB, MAX_TARGET_KB, "目标大小 KB"),
-        "quality": _as_int(comp_raw.get("quality"), 92, 50, 100, "压缩质量"),
+        "strategy": strategy,
+        "preserve_format": _as_bool(comp_raw.get("preserve_format"), False),
+        "target_kb": parse_target_kb(comp_raw),
+        "quality": quality,
         "output_format": output_format,
     }
 
@@ -622,7 +632,7 @@ def _convert_to_srgb_rgba(image: Image.Image, icc_profile: bytes | None) -> Imag
         return image.convert("RGBA")
 
 
-def _open_studio_source(source: str | Path | bytes) -> tuple[Image.Image, str, bool]:
+def _open_studio_source(source: str | Path | bytes) -> tuple[Image.Image, str, bool, bool]:
     """Open an image safely with anti-bomb checks, EXIF orientation fix, and ICC->sRGB normalization."""
     # Ensure HEIF / AVIF openers are registered once per process.
     image_capabilities()
@@ -646,7 +656,9 @@ def _open_studio_source(source: str | Path | bytes) -> tuple[Image.Image, str, b
             rgba = _convert_to_srgb_rgba(transposed, icc_profile)
             if transposed is not opened:
                 transposed.close()
-            return rgba, source_format, had_alpha
+            can_reuse = (not icc_profile and not getattr(opened, "is_animated", False)
+                         and opened.getexif().get(274, 1) == 1)
+            return rgba, source_format, had_alpha, can_reuse
     except ValueError:
         raise
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
@@ -908,7 +920,7 @@ def _apply_watermarks(
             if not path_str:
                 raise ValueError(f"临时水印图片不存在：{wm['asset_key']}")
 
-        logo, _, _ = _open_studio_source(path_str)
+        logo, _, _, _ = _open_studio_source(path_str)
         base_len = short_edge if wm["scale_base"] == "short_edge" else cw
         target_w = max(4, _round_px(base_len * float(wm["scale_pct"]) / 100.0))
         target_h = max(4, _round_px(logo.height * (target_w / max(1, logo.width))))
@@ -1425,127 +1437,86 @@ def _encode_output(
     recipe: dict[str, Any],
     source_format: str,
     source_had_alpha: bool,
+    unchanged_source: str | Path | bytes | None,
 ) -> tuple[bytes, dict[str, Any]]:
     comp = recipe["compression"]
-    req_format = comp["output_format"]
-    if req_format == "original":
-        rc = recipe["resize_crop"]
-        transparent_padding = (rc["enabled"] and rc["mode"] != "original"
-                               and rc["fit"] == "contain" and rc["background_color"] == "transparent")
-        out_format = "png" if (source_format == "PNG" or source_had_alpha or transparent_padding) else "jpeg"
-    else:
-        out_format = req_format
+    rc = recipe["resize_crop"]
+    flexible = not rc["enabled"] or rc["mode"] == "original"
+    padded = not flexible and rc["fit"] == "contain" and rc["background_color"] == "transparent"
+    alpha = _has_transparency(canvas)
+    kb = target_kb(recipe)
+    fmt = comp["output_format"]
+    if fmt == "original":
+        if kb and source_format == "WEBP" and not padded:
+            fmt = "webp"
+        elif padded or alpha or source_had_alpha or source_format == "PNG":
+            fmt = "png"
+        else:
+            fmt = "jpeg"
 
     warnings: list[str] = []
+    size = canvas.size
+    result = None
+    if (kb and unchanged_source is not None and comp["mode"] != "quality"
+            and source_format.lower() == fmt):
+        if isinstance(unchanged_source, (bytes, bytearray)):
+            raw = unchanged_source
+        else:
+            path = Path(unchanged_source)
+            raw = path.read_bytes() if path.stat().st_size < kb * 1000 else b""
+        if raw and len(raw) < kb * 1000:
+            result = Encoded(raw, 100 if fmt == "png" else None)
 
-    if out_format == "png":
-        has_alpha = _has_transparency(canvas)
-        export_img = canvas if has_alpha else canvas.convert("RGB")
-        buf = io.BytesIO()
-        # Lossless level 6 avoids the much higher CPU cost of PNG optimize.
-        export_img.save(buf, format="PNG", optimize=False, compress_level=6)
-        data = buf.getvalue()
-        target_bytes = int(comp["target_kb"]) * 1000
-        target_kb_enforced = True
-        if comp["enabled"] and comp["mode"] == "target_kb":
-            target_kb_enforced = False
-            if len(data) >= target_bytes:
-                if req_format == "original":
-                    warnings.append(
-                        f"原格式保持 PNG 无损，体积 {len(data) / 1000:.1f}KB 超出 {comp['target_kb']}KB 上限；如需严格控体积请切换 JPEG 格式"
-                    )
-                else:
-                    warnings.append(
-                        f"PNG 为无损格式，无法按目标上限有损压缩（当前 {len(data) / 1000:.1f}KB，超出 {comp['target_kb']}KB 上限）；如需严格控体积请切换 JPEG 格式"
-                    )
+    if result is None:
+        if (kb and fmt == "png" and comp["output_format"] == "original" and not comp["preserve_format"]
+                and not alpha and not padded):
+            fmt = "jpeg"
+            warnings.append("画面不透明，已使用 JPG 控制体积。")
+        if fmt == "jpeg" and alpha:
+            bg_color = rc["background_color"]
+            bg_rgb = (255, 255, 255) if bg_color == "transparent" else _hex_to_rgb(bg_color)
+            warnings.append(f"JPG 不支持透明，透明区域已填充为 #{bg_rgb[0]:02X}{bg_rgb[1]:02X}{bg_rgb[2]:02X}。保留透明请导出 PNG。")
+            export = Image.new("RGB", canvas.size, bg_rgb)
+            export.paste(canvas, mask=canvas.getchannel("A"))
+        else:
+            export = canvas if alpha else canvas.convert("RGB")
+        try:
+            if kb:
+                result, size = encode_limited(export, fmt, comp, flexible)
+                if fmt == "png" and result.quality is None:
+                    warnings.append("PNG 已量化颜色以减小体积，渐变可能出现色阶。")
+                if size != canvas.size:
+                    warnings.append(f"为满足体积上限，已按比例缩小至 {size[0]} × {size[1]} px。")
             else:
-                warnings.append("PNG 为无损格式，已保留无损画质（目标体积上限仅对 JPEG 有损压缩生效）")
-        return data, {
-            "format": "png",
-            "mime_type": "image/png",
-            "width": canvas.width,
-            "height": canvas.height,
-            "bytes": len(data),
-            "quality": 100,
-            "subsampling": None,
-            "luma_priority": False,
-            "chroma_scale": None,
-            "has_alpha": has_alpha,
-            "target_kb_enforced": target_kb_enforced,
-            "warnings": warnings,
-        }
+                buf = io.BytesIO()
+                if fmt == "jpeg":
+                    export.save(buf, "JPEG", quality=DEFAULT_UNCOMPRESSED_JPEG_QUALITY,
+                                subsampling=0, optimize=True, progressive=True)
+                    result = Encoded(buf.getvalue(), DEFAULT_UNCOMPRESSED_JPEG_QUALITY, 0)
+                else:
+                    if fmt == "png":
+                        export.save(buf, "PNG", compress_level=6)
+                    else:
+                        export.save(buf, "WEBP", lossless=True)
+                    result = Encoded(buf.getvalue(), 100)
+        finally:
+            if export is not canvas:
+                export.close()
 
-    # JPEG output: flatten RGBA onto background color so alpha never turns black.
-    bg_color = recipe["resize_crop"]["background_color"]
-    bg_rgb = (255, 255, 255) if bg_color == "transparent" else _hex_to_rgb(bg_color)
-    if _has_transparency(canvas):
-        warnings.append(f"JPG 不支持透明，透明区域已填充为 #{bg_rgb[0]:02X}{bg_rgb[1]:02X}{bg_rgb[2]:02X}。保留透明请导出 PNG。")
-        flattened = Image.new("RGBA", canvas.size, (*bg_rgb, 255))
-        flattened.alpha_composite(canvas)
-        rgb = flattened.convert("RGB")
-        del flattened
-    else:
-        rgb = canvas.convert("RGB")
-
-    if comp["enabled"]:
-        if comp["mode"] == "target_kb":
-            limit_bytes = int(comp["target_kb"]) * 1000
-            _, data, meta = encode_jpeg_under_limit(rgb, requested_quality=100, limit=limit_bytes)
-            return data, {
-                "format": "jpeg",
-                "mime_type": "image/jpeg",
-                "width": rgb.width,
-                "height": rgb.height,
-                "bytes": len(data),
-                "quality": meta["quality"],
-                "subsampling": meta["subsampling"],
-                "luma_priority": meta["luma_priority"],
-                "chroma_scale": meta["chroma_scale"],
-                "has_alpha": False,
-                "warnings": warnings,
-            }
-        # mode == "quality"
-        q = int(comp["quality"])
-        subsampling = 0 if q >= 88 else 1
-        buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=q, subsampling=subsampling, optimize=True, progressive=True)
-        data = buf.getvalue()
-        return data, {
-            "format": "jpeg",
-            "mime_type": "image/jpeg",
-            "width": rgb.width,
-            "height": rgb.height,
-            "bytes": len(data),
-            "quality": q,
-            "subsampling": subsampling,
-            "luma_priority": False,
-            "chroma_scale": None,
-            "has_alpha": False,
-            "warnings": warnings,
-        }
-
-    # Uncompressed / high-fidelity default JPEG
-    buf = io.BytesIO()
-    rgb.save(
-        buf,
-        format="JPEG",
-        quality=DEFAULT_UNCOMPRESSED_JPEG_QUALITY,
-        subsampling=0,
-        optimize=True,
-        progressive=True,
-    )
-    data = buf.getvalue()
-    return data, {
-        "format": "jpeg",
-        "mime_type": "image/jpeg",
-        "width": rgb.width,
-        "height": rgb.height,
-        "bytes": len(data),
-        "quality": DEFAULT_UNCOMPRESSED_JPEG_QUALITY,
-        "subsampling": 0,
-        "luma_priority": False,
-        "chroma_scale": None,
-        "has_alpha": False,
+    check_output_size(len(result.data), kb)
+    return result.data, {
+        "format": fmt,
+        "mime_type": f"image/{fmt}",
+        "width": size[0],
+        "height": size[1],
+        "bytes": len(result.data),
+        "quality": result.quality,
+        "subsampling": result.subsampling,
+        "luma_priority": result.chroma_scale is not None,
+        "chroma_scale": result.chroma_scale,
+        "has_alpha": fmt != "jpeg" and alpha,
+        "target_kb_enforced": kb is not None,
+        "target_kb": kb,
         "warnings": warnings,
     }
 
@@ -1568,11 +1539,12 @@ def render_studio_image(
     effective = merge_recipe_override(recipe, override)
     canvas: Image.Image | None = None
     try:
-        rgba, source_format, source_had_alpha = _open_studio_source(source)
+        rgba, source_format, source_had_alpha, can_reuse = _open_studio_source(source)
         orig_w, orig_h = rgba.size
         check_cancelled()
         canvas = _apply_geometry(rgba, effective["resize_crop"])
         if canvas is not rgba:
+            can_reuse = False
             rgba.close()
         del rgba
         check_cancelled()
@@ -1586,11 +1558,14 @@ def render_studio_image(
             else:
                 _apply_texts(canvas, [layer], font_specs or {}, fallback_font, layer_warnings)
         check_cancelled()
-        output_bytes, meta = _encode_output(canvas, effective, source_format, source_had_alpha)
+        edited = any(layer["enabled"] and layer["opacity"] > 0 and
+                     (kind == "watermarks" or layer["content"].strip()) for layer, kind in layers)
+        output_bytes, meta = _encode_output(canvas, effective, source_format, source_had_alpha,
+                                            source if can_reuse and not edited else None)
         meta["warnings"].extend(layer_warnings)
         if enlarged_logo:
             meta["warnings"].append("水印放大超过原尺寸的 120%，小字可能变软。建议使用更大的原始 Logo 或缩小水印。")
-        if meta["format"] == "jpeg" and meta["quality"] < 80:
+        if meta["format"] == "jpeg" and meta["quality"] is not None and meta["quality"] < 80:
             meta["warnings"].append(f"当前 JPG 质量为 Q{meta['quality']}，细小文字和 Logo 可能失真。建议提高体积上限或改用 PNG。")
         meta["original_width"] = orig_w
         meta["original_height"] = orig_h
@@ -1709,7 +1684,9 @@ def estimate_studio_memory(
     # - Dynamic watermark peak + small per-layer overhead
     # - Local 2x text supersampling peak (composed_ss + shadow/fg): bounded by MAX_TEXT_SS_PIXELS * 12 bytes
     source_bytes = src_pixels * 16
-    canvas_bytes = out_pixels * 20
+    # Sequential probes retain one best candidate. Include the LANCZOS scratch
+    # canvas and palette/alpha buffers in the shared process pool reservation.
+    canvas_bytes = out_pixels * (28 if effective.get("compression", {}).get("enabled") else 20)
     watermark_bytes = watermark_peak + len(wms) * (2 * mib)
     text_bytes = min(out_pixels * 16, MAX_TEXT_SS_PIXELS * 12) if txts else 0
     if any(t.get("tile_enabled") for t in txts):

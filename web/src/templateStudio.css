@@ -873,6 +873,29 @@
 .studio-active-tools button:hover { color: var(--accent); background: #f2f3ff; }
 .studio-active-tools small { margin-left: auto; }
 .studio-shell .studio-recipe-tags { color: var(--accent); }
+.studio-limit-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 68px;
+  align-items: center;
+  gap: 8px;
+}
+.studio-limit-row input { text-align: center; font-variant-numeric: tabular-nums; }
+.studio-limit-row .studio-input[aria-invalid=true] { border-color: #ba5628; }
+.studio-compression-sizes {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 10px;
+  border-radius: 7px;
+  background: var(--surface);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.studio-compression-sizes strong { color: var(--ink); font-weight: 600; }
+.studio-compression-sizes small { flex-basis: 100%; }
+.studio-shell .studio-select.studio-format { width: 112px; }
 .studio-naming { padding-top: 12px; border-top: 1px solid var(--line); gap: 10px; }
 .studio-naming .studio-size-note { overflow-wrap: anywhere; }
 .studio-naming .studio-number { height: 34px; }

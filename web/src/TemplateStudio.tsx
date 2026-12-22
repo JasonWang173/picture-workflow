@@ -12,7 +12,8 @@ import { StudioResults } from './StudioResults'
 import { StudioRecent } from './StudioRecent'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
-import { NumberBox, Slider, StudioTextPanel, TextTools } from './StudioTextPanel'
+import { StudioCompression } from './StudioCompression'
+import { NumberBox, StudioTextPanel, TextTools } from './StudioTextPanel'
 import { fontName, type FontState } from './studioFonts'
 import { importIssue, preflightBatch, usedAssetKeys, webpHasAlpha, type StudioLimits, type PreflightResult } from './studioPreflight'
 import {
@@ -247,7 +248,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const overwriteMode = saveAllOpen && exportIntent === 'overwrite'
   const saveState = useMemo<StudioEditState>(() => overwriteMode ? {
     ...editState, recipe: {
-      ...baseRecipe, compression: { ...baseRecipe.compression, output_format: 'original' },
+      ...baseRecipe, compression: { ...baseRecipe.compression, output_format: 'original', preserve_format: true },
     },
   } : editState, [overwriteMode, editState, baseRecipe])
   const batchAbortRef = useRef<AbortController | null>(null)
@@ -1590,11 +1591,13 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     && sampleCrop.background_color === 'transparent'
   const filenamePreview = previewStudioFilename(
     sample?.name || '示例.jpg', namingIndex + 1, namingQueue.length, namePrefix, namingMode, sequenceStart,
-    baseRecipe.compression.output_format, padded || (!!sample && alphaSource === sample.uid),
+    sample === selectedItem && serverPreview ? serverPreview.format as StudioRecipe['compression']['output_format']
+      : baseRecipe.compression.output_format === 'original' && baseRecipe.compression.enabled && !padded && /\.webp$/i.test(sample?.name ?? '')
+        ? 'webp' : baseRecipe.compression.output_format, padded || (!!sample && alphaSource === sample.uid),
   )
   const namingControls = <div className="studio-field studio-naming">
-    {padded && baseRecipe.compression.output_format !== 'png' && <small className="studio-warning-box">
-      {baseRecipe.compression.output_format === 'jpeg' ? 'JPG 会把透明区域填为白色。保留透明背景请选择 PNG。' : '采用透明补边时，原格式会自动输出无损 PNG。'}
+    {padded && !['png', 'webp'].includes(baseRecipe.compression.output_format) && <small className="studio-warning-box">
+      {baseRecipe.compression.output_format === 'jpeg' ? 'JPG 会把透明区域填为白色。保留透明背景请选择 PNG。' : '采用透明补边时，原图格式会自动输出 PNG。'}
     </small>}
     <div className="studio-field-row">
       <strong>输出命名</strong>
@@ -1618,7 +1621,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     </div>
     <div className="studio-size-note">示例 <strong>{filenamePreview}</strong></div>
     {baseRecipe.compression.output_format === 'original' &&
-      <small className="studio-muted">PNG、带透明通道的原图和透明补边导出为 PNG，其余为 JPG。</small>}
+      <small className="studio-muted">{baseRecipe.compression.enabled
+        ? '保留透明背景，不透明 PNG 可能转为 JPG。扩展名以成品为准。'
+        : 'PNG 和透明图片导出为 PNG，其余为 JPG。'}</small>}
   </div>
   const imageWmEnabled = effectiveRecipe.watermarks.some((w) => w.enabled && (w.logo_id || w.asset_key))
   const activeTxtEnabled = effectiveRecipe.texts.some((t) => t.enabled && t.content.trim().length > 0)
@@ -1672,7 +1677,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
               }}>
                 <Icon size={15} />{label}
                 <small>{tab === 'resize_crop' ? canvasW + ' × ' + canvasH :
-                  tab === 'compression' ? baseRecipe.compression.output_format.toUpperCase() :
+                  tab === 'compression' ? '小于 ' + baseRecipe.compression.target_kb + ' KB' :
                     tab === 'texts' ? effectiveRecipe.texts.filter(t => t.enabled && t.content.trim()).length + ' 层' :
                       effectiveRecipe.watermarks.filter(w => w.enabled && (w.asset_key || w.logo_id)).length + ' 层'}</small>
               </button>)}
@@ -1994,13 +1999,14 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             <section className={`studio-section ${baseRecipe.compression.enabled ? 'is-enabled' : ''}`}>
               <div className="studio-section-head">
                 <button type="button" className="studio-section-title" aria-expanded={openSections.compression} onClick={() => toggleSection('compression')}>
-                  <FileOutput size={17} /> 格式与压缩
+                  <FileOutput size={17} /> 图片压缩
                   <ChevronDown size={15} />
                 </button>
                 <div className="studio-section-head-right" onClick={(e) => e.stopPropagation()}>
-                  <label className="studio-mini-switch" aria-label="开启保真压缩">
+                  <label className="studio-mini-switch">
                     <input
                       type="checkbox"
+                      aria-label="开启图片压缩"
                       checked={baseRecipe.compression.enabled}
                       onChange={(e) => {
                         const enabled = e.target.checked
@@ -2014,105 +2020,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
               </div>
               {(openSections.compression) && (
                 <div className="studio-section-body">
-                  <div className="studio-field">
-                    <label>输出格式</label>
-                    <div className="studio-seg">
-                      {(
-                        [
-                          ['jpeg', 'JPG'],
-                          ['png', 'PNG 无损'],
-                          ['original', '原格式'],
-                        ] as const
-                      ).map(([fmt, label]) => (
-                        <button
-                          key={fmt}
-                          type="button"
-                          className={baseRecipe.compression.output_format === fmt ? 'is-active' : ''}
-                          onClick={() =>
-                            mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, output_format: fmt } }))
-                          }
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {baseRecipe.compression.output_format === 'png' ? (
-                    <small>PNG 无损保留已有的透明区域。透明 Logo 叠在实底照片上，周围仍是照片。制作透明模板请使用透明底原图。</small>
-                  ) : baseRecipe.compression.enabled ? (
-                    <>
-                      <div className="studio-field">
-                        <label>压缩策略</label>
-                        <div className="studio-seg">
-                          <button
-                            type="button"
-                            className={baseRecipe.compression.mode === 'target_kb' ? 'is-active' : ''}
-                            onClick={() =>
-                              mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, mode: 'target_kb' } }))
-                            }
-                          >
-                            按体积
-                          </button>
-                          <button
-                            type="button"
-                            className={baseRecipe.compression.mode === 'quality' ? 'is-active' : ''}
-                            onClick={() =>
-                              mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, mode: 'quality' } }))
-                            }
-                          >
-                            按质量
-                          </button>
-                        </div>
-                      </div>
-
-                      {baseRecipe.compression.mode === 'target_kb' ? (
-                        <div className="studio-field">
-                          <div className="studio-field-row">
-                            <label>文件上限 (KB)</label>
-                            <span className="studio-value-tag">≤ {baseRecipe.compression.target_kb} KB</span>
-                          </div>
-                          <div className="studio-seg">
-                            {QUICK_TARGET_KBS.map((kb) => (
-                              <button
-                                key={kb}
-                                type="button"
-                                className={baseRecipe.compression.target_kb === kb ? 'is-active' : ''}
-                                onClick={() =>
-                                  mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, target_kb: kb } }))
-                                }
-                              >
-                                ≤{kb}K
-                              </button>
-                            ))}
-                          </div>
-                          <NumberBox label="文件上限" unit="KB" min={50} max={5000}
-                            value={baseRecipe.compression.target_kb}
-                            change={(target_kb) => mutateBaseRecipe((r) => ({ ...r, compression: { ...r.compression, target_kb } }))} />
-                        </div>
-                      ) : (
-                        <div className="studio-field">
-                          <Slider label="质量" min={50} unit="%" value={baseRecipe.compression.quality}
-                            change={quality => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, quality } }))} />
-                          <div className="studio-seg">
-                            {([[80, '小体积'], [90, '均衡'], [96, '高清']] as const).map(([quality, label]) =>
-                              <button type="button" key={quality} className={baseRecipe.compression.quality === quality ? 'is-active' : ''}
-                                onClick={() => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, quality } }))}>
-                                {label}
-                              </button>)}
-                          </div>
-                        </div>
-                      )}
-                      {recipeSummary.pngTargetKbWarning && (
-                        <div className="studio-warning-box">{recipeSummary.pngTargetKbWarning}</div>
-                      )}
-                      {recipeSummary.originalPngHint && (
-                        <div className="studio-warning-box">{recipeSummary.originalPngHint}</div>
-                      )}
-                    </>
-                  ) : (
-                    <small className="studio-muted">未开启定向压缩：JPG 默认 Q94 / 4:4:4 最高细节输出，PNG 保留无损透明通道。</small>
-                  )}
+                  <StudioCompression config={baseRecipe.compression} originalBytes={selectedItem?.file.size}
+                    preview={serverPreview} busy={previewBusy} flexible={!crop.enabled || crop.mode === 'original'}
+                    change={patch => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, ...patch } }))} />
                   {!saveAllOpen && namingControls}
                 </div>
               )}
@@ -2678,7 +2588,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                     {preflight.flattenCount} 张图片可能包含透明区域。当前 JPG 会填实底，用于叠加的海报模板建议选 PNG。
                     <button type="button" className="studio-btn" onClick={() => mutateBaseRecipe(r => ({
                       ...r, compression: { ...r.compression, output_format: 'png' },
-                    }))}>整批切换为无损 PNG</button>
+                    }))}>整批切换为 PNG</button>
                   </div>}
                   {!!preflight.solidCount && <div className="studio-warning-box">
                     {preflight.solidCount} 张图片可能有透明区域，当前“加背景”会填上实色。要保留透明，请在裁剪中选择“透明背景”并导出 PNG。

@@ -93,13 +93,23 @@ export function fileError(error: unknown) {
 }
 
 async function imageFormat(file: Blob) {
-  const b = new Uint8Array(await file.slice(0, 8).arrayBuffer())
+  const b = new Uint8Array(await file.slice(0, 12).arrayBuffer())
+  if (String.fromCharCode(...b.slice(0, 4)) === 'RIFF' && String.fromCharCode(...b.slice(8)) === 'WEBP') return 'webp'
   if (b[0] === 255 && b[1] === 216 && b[2] === 255) return 'jpeg'
-  if (b.join() === '137,80,78,71,13,10,26,10') return 'png'
+  if (b.slice(0, 8).join() === '137,80,78,71,13,10,26,10') return 'png'
   return null
 }
 
+export function overTarget(item: StudioBatchItemStatus) {
+  if (item.status === 'failed') return item.error?.includes('体积超限') ?? false
+  if (item.status !== 'done') return false
+  return item.target_kb != null
+    ? item.output_bytes == null || item.output_bytes >= item.target_kb * 1000
+    : !!item.warnings?.some(w => /超出\s*\d+KB/.test(w))
+}
+
 export async function fetchStudioOutput(batchId: string, item: StudioBatchItemStatus, signal?: AbortSignal) {
+  if (item.status !== 'done' || overTarget(item)) throw new Error('成品未完成或体积超限，请重新处理')
   const path = `/api/studio/batches/${encodeURIComponent(batchId)}/items/${item.index}/output`
   if (item.output_url !== path) throw new Error('成品地址与任务不一致')
   const response = await fetch(path, { signal, cache: 'no-store' })
@@ -194,6 +204,7 @@ export async function overwriteStudioOriginals(batch: StudioBatchStatus, jobs: O
       const file = source.file
       name = source.path || file.name
       progress(`正在核对原图 ${plan.length + 1} / ${jobs.length}`)
+      if (overTarget(item)) throw new Error('体积超限，未覆盖原图')
       if (item.status !== 'done' || item.original_name !== file.name || item.original_bytes !== file.size ||
           !item.format || item.format !== originalFormat(file.name) || item.format !== await imageFormat(file)) {
         throw new Error('原图与成品的格式或文件信息不一致，请另存')

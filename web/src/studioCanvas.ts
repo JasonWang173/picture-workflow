@@ -859,7 +859,7 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   const format = recipe.compression.output_format
   const rc = recipe.resize_crop
   const transparentPadding = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' && bg === 'transparent'
-  const supportsAlpha = format === 'png' || (format === 'original' && (transparentPadding || options.sourceType !== 'image/jpeg'))
+  const supportsAlpha = format === 'png' || format === 'webp' || (format === 'original' && (transparentPadding || options.sourceType !== 'image/jpeg'))
   if (!supportsAlpha || (placement.mode === 'contain' && bg !== 'transparent')) {
     ctx.fillStyle = bg === 'transparent' ? '#FFFFFF' : bg
     ctx.fillRect(0, 0, canvasW, canvasH)

@@ -28,7 +28,8 @@ import server
 from food_compositor import core, execution, oss_rest
 from food_compositor.request_limits import RequestLimits
 from food_compositor.storage_guard import StorageFull
-from food_compositor.studio_api import StudioJobs
+from food_compositor.studio_api import StudioJobs, _render_studio_item_worker
+from food_compositor.studio_compression import check_output_size
 from food_compositor.studio_engine import (
     MAX_STUDIO_INPUT_PIXELS,
     StudioMemoryBudgetError,
@@ -97,6 +98,24 @@ class StudioStoreTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmpdir.cleanup()
+
+    def test_legacy_sqlite_quality_recipe_keeps_ceiling_and_target(self):
+        store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+        row = store.create_recipe(name="旧高清", recipe=default_recipe())
+        raw = json.dumps({"version": 1, "compression": {
+            "mode": "quality", "quality": 96, "enabled": True, "target_kb": 80, "output_format": "jpg",
+        }})
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("UPDATE studio_recipes SET recipe_json=? WHERE id=?", (raw, row["id"]))
+            conn.commit()
+        saved = store.get_recipe(row["id"])
+        comp = validate_recipe(saved["recipe"])["compression"]
+        self.assertEqual((comp["strategy"], comp["mode"], comp["quality"], comp["target_kb"]),
+                         ("clarity", "quality", 96, 80))
+        data, meta = render_studio_image(_make_noisy_food_canvas(900, 800), saved["recipe"])
+        self.assertLess(len(data), 80_000)
+        self.assertLessEqual(meta["quality"], 96)
+        self.assertEqual(store.get_recipe(row["id"])["recipe_json"], raw)
 
     def test_wal_mode_migrations_and_starter_recipes_seeded_once(self):
         store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
@@ -423,7 +442,7 @@ class StudioEngineTest(unittest.TestCase):
 
     def test_jpeg_flags_flattening_low_quality_and_logo_upscaling(self):
         recipe = default_recipe()
-        recipe["compression"].update(mode="quality", quality=55)
+        recipe["compression"].update(mode="quality", quality=55, output_format="jpeg")
         path = self.root / "tiny.png"
         _make_transparent_logo(60).save(path)
         recipe["watermarks"] = [{"source_type": "logo", "logo_id": "mark", "scale_pct": 40}]
@@ -696,7 +715,10 @@ class StudioEngineTest(unittest.TestCase):
         recipe_150["compression"].update(enabled=True, mode="target_kb", target_kb=150, output_format="jpeg")
         out_150, meta_150 = render_studio_image(noisy_bytes, recipe_150)
         self.assertLess(len(out_150), 150_000)
-        self.assertEqual((meta_150["width"], meta_150["height"]), (1080, 1920))
+        self.assertLess(meta_150["width"], 1080)
+        self.assertAlmostEqual(meta_150["width"] / meta_150["height"], 1080 / 1920, places=3)
+        self.assertIn("按比例缩小", " ".join(meta_150["warnings"]))
+        self.assertGreaterEqual(meta_150["quality"], 55)
 
         # Uncompressed JPEG uses quality=94, subsampling=0
         recipe_hq = default_recipe()
@@ -715,6 +737,83 @@ class StudioEngineTest(unittest.TestCase):
         with Image.open(io.BytesIO(out_png)) as result_png:
             self.assertEqual(result_png.mode, "RGBA")
             self.assertEqual(result_png.getpixel((2, 2))[3], 0)
+
+    def test_decimal_units_and_last_byte_limit(self):
+        for mb, kb in ((0.01, 10), (0.08, 80), (0.15, 150), (0.3, 300), (1.001, 1001), (20, 20_000)):
+            comp = validate_recipe({"compression": {"target_mb": mb}})["compression"]
+            self.assertEqual(comp["target_kb"], kb)
+            check_output_size(kb * 1000 - 1, kb)
+            for excess in (0, 1):
+                with self.assertRaisesRegex(ValueError, "体积超限"):
+                    check_output_size(kb * 1000 + excess, kb)
+        for invalid in ({"target_kb": 9}, {"target_kb": 20_001}, {"target_mb": 0.0101},
+                        {"target_mb": 1, "target_kb": 1000}, {"strategy": "unknown"}):
+            with self.assertRaises(ValueError):
+                validate_recipe({"compression": invalid})
+        # The final file's length wins even if the encoder claims it fits.
+        with patch("food_compositor.studio_api.render_studio_image",
+                   return_value=(b"x" * 300_000, {"bytes": 299_999, "format": "jpeg"})):
+            with self.assertRaisesRegex(ValueError, "体积超限"):
+                _render_studio_item_worker("input", str(self.root), "result", default_recipe(), None, {}, {}, {}, None)
+            self.assertFalse((self.root / "result.jpg").exists())
+            self.assertFalse(list(self.root.glob(".result*.tmp")))
+
+    def test_4k_texture_both_strategies_three_targets(self):
+        rng = np.random.default_rng(12)
+        image = Image.fromarray(rng.integers(0, 256, (2160, 3840, 3), dtype=np.uint8))
+        raw = _encode_image(image, "JPEG", quality=93)
+        self.assertGreater(len(raw), 1_500_000)
+        for strategy in ("clarity", "compact"):
+            for kb in (300, 150, 80):
+                with self.subTest(strategy=strategy, kb=kb):
+                    out, meta = render_studio_image(raw, {"compression": {"strategy": strategy, "target_kb": kb}})
+                    self.assertLess(len(out), kb * 1000)
+                    self.assertGreaterEqual(meta["quality"], 55 if strategy == "clarity" else 45)
+                    self.assertEqual(meta["bytes"], len(out))
+                    with Image.open(io.BytesIO(out)) as decoded:
+                        self.assertEqual(decoded.size, (meta["width"], meta["height"]))
+                        self.assertAlmostEqual(decoded.width / decoded.height, 16 / 9, delta=0.004)
+
+    def test_original_reuse_does_not_bypass_edits_formats_or_disabled_compression(self):
+        raw = _encode_image(_make_split_photo(), "JPEG", quality=89)
+        self.assertEqual(render_studio_image(raw, default_recipe())[0], raw)
+        flipped, _ = render_studio_image(raw, default_recipe(), override={"resize_crop": {"flip_horizontal": True}})
+        self.assertNotEqual(flipped, raw)
+        png, _ = render_studio_image(raw, {"compression": {"output_format": "png"}})
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        noisy = _make_noisy_food_canvas(640, 480)
+        disabled, meta = render_studio_image(noisy, {"compression": {"enabled": False, "target_kb": 10,
+                                                                   "mode": "quality", "quality": 50}})
+        self.assertGreater(len(disabled), 10_000)
+        self.assertIsNone(meta["target_kb"])
+        self.assertEqual((meta["quality"], meta["subsampling"]), (94, 0))
+
+    def test_png_palette_and_soft_edges_preserve_alpha(self):
+        rng = np.random.default_rng(5)
+        for soft in (False, True):
+            with self.subTest(soft=soft):
+                image = Image.fromarray(rng.integers(90, 255, (320, 360, 3), dtype=np.uint8))
+                alpha = Image.new("L", image.size, 0)
+                ImageDraw.Draw(alpha).ellipse((10, 10, 310, 310), fill=255)
+                if soft:
+                    ImageDraw.Draw(alpha).ellipse((10, 10, 310, 310), outline=128, width=4)
+                image.putalpha(alpha)
+                raw = _encode_image(image)
+                self.assertGreater(len(raw), 260_000)
+                out, meta = render_studio_image(raw, {"compression": {"target_kb": 260}})
+                self.assertEqual(meta["format"], "png")
+                self.assertLess(len(out), 260_000)
+                self.assertIsNone(meta["quality"])
+                with Image.open(io.BytesIO(out)) as decoded:
+                    rgba = decoded.convert("RGBA")
+                    self.assertEqual(rgba.getchannel("A").tobytes(), alpha.tobytes())
+                    self.assertGreater(min(rgba.getpixel((11, 160))[:3]), 60)
+        fixed = {"enabled": True, "mode": "percent", "percent": 100}
+        for fmt in ("png", "jpeg", "webp"):
+            noisy = _encode_image(Image.fromarray(rng.integers(0, 256, (600, 600, 3), dtype=np.uint8)))
+            with self.assertRaisesRegex(ValueError, "已锁定尺寸"):
+                render_studio_image(noisy, {"compression": {"target_kb": 10, "output_format": fmt}},
+                                    override={"resize_crop": fixed})
 
     def test_merge_override_does_not_mutate_base_and_rejects_pixel_bomb(self):
         base = validate_recipe({
@@ -1133,6 +1232,65 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(self.client.put(url, json=payload).status_code, 200)
         self.assertEqual(self.client.put(url, json={**payload, "name": "旧页面"}).status_code, 409)
         self.assertEqual(self.store.get_recipe(first["id"])["name"], "新版")
+
+    def test_webp_preview_batch_partial_failure_and_export_guards(self):
+        recipe = {"resize_crop": {"enabled": True, "mode": "custom", "width": 720, "height": 480},
+                  "compression": {"enabled": True, "mode": "quality", "quality": 96,
+                                  "output_format": "webp", "target_mb": 0.01}}
+        small = _encode_image(_make_transparent_logo(640))
+        noisy = _make_noisy_food_canvas(720, 480)
+        url = "/api/studio/batches"
+        post = self.client.post(url, json={"recipe": recipe, "expected_count": 2, "auto_process": False})
+        batch_id = post.json()["batch_id"]
+        path = f"{url}/{batch_id}"
+        for i, data in enumerate((small, noisy), 1):
+            file = ("logo.png", data, "image/png") if i == 1 else ("noise.jpg", data, "image/jpeg")
+            response = self.client.post("/api/studio/preview", files={"image": file}, data={"recipe": json.dumps(recipe)})
+            if i == 1:
+                response.raise_for_status()
+                preview = response.content
+                self.assertEqual(response.headers["content-type"], "image/webp")
+                self.assertLess(len(preview), 10_000)
+                with Image.open(io.BytesIO(preview)) as decoded:
+                    self.assertEqual(decoded.size, (720, 480))
+                    self.assertEqual(decoded.getchannel("A").getextrema(), (0, 255))
+            else:
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("体积超限", response.json()["detail"])
+            self.client.put(f"{path}/items/{i}", files={"file": file}).raise_for_status()
+        self.client.post(path + "/start").raise_for_status()
+        done = self._wait_batch_done(batch_id)
+        self.assertEqual((done["succeeded"], done["failed"]), (1, 1))
+        ok, failed = done["items"]
+        self.assertIn("已锁定尺寸", failed["error"])
+        self.assertIsNone(failed["output_url"])
+        self.assertEqual(self.client.get(path + "/items/2/output").status_code, 404)
+        self.assertEqual(self.client.get(path + "/download?indices=1,2").status_code, 409)
+        self.assertTrue(ok["output_name"].endswith(".webp"))
+        self.assertEqual((ok["target_kb"], ok["output_bytes"]), (10, len(preview)))
+        self.assertEqual(self.client.get(ok["output_url"]).content, preview)
+        with zipfile.ZipFile(io.BytesIO(self.client.get(path + "/download").content)) as archive:
+            self.assertEqual(len(archive.namelist()), 1)
+            name = archive.namelist()[0]
+            self.assertTrue(name.endswith(".webp"))
+            self.assertEqual(archive.read(name), preview)
+
+        root = self.studio_jobs.root / batch_id
+        master = root / "outputs" / "item-00001.webp"
+        master.write_bytes(preview.ljust(10_000, b"0"))
+        for endpoint in (ok["output_url"], path + "/download", path + "/download?check=true"):
+            self.assertEqual(self.client.get(endpoint).status_code, 409)
+        saved = self.client.post(path + "/save-to-templates", json={"indices": [1]}).json()
+        self.assertEqual(saved["saved_count"], 0)
+        self.assertIn("体积超限", saved["failed"][0]["error"])
+        # A v1 quality-mode batch could omit target_kb on the row itself.
+        state = json.loads((root / "state.json").read_text(encoding="utf-8"))
+        state["items"]["1"].update(output_bytes=10_000, target_kb=None)
+        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        legacy = self.client.get(path).json()
+        self.assertEqual(legacy["succeeded"], 0)
+        self.assertEqual(legacy["items"][0]["status"], "failed")
+        self.assertIsNone(legacy["items"][0]["output_url"])
 
     def test_result_thumbnails_selection_and_private_access(self):
         recipe = {"compression": {"enabled": True, "mode": "target_kb", "target_kb": 50, "output_format": "png"}}
@@ -1738,15 +1896,14 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(final["description"], "并发新说明")
         self.assertEqual(final["business_tag"], "douyin")
 
-    def test_p1_9_png_target_kb_conflict_and_p2_11_half_pixel_rounding(self):
-        # P1-9: PNG + target_kb always surfaces explicit lossless warning and target_kb_enforced=False
+    def test_png_target_enforced_and_p2_11_half_pixel_rounding(self):
         recipe = default_recipe()
         recipe["compression"].update(enabled=True, mode="target_kb", target_kb=300, output_format="png")
         small_src = _encode_image(Image.new("RGB", (300, 200), (120, 80, 60)), "PNG")
-        _, meta = render_studio_image(small_src, recipe)
+        data, meta = render_studio_image(small_src, recipe)
         self.assertEqual(meta["format"], "png")
-        self.assertFalse(meta["target_kb_enforced"])
-        self.assertTrue(any("PNG" in w and "无损" in w for w in meta["warnings"]), meta["warnings"])
+        self.assertTrue(meta["target_kb_enforced"])
+        self.assertEqual(data, small_src)
 
         # P2-11: round-half-up parity at exact .5 boundaries (matching JS Math.floor(x + 0.5))
         self.assertEqual(compute_anchor_position(101, 101, 20, 20, "center", 0.0, 0.0), (41, 41))
@@ -2096,16 +2253,20 @@ class StudioAPITest(unittest.TestCase):
         self.assertFalse(done["items"][0]["has_override"])
         self.assertEqual((done["items"][0]["width"], done["items"][0]["height"]), (600, 400))
 
-        # 2. Item 8: output_format="original" on noisy PNG exceeding target_kb surfaces explicit per-item warning
+        # An opaque PNG may use JPEG unless the original format is locked for overwrite.
         rng = np.random.default_rng(7)
         noisy = Image.fromarray(rng.integers(0, 256, size=(600, 600, 3), dtype=np.uint8), mode="RGB")
         noisy_png = _encode_image(noisy, "PNG")
         r_orig_png = default_recipe()
         r_orig_png["compression"].update(enabled=True, mode="target_kb", target_kb=50, output_format="original")
-        _, meta = render_studio_image(noisy_png, r_orig_png)
-        self.assertEqual(meta["format"], "png")
-        self.assertFalse(meta["target_kb_enforced"])
-        self.assertTrue(any("原格式保持 PNG 无损" in w and "50KB" in w for w in meta["warnings"]), meta["warnings"])
+        for preserve, fmt in ((False, "jpeg"), (True, "png")):
+            r_orig_png["compression"]["preserve_format"] = preserve
+            data, meta = render_studio_image(noisy_png, r_orig_png)
+            self.assertEqual(meta["format"], fmt)
+            self.assertTrue(meta["target_kb_enforced"])
+            self.assertLess(len(data), 50_000)
+            with Image.open(io.BytesIO(data)) as opened:
+                self.assertEqual(opened.format.lower(), fmt)
 
     def test_r2_10_odd_cover_crop_odd_tile_alignment_and_atomic_sqlite_migration(self):
         # 1. Odd cover crop: 65x64 -> 64x64 with offset_x_pct=0 crops at crop_left=1 (matching JS roundPx(0.5)=1)

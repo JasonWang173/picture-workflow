@@ -130,6 +130,46 @@ test('style shelf preserves type effects but never copies text, lock state, posi
   }
 })
 
+test('decimal compression units, v1 strategies, undo and disabled settings', () => {
+  const parse = recipeMod.parseCompressionTarget
+  for (const [value, expected] of [['0.01', 10], ['.08', 80], ['0.15', 150], ['0.3', 300],
+    ['1.001', 1001], ['20', 20000], ['0.009', null], ['20.001', null], ['1.0001', null], ['', null], ['1e1', null]]) {
+    assert.equal(parse(value, 'MB'), expected)
+  }
+  assert.equal(parse('150', 'KB'), 150)
+  assert.equal(parse('10.1', 'KB'), null)
+  assert.equal(parse('20001', 'KB'), null)
+  const initial = recipeMod.createDefaultRecipe()
+  assert.equal(initial.compression.strategy, 'clarity')
+  assert.equal(initial.compression.output_format, 'original')
+  const legacy = recipeMod.normalizeRecipe({ compression: { mode: 'quality', quality: 75, target_kb: 150, output_format: 'png' } })
+  assert.deepEqual(legacy.compression, { mode: 'quality', enabled: true, quality: 75, target_kb: 150,
+    output_format: 'png', strategy: 'compact' })
+  assert.match(recipeMod.summarizeRecipeFeatures(legacy).compressionLabel, /缩小优先.*150 KB/)
+  const edited = { ...legacy, compression: { ...legacy.compression, mode: 'target_kb', strategy: 'clarity', target_kb: 1001 } }
+  const history = recipeMod.pushHistory(recipeMod.createHistory(legacy), edited)
+  assert.deepEqual(recipeMod.undoHistory(history).present, legacy)
+  assert.match(recipeMod.summarizeRecipeFeatures(edited).compressionLabel, /1\.001 MB/)
+  edited.compression.enabled = false
+  assert.match(recipeMod.summarizeRecipeFeatures(edited).compressionLabel, /不限制体积/)
+  assert.equal(requestMod.formatBytes(1_499_999), '1.499 MB')
+  assert.equal(requestMod.previewStudioFilename('x.jpg', 1, 2, '', 'sequence', 1, 'webp'), '001.webp')
+})
+
+test('precision preview, legacy ZIP and failed results reject exact byte limits', async t => {
+  const recipe = recipeMod.createDefaultRecipe()
+  const file = new File(['abc'], 'x.jpg')
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  globalThis.fetch = async () => new Response(new Uint8Array(300000))
+  await assert.rejects(requestMod.requestStudioPreview({ file, recipe }), /体积超限/)
+  globalThis.fetch = async () => { throw new Error('unexpected network') }
+  const items = [{ index: 1, status: 'done', target_kb: 300, output_bytes: 300000 },
+    { index: 2, status: 'failed', error: '成品体积超限，已锁定尺寸' }]
+  assert.equal(requestMod.filterResults(items, 'over').length, 2)
+  await assert.rejects(requestMod.downloadStudioZip({ batch_id: 'x', items }, [1]), /体积超限/)
+})
+
 test('filtered exports never widen a selection, including a cleared selection and exact strict KB threshold', () => {
   const row = { status: 'done', output_url: '/image', output_bytes: 49999, target_kb: 50 }
   const items = [{ ...row, index: 1 }, { ...row, index: 2, output_bytes: 50000 },
@@ -138,8 +178,9 @@ test('filtered exports never widen a selection, including a cleared selection an
   const over = requestMod.filterResults(items, 'over')
   assert.deepEqual(over.map(i => i.index), [2, 5])
   assert.deepEqual(requestMod.filterResults(items, 'unfinished').map(i => i.index), [3, 4])
-  assert.deepEqual(requestMod.exportableResults(over, null), over)
-  assert.deepEqual(requestMod.exportableResults(over, new Set([1, 5])), [items[4]])
+  assert.deepEqual(requestMod.exportableResults(over, null), [])
+  assert.deepEqual(requestMod.exportableResults(over, new Set([1, 5])), [])
+  assert.deepEqual(requestMod.exportableResults(items, null), [items[0]])
   assert.deepEqual(requestMod.exportableResults(items, new Set()), [])
   assert.deepEqual(requestMod.exportableResults(items, new Set([3, 4])), [])
   requestMod.triggerStudioZipDownload('id', []) // No document access and no fallback to a full ZIP.
@@ -212,7 +253,9 @@ test('PNG alpha warnings inspect the RGBA and palette header, results label actu
   assert.equal(requestMod.formatBytes(300000), '300 KB')
   const recipe = recipeMod.createDefaultRecipe()
   Object.assign(recipe.compression, { output_format: 'png', mode: 'quality', quality: 50 })
-  assert.equal(recipeMod.summarizeRecipeFeatures(recipe).compressionLabel, 'PNG 无损')
+  assert.match(recipeMod.summarizeRecipeFeatures(recipe).compressionLabel, /PNG.*每张小于 300 KB/)
+  assert.equal(requestMod.qualityLabel('png', null, true), 'PNG 量化 · 含透明区域')
+  assert.equal(requestMod.qualityLabel('webp', 78, true), 'WebP · Q78 · 含透明区域')
 })
 
 test('original-format naming recognises lossy and lossless WebP alpha from the file header', async () => {
@@ -312,9 +355,9 @@ test('studioRecipe defaults, override merge immutability, feature count and undo
   assert.equal(recipeMod.countEnabledFeatures(rich), 4)
 
   const summary = recipeMod.summarizeRecipeFeatures(rich)
-  assert.deepEqual(summary.featureLabels, ['裁剪/尺寸/旋转', '水印 ×1', '文字 ×1', '保真压缩'])
+  assert.deepEqual(summary.featureLabels, ['裁剪/尺寸/旋转', '水印 ×1', '文字 ×1', '图片压缩'])
   assert.match(summary.sizeLabel, /1280 × 720/)
-  assert.match(summary.compressionLabel, /≤ 300 KB/)
+  assert.match(summary.compressionLabel, /清晰度优先.*每张小于 300 KB/)
 
   // Per-image override merge does NOT mutate base recipe
   const ov = recipeMod.patchImageOverride(undefined, {
@@ -615,13 +658,13 @@ test('P1/P2 fixes: half-pixel rounding, dimension bounds, watermark cap, PNG war
   assert.ok(wmSize.targetW <= 4096 && wmSize.targetH <= 4096)
   assert.equal(wmSize.targetH, 4096)
 
-  // P1-9: PNG + target_kb surfaces explicit lossless warning
+  // The same strict byte limit applies to PNG.
   const pngRecipe = recipeMod.createDefaultRecipe()
   pngRecipe.compression = { enabled: true, mode: 'target_kb', target_kb: 300, quality: 92, output_format: 'png' }
   const pngSummary = recipeMod.summarizeRecipeFeatures(pngRecipe)
   assert.ok(pngSummary.pngTargetKbWarning)
-  assert.match(pngSummary.pngTargetKbWarning, /无损 PNG/)
-  assert.match(pngSummary.compressionLabel, /仅对 JPG 生效/)
+  assert.match(pngSummary.pngTargetKbWarning, /无损优化.*失败/)
+  assert.match(pngSummary.compressionLabel, /PNG.*每张小于 300 KB/)
 
   // P1-6: Temp watermark disabled in base recipe but enabled via per-image override MUST still be uploaded
   const uploadedAssets = []

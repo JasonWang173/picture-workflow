@@ -4,7 +4,7 @@
  */
 
 import { usedAssetKeys } from './studioPreflight'
-import { fetchStudioOutput, fileError, withStudioWriteLock, writeStudioFile } from './studioFiles'
+import { fetchStudioOutput, fileError, overTarget, withStudioWriteLock, writeStudioFile } from './studioFiles'
 import { fingerprint } from './namingFiles'
 import type { StudioFontInfo } from './studioCanvas'
 import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe } from './studioRecipe'
@@ -75,7 +75,7 @@ export interface StudioBatchItemStatus {
 }
 
 export function qualityRisks(item: StudioBatchItemStatus, overwrite = false): string[] {
-  const reasons = (item.warnings ?? []).filter(message => /裁切|失真|放大超过|透明区域已填充/.test(message))
+  const reasons = (item.warnings ?? []).filter(message => /裁切|失真|放大超过|透明区域已填充|量化颜色|按比例缩小/.test(message))
   if (item.format === 'jpeg' && item.quality != null && item.quality < 80 && !reasons.some(v => v.includes('失真'))) {
     reasons.push('压缩较强，文字或细节可能模糊。')
   }
@@ -88,12 +88,7 @@ export function qualityRisks(item: StudioBatchItemStatus, overwrite = false): st
 
 export type ResultFilter = 'all' | 'unfinished' | 'over' | 'warnings'
 
-export function overTarget(item: StudioBatchItemStatus) {
-  if (item.status !== 'done') return false
-  return item.target_kb != null && item.output_bytes != null
-    ? item.output_bytes >= item.target_kb * 1000
-    : !!item.warnings?.some(w => /超出\s*\d+KB/.test(w))
-}
+export { overTarget }
 
 export function filterResults(items: StudioBatchItemStatus[], filter: ResultFilter) {
   if (filter === 'unfinished') return items.filter(i => i.status === 'failed' || i.status === 'cancelled')
@@ -103,7 +98,7 @@ export function filterResults(items: StudioBatchItemStatus[], filter: ResultFilt
 }
 
 export function exportableResults(visible: StudioBatchItemStatus[], selection: Set<number> | null) {
-  return visible.filter(i => i.status === 'done' && i.output_url && (selection === null || selection.has(i.index)))
+  return visible.filter(i => i.status === 'done' && i.output_url && !overTarget(i) && (selection === null || selection.has(i.index)))
 }
 
 export interface StudioBatchStatus {
@@ -169,7 +164,11 @@ async function readJson<T>(response: Response, fallbackError: string): Promise<T
 }
 
 export function qualityLabel(format: string | null, quality: number | null, hasAlpha?: boolean | null, subsampling?: number | null) {
-  if (format === 'png') return hasAlpha == null ? 'PNG 无损' : hasAlpha ? 'PNG 无损 · 含透明区域' : 'PNG 无损 · 全图不透明'
+  if (format === 'png' || format === 'webp') {
+    const label = format === 'png' ? (quality === 100 ? 'PNG 无损' : 'PNG 量化')
+      : quality === 100 ? 'WebP 无损' : quality ? 'WebP · Q' + quality : 'WebP'
+    return hasAlpha == null ? label : label + (hasAlpha ? ' · 含透明区域' : ' · 全图不透明')
+  }
   if (format !== 'jpeg') return ''
   const chroma = subsampling != null ? ['4:4:4', '4:2:2', '4:2:0'][subsampling] : ''
   return ['JPG', quality && 'Q' + quality, chroma].filter(Boolean).join(' · ')
@@ -178,7 +177,7 @@ export function qualityLabel(format: string | null, quality: number | null, hasA
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
   // Target limits on both renderers are decimal KB (300 KB = 300,000 bytes).
-  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(2)} MB`
+  if (bytes >= 1_000_000) return `${Math.floor(bytes / 1000) / 1000} MB`
   if (bytes >= 1000) {
     // Do not round a valid 299,999 byte result up to the strict 300 KB limit.
     const rounded = Number((bytes / 1000).toFixed(1))
@@ -315,6 +314,9 @@ export async function requestStudioPreview(params: {
   const width = Number(meta.width ?? response.headers.get('X-Studio-Width') ?? 0)
   const height = Number(meta.height ?? response.headers.get('X-Studio-Height') ?? 0)
   const bytes = Number(meta.bytes ?? response.headers.get('X-Studio-Bytes') ?? blob.size)
+  if (!blob.size || bytes !== blob.size || (params.recipe.compression.enabled && blob.size >= params.recipe.compression.target_kb * 1000)) {
+    throw new Error('预览文件大小异常或体积超限，请重新处理')
+  }
   const originalBytes = Number(meta.original_bytes ?? response.headers.get('X-Studio-Original-Bytes') ?? params.file.size)
   const qualityRaw = meta.quality ?? response.headers.get('X-Studio-Quality')
   return {
@@ -705,6 +707,9 @@ export function triggerStudioZipDownload(batchId: string, indices?: number[]): v
 export async function downloadStudioZip(batch: StudioBatchStatus, indices?: number[], signal?: AbortSignal) {
   if (indices && !indices.length) return
   const selected = indices && new Set(indices)
+  if (batch.items.some(item => (!selected || selected.has(item.index)) && overTarget(item))) {
+    throw new Error('包含体积超限的图片，请重新处理或仅选择合格成品')
+  }
   const bytes = batch.items.reduce((sum, item) =>
     item.status === 'done' && (!selected || selected.has(item.index)) ? sum + (item.output_bytes || Infinity) : sum, 0)
   const url = zipUrl(batch.batch_id, indices)
@@ -800,9 +805,7 @@ export async function exportStudioBatchToLocalFolder(
   },
 ): Promise<LocalFolderExportResult> {
   const selectedSet = options?.indices ? new Set(options.indices) : null
-  const targets = batch.items.filter(
-    (it) => it.status === 'done' && it.output_url && (!selectedSet || selectedSet.has(it.index)),
-  )
+  const targets = exportableResults(batch.items, selectedSet)
   if (!targets.length) throw new Error('没有可导出的已完成图片')
 
   const folder = options?.parentDir
@@ -817,7 +820,7 @@ export async function exportStudioBatchToLocalFolder(
   for (let i = 0; i < targets.length; i += 1) {
     if (options?.signal?.aborted) throw new DOMException('已取消', 'AbortError')
     const item = targets[i]
-    const desiredName = item.output_name || `studio_${String(item.index).padStart(3, '0')}.${item.format === 'png' ? 'png' : 'jpg'}`
+    const desiredName = item.output_name || `studio_${String(item.index).padStart(3, '0')}.${item.format === 'jpeg' ? 'jpg' : item.format}`
     let finalName = desiredName
 
     try {
@@ -860,7 +863,7 @@ export async function exportStudioBatchToLocalFolder(
 /** Mirror _build_output_filename. The server determines actual transparency after decode. */
 export function previewStudioFilename(
   name: string, index: number, total: number, prefix: string, mode: 'original' | 'sequence',
-  sequenceStart: number, format: 'jpeg' | 'png' | 'original', transparentPadding = false,
+  sequenceStart: number, format: 'jpeg' | 'png' | 'webp' | 'original', transparentPadding = false,
 ): string {
   const clean = (s: string) => s.replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '_').replace(/^[ ._]+|[ ._]+$/g, '')
   const width = Math.max(3, String(sequenceStart + Math.max(total, 1) - 1).length)
@@ -869,6 +872,6 @@ export function previewStudioFilename(
   const base = name.split(/[\\/]/).pop() || ''
   const stem = [...clean(base.lastIndexOf('.') > 0 ? base.slice(0, base.lastIndexOf('.')) : base)]
     .slice(0, 60).join('').replace(/[ ._]+$/, '') || 'img_' + seq
-  const ext = format === 'png' || (format === 'original' && (transparentPadding || /\.png$/i.test(name))) ? '.png' : '.jpg'
+  const ext = format === 'webp' ? '.webp' : format === 'png' || (format === 'original' && (transparentPadding || /\.png$/i.test(name))) ? '.png' : '.jpg'
   return [head, seq, mode === 'original' ? stem : ''].filter(Boolean).join('_') + ext
 }

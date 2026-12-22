@@ -25,7 +25,16 @@ export type ScaleBase = 'short_edge' | 'width'
 export type TextAlign = 'left' | 'center' | 'right'
 export type OverflowMode = 'wrap' | 'shrink'
 export type CompressionMode = 'target_kb' | 'quality'
-export type OutputFormat = 'jpeg' | 'png' | 'original'
+export type OutputFormat = 'jpeg' | 'png' | 'webp' | 'original'
+export type CompressionStrategy = 'clarity' | 'compact'
+export type SizeUnit = 'KB' | 'MB'
+
+export function parseCompressionTarget(value: string, unit: SizeUnit): number | null {
+  const raw = value.trim()
+  if (!(unit === 'MB' ? /^(?:\d+|\d*\.\d{1,3})$/ : /^\d+$/).test(raw)) return null
+  const kb = Math.round(Number(raw) * (unit === 'MB' ? 1000 : 1))
+  return kb >= 10 && kb <= 20_000 ? kb : null
+}
 
 export const PRESET_OPTIONS: ReadonlyArray<{ value: string; label: string; width: number; height: number; tag: string }> = [
   { value: '1280x720', label: '1280 × 720', width: 1280, height: 720, tag: '美团横版 16:9' },
@@ -146,6 +155,8 @@ export interface TextLayer {
 export interface CompressionConfig {
   enabled: boolean
   mode: CompressionMode
+  strategy: CompressionStrategy
+  preserve_format?: boolean
   target_kb: number
   quality: number
   output_format: OutputFormat
@@ -203,9 +214,10 @@ export function createDefaultRecipe(): StudioRecipe {
     compression: {
       enabled: true,
       mode: 'target_kb',
+      strategy: 'clarity',
       target_kb: 300,
       quality: 92,
-      output_format: 'jpeg',
+      output_format: 'original',
     },
   }
 }
@@ -279,7 +291,7 @@ export function normalizeRecipe(raw?: Partial<StudioRecipe> | null): StudioRecip
   const base = createDefaultRecipe()
   if (!raw || typeof raw !== 'object') return base
   const rc = raw.resize_crop && typeof raw.resize_crop === 'object' ? raw.resize_crop : {}
-  const comp = raw.compression && typeof raw.compression === 'object' ? raw.compression : {}
+  const comp: Partial<CompressionConfig> = raw.compression && typeof raw.compression === 'object' ? raw.compression : {}
   const watermarks = Array.isArray(raw.watermarks)
     ? raw.watermarks.map((w, i) => createDefaultWatermark({ ...w, id: w?.id || `wm-${i + 1}` }))
     : []
@@ -295,7 +307,12 @@ export function normalizeRecipe(raw?: Partial<StudioRecipe> | null): StudioRecip
     resize_crop: { ...base.resize_crop, ...rc },
     watermarks,
     texts,
-    compression: { ...base.compression, ...comp },
+    compression: {
+      ...base.compression,
+      ...comp,
+      strategy: comp.strategy ?? (comp.mode === 'quality' && (comp.quality ?? 92) <= 80 ? 'compact' : 'clarity'),
+      output_format: comp.output_format ?? (comp.enabled === false ? 'jpeg' : 'original'),
+    },
   }
 }
 
@@ -544,43 +561,22 @@ export function summarizeRecipeFeatures(recipe: StudioRecipe): {
   if (activeWm > 0) featureLabels.push(`水印 ×${activeWm}`)
   const activeTxt = recipe.texts.filter((t) => t.enabled && t.content.trim().length > 0).length
   if (activeTxt > 0) featureLabels.push(`文字 ×${activeTxt}`)
-  if (recipe.compression.enabled) featureLabels.push('保真压缩')
-
-  const fmtLabel =
-    recipe.compression.output_format === 'png'
-      ? 'PNG 无损'
-      : recipe.compression.output_format === 'original'
-        ? '保留原格式'
-        : 'JPG'
-
-  const isPngTargetKbConflict =
-    recipe.compression.enabled &&
-    recipe.compression.mode === 'target_kb' &&
-    recipe.compression.output_format === 'png'
-
-  const isOriginalTargetKb =
-    recipe.compression.enabled &&
-    recipe.compression.mode === 'target_kb' &&
-    recipe.compression.output_format === 'original'
-
-  const compressionLabel = recipe.compression.enabled
-    ? recipe.compression.mode === 'target_kb'
-      ? isPngTargetKbConflict
-        ? `${fmtLabel}（保持无损，目标体积上限 ≤ ${recipe.compression.target_kb} KB 仅对 JPG 生效）`
-        : `${fmtLabel} · 体积上限 ≤ ${recipe.compression.target_kb} KB`
-      : fmtLabel === 'PNG 无损' ? fmtLabel : `${fmtLabel} · 质量档位 ${recipe.compression.quality}%`
-    : fmtLabel === 'PNG 无损' ? fmtLabel : `${fmtLabel} · 高画质输出（JPG Q94 / 4:4:4）`
-
+  const comp = recipe.compression
+  if (comp.enabled) featureLabels.push('图片压缩')
+  const format = { jpeg: 'JPG', png: 'PNG', webp: 'WebP', original: '原图格式' }[comp.output_format]
+  const strategy = comp.strategy === 'compact' ? '缩小优先' : '清晰度优先'
+  const target = comp.target_kb >= 1000 ? `${comp.target_kb / 1000} MB` : `${comp.target_kb} KB`
   return {
     featureLabels: featureLabels.length ? featureLabels : ['原图直出（未勾选编辑项）'],
     sizeLabel: describeOutputSize(recipe.resize_crop),
-    compressionLabel,
-    pngTargetKbWarning: isPngTargetKbConflict
-      ? `当前输出为无损 PNG，保留已有的透明区域。${recipe.compression.target_kb} KB 限制仅对 JPG 生效，切换 JPG 会失去透明底。`
-      : null,
-    originalPngHint: isOriginalTargetKb
-      ? `保留原格式时，PNG 原图、带透明通道的图片和透明补边会输出无损 PNG（≤ ${recipe.compression.target_kb} KB 上限仅对 JPG 生效），若超出上限将在结果列表中逐张标注提示。`
-      : null,
+    compressionLabel: comp.enabled
+      ? `${format} · ${strategy} · 每张小于 ${target}`
+      : `${format} · 不限制体积`,
+    pngTargetKbWarning: comp.enabled && comp.output_format === 'png'
+      ? 'PNG 先无损优化，必要时减少颜色。无法达到上限的图片将标为失败。' : null,
+    originalPngHint: comp.enabled && comp.output_format === 'original'
+      ? comp.preserve_format ? '覆盖时保持原格式。无法达到上限的图片将标为失败。'
+        : '保留透明背景，不透明 PNG 可能转为 JPG。无法达到上限的图片将标为失败。' : null,
   }
 }
 

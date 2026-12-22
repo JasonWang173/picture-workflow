@@ -87,11 +87,11 @@ export function StudioResults({ items, visible, filter, setFilter, selection, se
     {!visible.length && <p>暂无符合条件的图片</p>}
     <div className="studio-result-grid">
       {visible.slice(at * pageSize, (at + 1) * pageSize).map(item => {
-        const done = item.status === 'done' && !!item.output_url
+        const done = item.status === 'done' && !!item.output_url && !overTarget(item)
         const name = overwritten.has(item.index) ? item.original_name : item.output_name || item.original_name
         return <article key={item.index} className={selection?.has(item.index) ? 'is-chosen' : ''}>
           {done ? <button type="button" className="studio-result-thumb" aria-label={'查看成品 ' + name} onClick={() => setPreview(item.index)}>
-            <Thumb item={item}/></button> : <div className="studio-result-thumb"><ImageOff size={20}/>{statuses[item.status]}</div>}
+            <Thumb item={item}/></button> : <div className="studio-result-thumb"><ImageOff size={20}/>{overTarget(item) ? '体积超限' : statuses[item.status]}</div>}
           <label title={name}>
             {done && <input type="checkbox" disabled={busy} checked={!!selection?.has(item.index)}
               aria-label={'选择成品 ' + name} onChange={() => toggle(item.index)}/>}

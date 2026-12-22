@@ -106,6 +106,16 @@ async function fixture(t) {
   return { root, dest, batch, jobs, completed, controller, paths, run, originals }
 }
 
+test('a stale oversize row blocks overwrite before any write and cannot reach folder export', async t => {
+  const { batch, jobs, dest, completed, run, originals } = await fixture(t)
+  Object.assign(jobs[2].item, { output_bytes: 80000, target_kb: 80 })
+  await assert.rejects(run(), /体积超限/)
+  assert.deepEqual(completed, [])
+  await originals()
+  await assert.rejects(exportStudioBatchToLocalFolder(batch, { indices: [3], parentDir: folder(dest) }), /没有可导出/)
+  assert.deepEqual(await readdir(dest), [])
+})
+
 test('overwrite keeps exact paths, extensions, nested same-name files and unrelated originals', async t => {
   const { root, dest, run, paths, completed } = await fixture(t)
   await writeFile(join(dest, '同名.png'), png)

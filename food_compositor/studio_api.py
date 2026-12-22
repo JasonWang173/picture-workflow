@@ -36,6 +36,7 @@ from .cancellation import CompositionCancelled, cancellation_scope
 from .execution import submit_composition, worker_count
 from .image_conversion import capabilities as image_capabilities
 from .storage_guard import StorageFull, ensure_space
+from .studio_compression import EXTENSIONS, check_output_size, target_kb
 from .studio_progress import load_items, stage_items
 from .studio_engine import (
     DISPLAY_FONTS,
@@ -117,7 +118,7 @@ def _build_output_filename(
     total_hint: int,
     sequence_start: int = 1,
 ) -> str:
-    ext = ".png" if output_format == "png" else ".jpg"
+    ext = EXTENSIONS[output_format]
     seq_width = max(3, len(str(sequence_start + max(1, total_hint) - 1)))
     seq = f"{sequence_start + index - 1:0{seq_width}d}"
     stem = _sanitize_stem(original_name, fallback=f"img_{seq}")
@@ -195,7 +196,7 @@ def _render_studio_item_worker(
             font_specs=font_specs,
             fallback_font=fallback_font,
         )
-        ext = ".png" if meta["format"] == "png" else ".jpg"
+        ext = EXTENSIONS[meta["format"]]
         dest_dir = Path(output_dir)
         dest_dir.mkdir(parents=True, exist_ok=True)
         ensure_space(dest_dir, len(data) + 65536)
@@ -204,14 +205,14 @@ def _render_studio_item_worker(
         tmp = dest_dir / f".{final_name}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             tmp.write_bytes(data)
+            written = tmp.stat().st_size
+            check_output_size(written, target_kb(recipe), len(data))
             tmp.replace(dest)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
         has_thumb = _result_thumbnail(data, dest.with_suffix(".thumb.png"))
-        comp = recipe.get("compression", {})
-        limit = comp.get("target_kb") if comp.get("enabled") and comp.get("mode") == "target_kb" else None
-        return {**meta, "output_file": final_name, "has_thumbnail": has_thumb, "target_kb": limit}
+        return {**meta, "bytes": written, "output_file": final_name, "has_thumbnail": has_thumb}
 
     if cancel_marker:
         with cancellation_scope(cancel_marker):
@@ -236,6 +237,16 @@ async def _read_json_body(request: Request, *, max_bytes: int = _MAX_JSON_BODY_B
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     return parsed
+
+
+def _verified_size(path: Path, item: dict[str, Any]) -> int:
+    """Never serve a changed master, even from a pre-upgrade batch."""
+    size = path.stat().st_size
+    try:
+        check_output_size(size, item.get("target_kb"), item.get("output_bytes"))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return size
 
 
 class StudioJobs:
@@ -319,7 +330,22 @@ class StudioJobs:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
-                return load_items(batch_dir, data)
+                state = load_items(batch_dir, data)
+                # v1 quality jobs omitted the target, and PNG jobs could report
+                # oversized files as successful. Reconcile without rewriting on GET.
+                for item in state.get("items", {}).values():
+                    if item.get("status") != "done":
+                        continue
+                    if item.get("target_kb") is None and "recipe" in state:
+                        current = state.get("retry_recipes", {}).get(item.get("retry_key"), state["recipe"])
+                        item["target_kb"] = target_kb(current)
+                    if item.get("output_bytes") is not None:
+                        try:
+                            check_output_size(item["output_bytes"], item.get("target_kb"))
+                        except ValueError as exc:
+                            item.update(status="failed", error=str(exc), output_file=None, output_name=None,
+                                        output_bytes=None, has_thumbnail=False)
+                return state
             except FileNotFoundError:
                 raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期") from None
             except (PermissionError, json.JSONDecodeError):
@@ -622,6 +648,7 @@ class StudioJobs:
                         item["status"] = "processing"
                         item["error"] = None
                         current = state.get("retry_recipes", {}).get(item.get("retry_key"), state["recipe"])
+                        item["target_kb"] = target_kb(current)
                         claimed.append((int(key), dict(item), current, logo_snaps, uploaded_assets))
                 if claimed:
                     if state["upload_complete"] and state["status"] != "processing":
@@ -1728,7 +1755,8 @@ class StudioJobs:
             output_path = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
             if output_path.parent != (batch_dir / "outputs").resolve() or not output_path.is_file():
                 raise HTTPException(status_code=404, detail="成品图片已过期或不存在")
-            media_type = "image/png" if item.get("format") == "png" else "image/jpeg"
+            _verified_size(output_path, item)
+            media_type = "image/" + (item.get("format") or "jpeg")
             out_name = item.get("output_name") or output_path.name
             headers = {
                 "Cache-Control": "private, no-store",
@@ -1787,7 +1815,7 @@ class StudioJobs:
                     src = (outputs / Path(item["output_file"]).name).resolve()
                     if src.parent != outputs or not src.is_file():
                         raise HTTPException(status_code=409, detail="部分成品已过期，请重新处理")
-                    required += src.stat().st_size + 4096
+                    required += _verified_size(src, item) + 4096
                     sources.append(src)
                 ensure_space(self.tmp_root, required)
                 if check:
@@ -1876,6 +1904,11 @@ class StudioJobs:
                 src = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
                 if src.parent != (batch_dir / "outputs").resolve() or not src.is_file():
                     failed.append({"index": int(item["index"]), "error": "成品文件不存在"})
+                    continue
+                try:
+                    _verified_size(src, item)
+                except HTTPException as exc:
+                    failed.append({"index": index, "error": exc.detail})
                     continue
                 base_stem = Path(item.get("output_name") or item.get("original_name") or f"模板{item['index']}").stem
                 if clean_prefix and not base_stem.startswith(clean_prefix):
