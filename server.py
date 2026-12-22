@@ -423,13 +423,26 @@ def _template_record(template_id: str) -> dict[str, object] | None:
 def _generate_thumbnail(source: Path, destination: Path) -> bool:
     """Write a small JPEG preview for the library grid; failures are non-fatal."""
     try:
-        from PIL import Image
+        from PIL import Image, ImageDraw
 
         with Image.open(source) as image:
-            image.thumbnail((THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE))
-            if image.mode not in {"RGB", "L"}:
-                image = image.convert("RGB")
-            image.save(destination, "JPEG", quality=80)
+            # A JPEG thumbnail has no alpha. Never display the arbitrary RGB
+            # hidden under transparent pixels or write the preview to the master.
+            thumbnail = image
+            if "transparency" in image.info and "A" not in image.getbands():
+                thumbnail = image.convert("RGBA")
+            thumbnail.thumbnail((THUMBNAIL_MAX_EDGE, THUMBNAIL_MAX_EDGE), Image.Resampling.LANCZOS)
+            if "A" in thumbnail.getbands():
+                page = Image.new("RGB", thumbnail.size, (205, 210, 218))
+                draw = ImageDraw.Draw(page)
+                for y in range(0, page.height, 12):
+                    for x in range(y % 24, page.width, 24):
+                        draw.rectangle((x, y, x + 11, y + 11), fill=(172, 180, 192))
+                page.paste(thumbnail, (0, 0), thumbnail.getchannel("A"))
+                thumbnail = page
+            elif thumbnail.mode not in {"RGB", "L"}:
+                thumbnail = thumbnail.convert("RGB")
+            thumbnail.save(destination, "JPEG", quality=88, subsampling=0)
         return True
     except Exception:
         LOGGER.warning("模板缩略图生成失败：%s", source.name, exc_info=True)

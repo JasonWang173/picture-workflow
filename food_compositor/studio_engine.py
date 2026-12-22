@@ -45,6 +45,17 @@ _CJK_RE = re.compile(
 )
 _SRGB_PROFILE = ImageCms.createProfile("sRGB")
 
+# Stable recipe ids, original font files, localized names and gallery filters.
+DISPLAY_FONTS = {
+    "smiley-sans-oblique": ("SmileySans-Oblique.ttf", "得意黑", "标题"),
+    "zcool-kuaile": ("ZCOOLKuaiLe-Regular.ttf", "站酷快乐体", "标题"),
+    "zcool-qingke-huangyou": ("ZCOOLQingKeHuangYou-Regular.ttf", "站酷庆科黄油体", "标题"),
+    "zcool-xiaowei": ("ZCOOLXiaoWei-Regular.ttf", "站酷小薇体", "标题"),
+    "ma-shan-zheng": ("MaShanZheng-Regular.ttf", "马善政楷书", "手写"),
+    "long-cang": ("LongCang-Regular.ttf", "龙藏体", "手写"),
+    "liu-jian-mao-cao": ("LiuJianMaoCao-Regular.ttf", "流江毛笔草体", "手写"),
+}
+
 
 class StudioMemoryBudgetError(ValueError):
     """Raised when a single studio render exceeds the host safe RAM budget."""
@@ -764,7 +775,9 @@ def _fit_centered_rgba(image: Image.Image, target_w: int, target_h: int) -> Imag
     return out
 
 
-def _rotate_rgba_hq(image: Image.Image, clockwise_degrees: float) -> Image.Image:
+def _rotate_rgba_hq(
+    image: Image.Image, clockwise_degrees: float, target_size: tuple[int, int] | None = None,
+) -> Image.Image:
     """High-quality RGBA rotation without dark fringes.
 
     Exact multiples of 90 degrees use lossless transpose; arbitrary angles use
@@ -773,6 +786,9 @@ def _rotate_rgba_hq(image: Image.Image, clockwise_degrees: float) -> Image.Image
     tiling step sizes match to the exact pixel.
     """
     angle = float(clockwise_degrees) % 360.0
+    w, h = target_size or image.size
+    if min(angle % 90, 90 - angle % 90) < 1e-3 and (w, h) != image.size:
+        image = image.resize((w, h), Image.Resampling.LANCZOS)
     if abs(angle) < 1e-3 or abs(angle - 360.0) < 1e-3:
         return image
     if abs(angle - 90.0) < 1e-3:
@@ -782,11 +798,12 @@ def _rotate_rgba_hq(image: Image.Image, clockwise_degrees: float) -> Image.Image
     if abs(angle - 270.0) < 1e-3:
         return image.transpose(Image.Transpose.ROTATE_90)
 
-    w, h = image.size
     expected_w, expected_h = compute_rotated_bounds(w, h, angle)
     # Cap supersampling on very large stamps to protect RAM.
     ss = 2 if max(w, h) <= 1200 else 1
-    working = image.resize((w * ss, h * ss), Image.Resampling.LANCZOS) if ss > 1 else image
+    # Go directly from the original to the rotation buffer to preserve thin strokes.
+    size = (w * ss, h * ss)
+    working = image.resize(size, Image.Resampling.LANCZOS) if image.size != size else image
     rotated = working.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=True)
     if ss > 1:
         out_w = max(1, _round_px(rotated.width / ss))
@@ -795,12 +812,12 @@ def _rotate_rgba_hq(image: Image.Image, clockwise_degrees: float) -> Image.Image
     return _fit_centered_rgba(rotated, expected_w, expected_h)
 
 
-def _scale_alpha(image: Image.Image, opacity: float) -> Image.Image:
+def _scale_alpha(image: Image.Image, opacity: float, maximum: int = 255) -> Image.Image:
     opacity = _clamp(float(opacity), 0.0, 1.0)
-    if opacity >= 0.999:
+    if opacity == 1.0 and maximum == 255:
         return image
     result = image.copy()
-    alpha = result.getchannel("A").point(lambda a: round(a * opacity))
+    alpha = result.getchannel("A").point(lambda a: _round_px(min(a, maximum) * opacity))
     result.putalpha(alpha)
     return result
 
@@ -856,7 +873,8 @@ def _apply_watermarks(
     watermarks: list[dict[str, Any]],
     logo_paths: dict[str, str],
     temp_assets: dict[str, str],
-) -> None:
+) -> bool:
+    enlarged = False
     cw, ch = canvas.size
     short_edge = min(cw, ch)
     for wm in watermarks:
@@ -881,20 +899,23 @@ def _apply_watermarks(
             ratio = min(MAX_OUTPUT_EDGE / target_w, MAX_OUTPUT_EDGE / target_h)
             target_w = max(4, _round_px(target_w * ratio))
             target_h = max(4, _round_px(target_h * ratio))
-        stamp = logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
-        stamp = _scale_alpha(stamp, float(wm["opacity"]))
+        enlarged |= target_w > logo.width * 1.2 or target_h > logo.height * 1.2
+        angle = float(wm["rotation"] if wm["mode"] == "single" else wm["tile_angle"])
+        maximum = logo.getextrema()[3][1]
+        stamp = _rotate_rgba_hq(logo, angle, (target_w, target_h))
+        # Apply opacity once after filtering, which can overshoot at edges.
+        stamp = _scale_alpha(stamp, float(wm["opacity"]), maximum)
 
         if wm["mode"] == "single":
-            stamp = _rotate_rgba_hq(stamp, float(wm["rotation"]))
             x, y = compute_anchor_position(
                 cw, ch, stamp.width, stamp.height,
                 wm["anchor"], float(wm["offset_x_pct"]), float(wm["offset_y_pct"]),
             )
             _composite_clipped(canvas, stamp, x, y)
         else:
-            stamp = _rotate_rgba_hq(stamp, float(wm["tile_angle"]))
             _tile_stamp(canvas, stamp, wm)
         del stamp, logo
+    return enlarged
 
 
 def _load_font(
@@ -1039,6 +1060,21 @@ def _layout_text_lines(
         font_px = max(min_px, font_px - max(1, _round_px(font_px * 0.1)))
 
 
+@lru_cache(maxsize=64)
+def render_font_sample(path: str, weight: int, supports_cjk: bool, revision: str) -> bytes:
+    """Cache only small, fixed exemplars. A changed file revision invalidates the cache."""
+    text = "新品上市" if supports_cjk else "Aa 123"
+    font = _load_font(path, 58, weight, allow_default=False)
+    with Image.new("RGBA", (268, 80)) as sample:
+        draw = ImageDraw.Draw(sample)
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+        xy = ((sample.width - left - right) // 2, (sample.height - top - bottom) // 2)
+        draw.text(xy, text, font=font, fill="#1b2337")
+        buf = io.BytesIO()
+        sample.save(buf, format="PNG")
+        return buf.getvalue()
+
+
 def _resolve_render_font(
     content: str,
     font_id: str,
@@ -1049,6 +1085,18 @@ def _resolve_render_font(
     needs_cjk = text_contains_cjk(content)
     has_non_ascii = any(ord(ch) >= 128 and not ch.isspace() for ch in content)
     candidates: list[tuple[str, int]] = []
+    # Existing recipes retain their fallback policy. An expressly chosen display
+    # face must never silently turn into an unrelated face for the entire layer.
+    if font_id in DISPLAY_FONTS:
+        name = DISPLAY_FONTS[font_id][1]
+        spec = font_specs.get(font_id)
+        if not spec or not Path(spec[0]).is_file():
+            raise ValueError(f"未找到字体「{name}」，请更换字体或补齐字体文件")
+        ok, missing = font_supports_text_chars(*spec, content)
+        if not ok:
+            chars = "".join(missing[:8])
+            raise ValueError(f"「{name}」缺少字符「{chars}」，请修改文字或改用思源黑体")
+        return spec
     if font_id and font_id in font_specs:
         candidates.append(font_specs[font_id])
     if fallback_font and fallback_font not in candidates:
@@ -1361,7 +1409,10 @@ def _encode_output(
     comp = recipe["compression"]
     req_format = comp["output_format"]
     if req_format == "original":
-        out_format = "png" if (source_format == "PNG" or source_had_alpha) else "jpeg"
+        rc = recipe["resize_crop"]
+        transparent_padding = (rc["enabled"] and rc["mode"] != "original"
+                               and rc["fit"] == "contain" and rc["background_color"] == "transparent")
+        out_format = "png" if (source_format == "PNG" or source_had_alpha or transparent_padding) else "jpeg"
     else:
         out_format = req_format
 
@@ -1371,25 +1422,20 @@ def _encode_output(
         has_alpha = _has_transparency(canvas)
         export_img = canvas if has_alpha else canvas.convert("RGB")
         buf = io.BytesIO()
-        export_img.save(buf, format="PNG", optimize=True, compress_level=6)
+        export_img.save(buf, format="PNG", optimize=True, compress_level=9)
         data = buf.getvalue()
         target_bytes = int(comp["target_kb"]) * 1000
         target_kb_enforced = True
         if comp["enabled"] and comp["mode"] == "target_kb":
             target_kb_enforced = False
             if len(data) >= target_bytes:
-                buf_max = io.BytesIO()
-                export_img.save(buf_max, format="PNG", optimize=True, compress_level=9)
-                if len(buf_max.getvalue()) < len(data):
-                    data = buf_max.getvalue()
-            if len(data) >= target_bytes:
                 if req_format == "original":
                     warnings.append(
-                        f"原格式保持 PNG 无损，体积 {len(data) / 1024:.1f}KB 超出 {comp['target_kb']}KB 上限；如需严格控体积请切换 JPEG 格式"
+                        f"原格式保持 PNG 无损，体积 {len(data) / 1000:.1f}KB 超出 {comp['target_kb']}KB 上限；如需严格控体积请切换 JPEG 格式"
                     )
                 else:
                     warnings.append(
-                        f"PNG 为无损格式，无法按目标上限有损压缩（当前 {len(data) / 1024:.1f}KB，超出 {comp['target_kb']}KB 上限）；如需严格控体积请切换 JPEG 格式"
+                        f"PNG 为无损格式，无法按目标上限有损压缩（当前 {len(data) / 1000:.1f}KB，超出 {comp['target_kb']}KB 上限）；如需严格控体积请切换 JPEG 格式"
                     )
             else:
                 warnings.append("PNG 为无损格式，已保留无损画质（目标体积上限仅对 JPEG 有损压缩生效）")
@@ -1412,6 +1458,7 @@ def _encode_output(
     bg_color = recipe["resize_crop"]["background_color"]
     bg_rgb = (255, 255, 255) if bg_color == "transparent" else _hex_to_rgb(bg_color)
     if _has_transparency(canvas):
+        warnings.append(f"JPG 不支持透明，透明区域已填充为 #{bg_rgb[0]:02X}{bg_rgb[1]:02X}{bg_rgb[2]:02X}。保留透明请导出 PNG。")
         flattened = Image.new("RGBA", canvas.size, (*bg_rgb, 255))
         flattened.alpha_composite(canvas)
         rgb = flattened.convert("RGB")
@@ -1508,11 +1555,15 @@ def render_studio_image(
             rgba.close()
         del rgba
         check_cancelled()
-        _apply_watermarks(canvas, effective["watermarks"], logo_paths or {}, temp_assets or {})
+        enlarged_logo = _apply_watermarks(canvas, effective["watermarks"], logo_paths or {}, temp_assets or {})
         check_cancelled()
         _apply_texts(canvas, effective["texts"], font_specs or {}, fallback_font)
         check_cancelled()
         output_bytes, meta = _encode_output(canvas, effective, source_format, source_had_alpha)
+        if enlarged_logo:
+            meta["warnings"].append("水印放大超过原尺寸的 120%，小字可能变软。建议使用更大的原始 Logo 或缩小水印。")
+        if meta["format"] == "jpeg" and meta["quality"] < 80:
+            meta["warnings"].append(f"当前 JPG 质量为 Q{meta['quality']}，细小文字和 Logo 可能失真。建议提高体积上限或改用 PNG。")
         meta["original_width"] = orig_w
         meta["original_height"] = orig_h
         meta["source_format"] = source_format
@@ -1549,6 +1600,9 @@ def estimate_studio_memory(
         image_capabilities()
         with Image.open(source_path) as image:
             src_w, src_h = int(image.width), int(image.height)
+            # PNG getexif() otherwise decodes the whole bitmap before admission.
+            if "exif" in image.info and image.getexif().get(274) in (5, 6, 7, 8):
+                src_w, src_h = src_h, src_w
     except (OSError, ValueError, Image.DecompressionBombError):
         pass
     src_pixels = min(MAX_STUDIO_INPUT_PIXELS, max(1, src_w * src_h))
@@ -1594,6 +1648,8 @@ def estimate_studio_memory(
             try:
                 with Image.open(wm_path) as wm_img:
                     wm_src_w, wm_src_h = max(1, int(wm_img.width)), max(1, int(wm_img.height))
+                    if "exif" in wm_img.info and wm_img.getexif().get(274) in (5, 6, 7, 8):
+                        wm_src_w, wm_src_h = wm_src_h, wm_src_w
             except (OSError, ValueError, Image.DecompressionBombError):
                 pass
         wm_src_pixels = min(MAX_STUDIO_INPUT_PIXELS, wm_src_w * wm_src_h)

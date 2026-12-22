@@ -6,7 +6,7 @@
 2. 记录 Git commit 和 `web/dist/index.html` 中的 JS 文件名，保留前一个版本的代码、首页和哈希静态资源。不要提交 OSS 凭证或 runtime 数据。
 3. 在服务器确认 `picture-workflow.service` 没有运行中的批次，也没有 `runtime/batches/*/exports/*.json` 中处于 queued/preparing/packing/archiving 的导出任务；重启会把未完成批次标为失败。未完成导出在重启后可重试，无需重新合成。保留 `runtime`、OSS 配置和服务环境。
 4. 当前部署使用单个 Uvicorn 主进程和有界计算进程池，不能直接增加 Uvicorn workers；缓存和限额目前是进程内的。
-5. **模板工坊中文字体就绪**。本版本随代码提供思源黑体。启动后检查 `GET /api/studio/fonts`，确认 `noto-sans-sc-regular` 和 `noto-sans-sc-bold` 均返回 `supports_cjk: true`。 [字体来源和许可证](../food_compositor/assets/fonts/README.md)
+5. **模板工坊中文字体就绪**。随代码分发的 8 个中文字体文件提供 12 种样式。部署时保留 `food_compositor/assets/fonts/` 中的原始字体和许可文件。启动后检查 `GET /api/studio/fonts`，确认内置中文样式均返回 `supports_cjk: true`，并检查各字体的 `sample_url` 可返回 PNG 小样。参见[字体来源和许可证](../food_compositor/assets/fonts/README.md)。
 
 ## 发布检查
 
@@ -20,6 +20,13 @@ sudo journalctl -u picture-workflow.service -n 100 --no-pager
 ```
 
 检查脚本全程只读，检查失败退出码为 1。另用独立测试批次检查实际合成，避免用用户正在处理的素材作发布测试。发布失败时切回已保留的上一版本代码和首页后重启，保留 runtime 和 OSS 数据。回滚后再次运行同一检查脚本并指定上一版本 JS 文件名。
+
+## 模板工坊批处理验收
+
+- 发布时同步更新前端和服务端。先检查 `GET /api/studio/limits`，确认能返回图片格式、单图和整批限制、成品保留时长。保留已有的 `STUDIO_BATCH_ROOT` 和工作区 Cookie。
+- 用 600×400 和 1280×720 两张测试图试做 400% 缩放。无论选中哪一张，都应提示大图超限。修正尺寸或明确勾选跳过后才能开始。再测试透明补边与原格式，确认导出 PNG 的边角透明。
+- 完成后刷新页面，从“最近任务”重新下载。浏览器只保存最近 8 个任务编号，服务端核对工作区和账号。已完成任务默认保留 24 小时，可通过 `STUDIO_BATCH_RETENTION_HOURS` 调整。未结束上传的批次空闲 2 小时后会被清理，未上传的本地文件需重新选择。
+- “原设置重试”沿用该图片上一次的设置。“按当前设置重做”需要该批次的原图仍在当前编辑队列。检查重做后其他成功图片未改变。共享模板库部分入库失败时先查看失败明细，补传后再去海报合成。批次目录的 `templates.jsonl` 保存入库回执，随批次一起清理。
 
 ## 监控接入
 

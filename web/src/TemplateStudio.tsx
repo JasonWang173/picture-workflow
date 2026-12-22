@@ -1,11 +1,14 @@
 import {
   ArrowLeft, BookmarkPlus, ChevronDown, Crop, Download, Eye, EyeOff, FileOutput, FolderOpen,
-  Grid2X2, ImagePlus, Images, Layers3, LayoutGrid, Minimize2, PanelLeft, Redo2, RotateCw,
+  Grid2X2, History, ImagePlus, Images, Layers3, LayoutGrid, Minimize2, PanelLeft, Redo2, RotateCw,
   ScanLine, SplitSquareHorizontal, Stamp, Trash2, Type, Undo2, ZoomIn, ZoomOut,
 } from 'lucide-react'
+import { StudioRecent } from './StudioRecent'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
 import { NumberBox, Slider, StudioTextPanel, TextTools } from './StudioTextPanel'
+import { fontName, type FontState } from './studioFonts'
+import { importIssue, preflightBatch, usedAssetKeys, webpHasAlpha, type StudioLimits, type PreflightResult } from './studioPreflight'
 import {
   useCallback,
   useEffect,
@@ -24,7 +27,6 @@ import {
   inverseAnchorOffset,
   renderStudioPreviewCanvas,
   resolveCanvasDimensions,
-  validateCanvasDimensions,
   type CanvasHitBox,
   type ImagePlacement,
   type StudioFontInfo,
@@ -72,8 +74,12 @@ import {
   formatBytes,
   pickLocalExportDirectory,
   pollStudioBatchUntilFinished,
+  qualityLabel,
   requestStudioPreview,
-  retryStudioBatchItem,
+  rememberBatch,
+  retryStudioItems,
+  uploadStudioBatchAsset,
+  startStudioBatch,
   runStreamingStudioBatch,
   saveStudioBatchToTemplates,
   StudioApiError,
@@ -113,11 +119,6 @@ export interface TemplateStudioProps {
 
 const QUICK_TARGET_KBS = [150, 200, 300, 500]
 
-function isSupportedStudioFile(file: File): boolean {
-  if (file.type && file.type.startsWith('image/')) return true
-  return /\.(?:jpe?g|png|webp|bmp|gif|tiff?|heic|heif|avif)$/i.test(file.name)
-}
-
 function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image()
@@ -132,11 +133,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // ---- Catalogs from backend ----
   const [fonts, setFonts] = useState<StudioFontInfo[]>([])
   const [defaultFontId, setDefaultFontId] = useState('')
-  const [fontTick, setFontTick] = useState(0)
+  const [fontStates, setFontStates] = useState<Record<string, FontState>>({})
   const [logos, setLogos] = useState<StudioLogoRecord[]>([])
   const [recipeQuery, setRecipeQuery] = useState('')
   const [recipes, setRecipes] = useState<StudioRecipeRecord[]>([])
-  const [activeRecipeId, setActiveRecipeId] = useState<string | null>(null)
   const [logoImagesTick, setLogoImagesTick] = useState(0)
   const logoImagesRef = useRef<Map<string, HTMLImageElement>>(new Map())
   const tempWatermarksRef = useRef<Map<string, File>>(new Map())
@@ -154,6 +154,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     createHistory<StudioEditState>({ recipe: createDefaultRecipe(), overrides: {} }),
   )
   const editState = history.present
+  const activeRecord = recipes.find(r => r.id === editState.recipeId)
+  const activeRecipeId = activeRecord?.id
   const baseRecipe = editState.recipe
   const currentOverride = selectedUid ? editState.overrides[selectedUid] : undefined
   const effectiveRecipe = useMemo(
@@ -198,15 +200,24 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const [recipeNameInput, setRecipeNameInput] = useState('')
   const [recipeDescInput, setRecipeDescInput] = useState('')
   const [recipeTagInput, setRecipeTagInput] = useState('general')
+  const [newRecipeOnly, setNewRecipeOnly] = useState(false)
   const [recipeSaveMode, setRecipeSaveMode] = useState<'create' | 'update'>('create')
   const [recipeSaving, setRecipeSaving] = useState(false)
 
   // ---- Save All confirmation modal & Batch execution ----
   const [saveAllOpen, setSaveAllOpen] = useState(false)
+  const [limits, setLimits] = useState<StudioLimits>()
+  const [preflight, setPreflight] = useState<PreflightResult>()
+  const [checked, setChecked] = useState(0)
+  const [skipIssues, setSkipIssues] = useState(false)
+  const [checkAttempt, setCheckAttempt] = useState(0)
   const [namePrefix, setNamePrefix] = useState('')
   const [sequenceStart, setSequenceStart] = useState(1)
   const [namingMode, setNamingMode] = useState<'original' | 'sequence'>('original')
   const [exportIntent, setExportIntent] = useState<ExportIntent>('zip')
+  const [resultPage, setResultPage] = useState(0)
+  const [recentOpen, setRecentOpen] = useState(false)
+  const batchAssets = useRef(new Set<string>())
   const [batchRunning, setBatchRunning] = useState(false)
   const [batchUploadProgress, setBatchUploadProgress] = useState<{ done: number; total: number } | null>(null)
   const [batchStatus, setBatchStatus] = useState<StudioBatchStatus | null>(null)
@@ -214,10 +225,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const [exportBusy, setExportBusy] = useState('')
   const [folderExportResult, setFolderExportResult] = useState<LocalFolderExportResult | null>(null)
   const [templatePrefixInput, setTemplatePrefixInput] = useState('')
-  const [savedTemplatesInfo, setSavedTemplatesInfo] = useState<SaveToTemplatesResponse | null>(null)
+  const [savedTemplatesInfo, setSavedTemplatesInfo] = useState<(SaveToTemplatesResponse & { indices: number[] }) | null>(null)
   const batchAbortRef = useRef<AbortController | null>(null)
   const batchIdRef = useRef<string | null>(null)
-  const batchLaunchItemsRef = useRef<Map<number, { uid: string; override: ImageOverride | undefined }>>(new Map())
+  const batchLaunchItemsRef = useRef(new Map<number, string>())
 
   // ---- Canvas & Drag Refs ----
   const canvasArea = useRef<HTMLDivElement | null>(null)
@@ -281,6 +292,55 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     }
   }, [])
 
+  // Keep temporary images alive for undo/redo, but not indefinitely after history eviction.
+  useEffect(() => {
+    if (!tempWatermarksRef.current.size) return
+    const keep = new Set<string>()
+    for (const step of [...history.past, history.present, ...history.future]) {
+      for (const w of step.recipe.watermarks) if (w.asset_key) keep.add(w.asset_key)
+      for (const override of Object.values(step.overrides)) {
+        for (const w of Object.values(override.watermarks || {})) if (w.asset_key) keep.add(w.asset_key)
+      }
+    }
+    for (const [key, url] of tempWatermarkUrlsRef.current) {
+      if (keep.has(key)) continue
+      URL.revokeObjectURL(url)
+      tempWatermarksRef.current.delete(key)
+      tempWatermarkUrlsRef.current.delete(key)
+      logoImagesRef.current.delete('temp:' + key)
+    }
+  }, [history])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch('/api/studio/limits', { signal: controller.signal }).then(async response => {
+      if (!response.ok) throw new Error()
+      setLimits(await response.json())
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('无法获取服务器限制，请检查网络后重试')
+    })
+    return () => controller.abort()
+  }, [checkAttempt])
+
+  useEffect(() => {
+    if (!saveAllOpen) return
+    const controller = new AbortController()
+    setSkipIssues(false)
+    setChecked(0)
+    setPreflight(undefined)
+    if (!limits) {
+      setPreflight({ issues: [], usable: 0, error: '无法读取服务器限制，请重新检查' })
+      return
+    }
+    void preflightBatch(queue, editState, limits, tempWatermarksRef.current, new Set(logos.map(l => l.id)),
+      controller.signal, n => { if (!controller.signal.aborted) setChecked(n) }, defaultFontId)
+      .then(result => { if (!controller.signal.aborted) setPreflight(result) })
+      .catch(err => {
+        if (!controller.signal.aborted) setPreflight({ issues: [], usable: 0, error: err.message || '预检失败' })
+      })
+    return () => controller.abort()
+  }, [saveAllOpen, queue, editState, limits, logos, checkAttempt, defaultFontId])
+
   // ---- Initial backend data fetch (fonts, logos, recipes) ----
   useEffect(() => {
     const controller = new AbortController()
@@ -308,18 +368,23 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // A drag changes the layer list every frame. Only repaint for fonts we
   // have not already loaded, even when several layers share one typeface.
   const requestedFonts = useRef(new Set<string>())
+  const loadFont = useCallback((info: StudioFontInfo) => {
+    requestedFonts.current.add(info.id)
+    setFontStates(states => ({ ...states, [info.id]: 'loading' }))
+    void ensureStudioFontLoaded(info).then(ok => {
+      setFontStates(states => ({ ...states, [info.id]: ok ? 'ready' : 'failed' }))
+    })
+  }, [])
   useEffect(() => {
     for (const layer of effectiveRecipe.texts) {
       if (!layer.enabled) continue
       const info = fonts.find(font => font.id === layer.font_id) || fonts.find(font => font.id === defaultFontId)
       if (!info || requestedFonts.current.has(info.id)) continue
-      requestedFonts.current.add(info.id)
-      void ensureStudioFontLoaded(info).then(ok => {
-        if (ok) setFontTick(v => v + 1)
-        else setError('预览字体加载失败，请通过成品预览确认实际字形')
-      })
+      loadFont(info)
     }
-  }, [effectiveRecipe.texts, fonts, defaultFontId])
+  }, [effectiveRecipe.texts, fonts, defaultFontId, loadFont])
+  const failedFont = fonts.find(font => fontStates[font.id] === 'failed'
+    && effectiveRecipe.texts.some(layer => layer.enabled && (layer.font_id || defaultFontId) === font.id))
 
   // Ensure any referenced public logo image is loaded for canvas compositing
   useEffect(() => {
@@ -417,7 +482,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     effectiveRecipe,
     fonts,
     defaultFontId,
-    fontTick,
+    fontStates,
     logoImagesTick,
     showGuides,
     showOriginal,
@@ -532,7 +597,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
 
-      if (saveAllOpen || saveRecipeOpen) {
+      if (saveAllOpen || saveRecipeOpen || recentOpen) {
+        if (event.key === 'Escape' && !event.isComposing) setRecentOpen(false)
         if (event.key === 'Escape' && !event.isComposing) {
           setSaveAllOpen(false)
           setSaveRecipeOpen(false)
@@ -563,13 +629,18 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [queue, selectedUid, saveAllOpen, saveRecipeOpen])
+  }, [queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen])
 
   // ---- Import / Queue management ----
   const appendFiles = useCallback((files: File[]) => {
-    const valid = files.filter(isSupportedStudioFile)
+    const valid = files.filter(file => !importIssue(file, limits))
+    const skipped = files.length - valid.length
     if (!valid.length) {
-      setError('未识别到受支持的图片文件（支持 JPG / PNG / WebP / HEIC / AVIF 等）')
+      setError(files.length ? files[0].name + ' · ' + importIssue(files[0], limits) : '未找到图片文件')
+      return
+    }
+    if (limits && valid.length + queue.length > limits.max_files) {
+      setError(`每批最多 ${limits.max_files} 张，已有 ${queue.length} 张，请分批导入`)
       return
     }
     const additions: StudioQueueImage[] = valid.map((file) => ({
@@ -585,8 +656,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     setSelectedUid((prev) => prev || additions[0].uid)
     setBatchViewOpen(false)
     setError('')
-    setNotice('')
-  }, [])
+    setNotice(skipped ? `已导入 ${valid.length} 张，跳过 ${skipped} 个不支持或过大的文件` : '')
+  }, [queue.length, limits])
 
   const handleFileInput = (event: ChangeEvent<HTMLInputElement>) => {
     const list = Array.from(event.target.files || [])
@@ -817,7 +888,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         selectWatermark(activeWm.id)
         updateWatermarkLayer(activeWm.id, { source_type: 'logo', asset_key: '', logo_id: created.id, enabled: true })
       } else {
-        const wm = createDefaultWatermark({ source_type: 'logo', logo_id: created.id })
+        const wm = createDefaultWatermark({ opacity: 1, source_type: 'logo', logo_id: created.id })
         addWatermark(wm)
       }
       setNotice(`已上传公共 Logo「${created.name}」`)
@@ -832,19 +903,28 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     if (!file) return
     const replaceId = replaceWatermarkId.current
     replaceWatermarkId.current = null
-    const assetKey = `tmp-${Date.now().toString(36)}`
+    if (!/\.(?:webp|png|jpe?g)$/i.test(file.name) || importIssue(file, limits)) {
+      setError('临时水印请选择有效的 PNG / WebP / JPG 图片')
+      return
+    }
+    if (limits && file.size > limits.max_logo_bytes) {
+      setError('水印文件超过大小限制')
+      return
+    }
+    const assetKey = `tmp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
     const url = URL.createObjectURL(file)
-    tempWatermarksRef.current.set(assetKey, file)
-    tempWatermarkUrlsRef.current.set(assetKey, url)
     try {
       const img = await loadHtmlImage(url)
+      if (limits && img.naturalWidth * img.naturalHeight > limits.max_pixels) throw new Error('水印尺寸过大')
+      tempWatermarksRef.current.set(assetKey, file)
+      tempWatermarkUrlsRef.current.set(assetKey, url)
       logoImagesRef.current.set(`temp:${assetKey}`, img)
       setLogoImagesTick((v) => v + 1)
       if (replaceId) {
         selectWatermark(replaceId)
         updateWatermarkLayer(replaceId, { source_type: 'temp', asset_key: assetKey, logo_id: '', enabled: true })
       } else {
-        const wm = createDefaultWatermark({ source_type: 'temp', asset_key: assetKey })
+        const wm = createDefaultWatermark({ opacity: 1, source_type: 'temp', asset_key: assetKey })
         addWatermark(wm)
       }
       setNotice(`本次编辑使用「${file.name}」，存为团队配方请先存入公共 Logo 库`)
@@ -890,9 +970,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const applyRecipeRecord = (rec: StudioRecipeRecord) => {
     const normalized = normalizeRecipe(rec.recipe)
     if (overrideCount && !window.confirm('套用配方会重置这批图片的单图微调，可以撤销。继续套用吗？')) return
-    commitEdit(() => ({ recipe: normalized, overrides: {} }))
+    commitEdit(() => ({ recipe: normalized, overrides: {}, recipeId: rec.id, recipeVersion: rec.updated_at }))
     setPerImageMode(false)
-    setActiveRecipeId(rec.id)
     const missingLogoWm = normalized.watermarks.find(
       (w) => w.source_type === 'logo' && w.logo_id && !logos.some((l) => l.id === w.logo_id),
     )
@@ -906,12 +985,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       setNotice('')
     } else {
       setError('')
-      setNotice(`已套用配方「${rec.name}」`)
+      setNotice('')
     }
   }
 
-  const openSaveRecipeModal = () => {
-    const current = recipes.find((r) => r.id === activeRecipeId)
+  const openSaveRecipeModal = (create = false) => {
+    setError('')
+    setNewRecipeOnly(create)
+    const current = create ? undefined : activeRecord
     if (current && current.created_by !== 'system') {
       setRecipeSaveMode('update')
       setRecipeNameInput(current.name)
@@ -935,14 +1016,16 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     setRecipeSaving(true)
     setError('')
     try {
-      if (recipeSaveMode === 'update' && activeRecipeId) {
+      if (!newRecipeOnly && recipeSaveMode === 'update' && activeRecipeId) {
         const updated = await updateStudioRecipe(activeRecipeId, {
+          expected_updated_at: editState.recipeVersion,
           name: cleanName,
           description: recipeDescInput.trim(),
           business_tag: recipeTagInput.trim() || 'general',
           recipe: baseRecipe,
         })
         setRecipes((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
+        setHistory(h => replaceHistoryPresent(h, { ...h.present, recipeVersion: updated.updated_at }))
         setNotice(`已更新团队配方「${updated.name}」`)
       } else {
         const created = await createStudioRecipe({
@@ -952,7 +1035,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           recipe: baseRecipe,
         })
         setRecipes((prev) => [created, ...prev])
-        setActiveRecipeId(created.id)
+        setHistory(h => replaceHistoryPresent(h, { ...h.present, recipeId: created.id, recipeVersion: created.updated_at }))
         setNotice(`已保存新配方「${created.name}」到团队配方库`)
       }
       setSaveRecipeOpen(false)
@@ -967,7 +1050,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     const nextName = window.prompt('重命名团队配方', rec.name)
     if (!nextName || nextName.trim() === rec.name) return
     try {
-      const updated = await updateStudioRecipe(rec.id, { name: nextName.trim() })
+      const updated = await updateStudioRecipe(rec.id, { name: nextName.trim(), expected_updated_at: rec.updated_at })
+      if (activeRecipeId === rec.id) setHistory(h => replaceHistoryPresent(h, { ...h.present, recipeVersion: updated.updated_at }))
       setRecipes((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
       setNotice(`已重命名为「${updated.name}」`)
     } catch (err) {
@@ -980,7 +1064,6 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     try {
       await deleteStudioRecipe(rec.id)
       setRecipes((prev) => prev.filter((r) => r.id !== rec.id))
-      if (activeRecipeId === rec.id) setActiveRecipeId(null)
       setNotice(`已删除配方「${rec.name}」`)
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除配方失败')
@@ -1021,10 +1104,9 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   // ---- Streaming Batch Execution & 3 Export Modes ----
   const handleStartBatch = async () => {
     if (!queue.length || batchRunning) return
-    if (dimensionWarning) {
-      setError(dimensionWarning)
-      return
-    }
+    if (!preflight || preflight.error || !preflight.usable || (preflight.issues.length && !skipIssues)) return
+    const excluded = new Set(preflight.issues.map(item => item.uid))
+    const selectedQueue = queue.filter(item => !excluded.has(item.uid))
     setError('')
 
     // Acquire File System Access directory handle synchronously inside the user
@@ -1047,28 +1129,34 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     setNotice('')
     setFolderExportResult(null)
     setSavedTemplatesInfo(null)
-    setBatchUploadProgress({ done: 0, total: queue.length })
+    setBatchStatus(null)
+    setResultPage(0)
+    setBatchUploadProgress({ done: 0, total: selectedQueue.length })
 
     const controller = new AbortController()
     batchAbortRef.current = controller
     batchIdRef.current = null
-    const snapshotMap = new Map<number, { uid: string; override: ImageOverride | undefined }>()
-    queue.forEach((q, idx) => {
-      snapshotMap.set(idx + 1, { uid: q.uid, override: editState.overrides[q.uid] })
+    const snapshotMap = new Map<number, string>()
+    selectedQueue.forEach((q, idx) => {
+      snapshotMap.set(idx + 1, q.uid)
     })
     batchLaunchItemsRef.current = snapshotMap
+    batchAssets.current = new Set(selectedQueue.flatMap(q => usedAssetKeys(
+      mergeRecipeOverride(baseRecipe, editState.overrides[q.uid]),
+    )))
 
     try {
       const finished = await runStreamingStudioBatch({
-        items: queue.map((q) => ({ file: q.file, override: editState.overrides[q.uid] })),
+        items: selectedQueue.map((q) => ({ file: q.file, override: editState.overrides[q.uid] })),
         recipe: baseRecipe,
-        tempWatermarks: tempWatermarksRef.current,
+        tempWatermarks: new Map(tempWatermarksRef.current),
         namePrefix: namePrefix.trim(),
         namingMode,
         sequenceStart,
         signal: controller.signal,
         onBatchCreated: (id) => {
           batchIdRef.current = id
+          rememberBatch(id)
         },
         onUploadProgress: (done, total) => setBatchUploadProgress({ done, total }),
         onStatusUpdate: (st) => setBatchStatus(st),
@@ -1076,14 +1164,16 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       setBatchStatus(finished)
       setBatchRunning(false)
 
-      if (finished.status === 'done' && finished.succeeded > 0) {
+      if (finished.failed || finished.cancelled) {
+        setError(`成功 ${finished.succeeded} / ${finished.total} 张，已暂停自动导出。可重试失败项或只导出成功项。`)
+      } else if (finished.status === 'done' && finished.succeeded > 0) {
         if (exportIntent === 'zip') {
           triggerStudioZipDownload(finished.batch_id)
           setNotice(`已完成 ${finished.succeeded} 张处理，已触发 ZIP 下载`)
         } else if (exportIntent === 'folder') {
           await handleExportLocalFolder(finished, prePickedDir)
         } else if (exportIntent === 'templates_and_compose') {
-          await handleSaveTemplates(finished.batch_id, true)
+          await handleSaveTemplates(finished, true, null)
         } else {
           setNotice(`批处理完成：成功 ${finished.succeeded} 张${finished.failed ? `，失败 ${finished.failed} 张` : ''}`)
         }
@@ -1126,7 +1216,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         const refreshed = await fetchStudioBatchStatus(id, pollController.signal)
         setBatchStatus(refreshed)
       }
-      setNotice('批处理任务已取消')
+      setNotice(res.status === 'done' ? '任务已完成，请查看处理结果' : res.status === 'failed' ? '任务已结束，请查看失败项' : '批处理任务已取消')
     } catch (err) {
       if (!pollController.signal.aborted) {
         setError(err instanceof Error ? err.message : '取消失败')
@@ -1139,35 +1229,98 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     }
   }
 
-  const handleRetryFailedItem = async (index: number) => {
-    if (!batchStatus) return
+  const restoreBatch = async (id: string, finishUpload = false) => {
+    if (batchRunning || exportBusy) return
+    setRecentOpen(false)
     setError('')
+    setNotice('')
+    setBatchRunning(true)
     const controller = new AbortController()
     batchAbortRef.current = controller
     try {
-      const snapshot = batchLaunchItemsRef.current.get(index)
-      let retryOverride: ImageOverride | null | undefined = undefined
-      if (snapshot) {
-        const stillInQueue = queue.some((q) => q.uid === snapshot.uid)
-        // If still in queue, use its live override (sending `{}` when user cleared it);
-        // otherwise use the immutable batch-launch snapshot so queue edits never mis-index.
-        retryOverride = stillInQueue
-          ? (editState.overrides[snapshot.uid] ?? null)
-          : (snapshot.override ?? null)
+      const status = finishUpload
+        ? await startStudioBatch(id, controller.signal)
+        : await fetchStudioBatchStatus(id, controller.signal, undefined, 'restore')
+      if (controller.signal.aborted) return
+      if (batchIdRef.current !== id) {
+        batchLaunchItemsRef.current.clear()
+        batchAssets.current.clear()
+        setSavedTemplatesInfo(null)
+        setFolderExportResult(null)
       }
-      await retryStudioBatchItem(batchStatus.batch_id, index, retryOverride)
-      setBatchRunning(true)
-      const updated = await pollStudioBatchUntilFinished(
-        batchStatus.batch_id,
-        (st) => setBatchStatus(st),
-        controller.signal,
-      )
-      setBatchStatus(updated)
-      setNotice(`第 ${index} 张已重新处理完成`)
+      if (status.saved_templates && Object.keys(status.saved_templates).length) {
+        const templates = Object.values(status.saved_templates)
+        setSavedTemplatesInfo({
+          saved_count: templates.length, templates, failed: [],
+          indices: Object.keys(status.saved_templates).map(Number), template_ids: templates.map(t => t.id),
+        })
+      }
+      batchIdRef.current = id
+      setResultPage(0)
+      setBatchUploadProgress(null)
+      setBatchViewOpen(true)
+      setBatchStatus(status)
+      if (status.status === 'processing' || status.status === 'cancelling') {
+        await pollStudioBatchUntilFinished(id, setBatchStatus, controller.signal)
+      }
     } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof Error ? err.message : `第 ${index} 张重试失败`)
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '无法恢复任务')
+    } finally {
+      if (batchAbortRef.current === controller) {
+        setBatchRunning(false)
+        batchAbortRef.current = null
       }
+    }
+  }
+
+  const pageSize = 50
+  const pageCount = Math.ceil((batchStatus?.items.length ?? 0) / pageSize)
+  const retryable = batchStatus?.items.filter(i => i.status === 'failed' || i.status === 'cancelled').map(i => i.index) ?? []
+  const queueByUid = useMemo(() => new Map(queue.map(q => [q.uid, q])), [queue])
+  const linkedSource = (index: number) => queueByUid.get(batchLaunchItemsRef.current.get(index) ?? '')
+  const handleRetryFailedItems = async (indices: number[], current: boolean) => {
+    if (!batchStatus || batchRunning || exportBusy || !indices.length) return
+    const id = batchStatus.batch_id
+    setError('')
+    setNotice('')
+    setBatchRunning(true)
+    const controller = new AbortController()
+    batchAbortRef.current = controller
+    try {
+      const overrides: Record<number, ImageOverride> = {}
+      if (current) {
+        if (!limits) throw new Error('请稍后再试，正在获取服务器限制')
+        const sources = indices.map(index => {
+          const source = linkedSource(index)
+          if (!source) throw new Error('原图已移出编辑队列，请使用原设置重试')
+          overrides[index] = editState.overrides[source.uid] ?? {}
+          return source
+        })
+        const check = await preflightBatch(sources, editState, limits, tempWatermarksRef.current,
+          new Set(logos.map(l => l.id)), controller.signal, () => {}, defaultFontId)
+        if (check.error) throw new Error(check.error)
+        if (check.issues.length) throw new Error(check.issues[0].name + ' · ' + check.issues[0].reason)
+        for (const override of Object.values(overrides)) {
+          for (const key of usedAssetKeys(mergeRecipeOverride(baseRecipe, override))) {
+            if (batchAssets.current.has(key)) continue
+            const file = tempWatermarksRef.current.get(key)
+            if (!file) throw new Error('请重新选择临时水印')
+            await uploadStudioBatchAsset(id, key, file, controller.signal, true)
+            batchAssets.current.add(key)
+          }
+        }
+      }
+      await retryStudioItems(id, indices, controller.signal, current ? { recipe: baseRecipe, overrides } : undefined)
+      const updated = await pollStudioBatchUntilFinished(id, setBatchStatus, controller.signal)
+      const selected = new Set(indices)
+      const results = updated.items.filter(item => selected.has(item.index))
+      const count = results.filter(item => item.status === 'done').length
+      const problem = results.find(item => item.status !== 'done')
+      if (count !== indices.length) {
+        setError(`重试成功 ${count} / ${indices.length} 张，${problem?.error || '请查看未完成项'}`)
+      } else setNotice(`已重新处理 ${count} 张，其余成品已保留`)
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '重试失败')
     } finally {
       if (batchAbortRef.current === controller) {
         setBatchRunning(false)
@@ -1179,12 +1332,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const handleExportLocalFolder = async (
     targetBatch: StudioBatchStatus,
     prePickedDir?: FileSystemDirectoryHandle,
+    indices?: number[],
   ) => {
     setExportBusy('folder')
     setError('')
     try {
       const result = await exportStudioBatchToLocalFolder(targetBatch, {
         parentDir: prePickedDir,
+        indices,
         onProgress: (written, total) => setNotice(`正在写入本地新文件夹：${written} / ${total}`),
       })
       setFolderExportResult(result)
@@ -1199,18 +1354,41 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     }
   }
 
-  const handleSaveTemplates = async (batchId: string, jumpToCompose: boolean) => {
+  const handleSaveTemplates = async (
+    batch: StudioBatchStatus, jumpToCompose: boolean, previous = savedTemplatesInfo,
+  ) => {
     setExportBusy('templates')
     setError('')
+    setNotice('')
     try {
-      const res = await saveStudioBatchToTemplates(batchId, {
-        namePrefix: (templatePrefixInput || namePrefix).trim() || undefined,
-      })
-      setSavedTemplatesInfo(res)
+      const saved = new Set(previous?.indices)
+      const pending = batch.items.filter(item => item.status === 'done' && !saved.has(item.index)).map(item => item.index)
+      let info = previous
+      if (pending.length) {
+        const res = await saveStudioBatchToTemplates(batch.batch_id, {
+          indices: pending, namePrefix: (templatePrefixInput || namePrefix).trim() || undefined,
+        })
+        const failed = new Set(res.failed.map(item => item.index))
+        const added = pending.filter(i => !failed.has(i))
+        if (added.length !== res.saved_count || res.templates.length !== res.saved_count) {
+          throw new Error('模板库返回的数量不一致，请先核对模板库再重试')
+        }
+        info = {
+          indices: [...saved, ...added],
+          saved_count: saved.size + added.length,
+          template_ids: [...(previous?.template_ids ?? []), ...res.template_ids],
+          templates: [...(previous?.templates ?? []), ...res.templates],
+          failed: res.failed,
+        }
+        setSavedTemplatesInfo(info)
+      }
+      if (!info || !info.saved_count || info.failed.length) {
+        setError(`已入库 ${info?.saved_count ?? 0} / ${batch.succeeded} 张，未带入海报合成。请查看失败原因后补传。`)
+        return
+      }
       if (onSavedToTemplates) {
-        const outcome = await onSavedToTemplates(res.templates, { jumpToCompose })
+        const outcome = await onSavedToTemplates(info.templates, { jumpToCompose })
         if (outcome && outcome.ok === false) {
-          setNotice('')
           setError(outcome.warning || '已存入共享模板库，但后续载入模板失败，请手动刷新模板库')
           return
         }
@@ -1219,7 +1397,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           return
         }
       }
-      setNotice(`已存入共享模板库 ${res.saved_count} 张${jumpToCompose ? '，已带入海报批量合成' : ''}`)
+      setNotice(`已存入共享模板库 ${info.saved_count} 张${jumpToCompose && onSavedToTemplates ? '，已带入海报批量合成' : ''}`)
     } catch (err) {
       setError(err instanceof Error ? err.message : '存入共享模板库失败')
     } finally {
@@ -1245,14 +1423,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const matchingRecipes = recipes.filter(r => [r.name, r.business_tag, r.description]
     .some(field => field?.toLowerCase().includes(recipeQuery.trim().toLowerCase())))
   const activeRecipeName = recipes.find((r) => r.id === activeRecipeId)?.name || null
-  const dimensionWarning = useMemo(() => {
-    const rc = effectiveRecipe.resize_crop
-    if (!rc.enabled || rc.mode === 'original') return null
-    const srcW = loadedImage?.naturalWidth || 1280
-    const srcH = loadedImage?.naturalHeight || 720
-    const dims = resolveCanvasDimensions(srcW, srcH, rc)
-    return validateCanvasDimensions(dims.canvasW, dims.canvasH)
-  }, [effectiveRecipe.resize_crop, loadedImage])
+  const canSubmit = !!preflight && !preflight.error && preflight.usable > 0 && (!preflight.issues.length || skipIssues)
   const activeWmMissingLogo = useMemo(() => {
     if (!activeWm || activeWm.source_type !== 'logo' || !activeWm.logo_id) return false
     return !logos.some((l) => l.id === activeWm.logo_id)
@@ -1299,11 +1470,34 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     addText({ ...style, enabled: true, offset_y_pct: style.offset_y_pct > 30 ? style.offset_y_pct - 10 : style.offset_y_pct + 10 })
   }
 
+  const namingQueue = useMemo(() => {
+    if (!saveAllOpen || !skipIssues || !preflight?.issues.length) return queue
+    const excluded = new Set(preflight.issues.map(i => i.uid))
+    return queue.filter(item => !excluded.has(item.uid))
+  }, [queue, saveAllOpen, skipIssues, preflight])
+  const namingIndex = Math.max(0, namingQueue.findIndex(item => item.uid === selectedUid))
+  const sample = namingQueue[namingIndex]
+  const sampleCrop = sample && sample !== selectedItem
+    ? mergeRecipeOverride(baseRecipe, editState.overrides[sample.uid]).resize_crop : crop
+  const [alphaSource, setAlphaSource] = useState<string>()
+  useEffect(() => {
+    if (!sample || baseRecipe.compression.output_format !== 'original') return
+    let disposed = false
+    void webpHasAlpha(sample.file).then(hasAlpha => {
+      if (hasAlpha && !disposed) setAlphaSource(sample.uid)
+    }).catch(() => {})
+    return () => { disposed = true }
+  }, [sample, baseRecipe.compression.output_format])
+  const padded = sampleCrop.enabled && sampleCrop.mode !== 'original' && sampleCrop.fit === 'contain'
+    && sampleCrop.background_color === 'transparent'
   const filenamePreview = previewStudioFilename(
-    selectedItem?.name || '示例.jpg', Math.max(1, queue.findIndex(item => item.uid === selectedUid) + 1),
-    queue.length, namePrefix, namingMode, sequenceStart, baseRecipe.compression.output_format,
+    sample?.name || '示例.jpg', namingIndex + 1, namingQueue.length, namePrefix, namingMode, sequenceStart,
+    baseRecipe.compression.output_format, padded || (!!sample && alphaSource === sample.uid),
   )
   const namingControls = <div className="studio-field studio-naming">
+    {padded && baseRecipe.compression.output_format !== 'png' && <small className="studio-warning-box">
+      {baseRecipe.compression.output_format === 'jpeg' ? 'JPG 会把透明区域填为白色。保留透明背景请选择 PNG。' : '采用透明补边时，原格式会自动输出无损 PNG。'}
+    </small>}
     <div className="studio-field-row">
       <strong>输出命名</strong>
       <small className="studio-muted">按导入顺序编号</small>
@@ -1326,7 +1520,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     </div>
     <div className="studio-size-note">示例 <strong>{filenamePreview}</strong></div>
     {baseRecipe.compression.output_format === 'original' &&
-      <small className="studio-muted">PNG 和带透明通道的原图导出为 PNG，其余为 JPG。</small>}
+      <small className="studio-muted">PNG、带透明通道的原图和透明补边导出为 PNG，其余为 JPG。</small>}
   </div>
   const imageWmEnabled = effectiveRecipe.watermarks.some((w) => w.enabled && (w.logo_id || w.asset_key))
   const activeTxtEnabled = effectiveRecipe.texts.some((t) => t.enabled && t.content.trim().length > 0)
@@ -1394,6 +1588,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         </div>
 
         <div className="studio-topbar-right">
+          <button type="button" className="studio-btn" onClick={() => setRecentOpen(true)}
+            disabled={batchRunning || !!exportBusy} aria-label="最近任务" title="最近任务">
+            <History size={16} />最近任务
+          </button>
           <button
             type="button"
             className="studio-btn"
@@ -1412,14 +1610,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           >
             <Redo2 size={16} />重做
           </button>
-          <button type="button" className="studio-btn" onClick={openSaveRecipeModal}>
+          <button type="button" className="studio-btn" onClick={() => openSaveRecipeModal()}>
             <BookmarkPlus size={16} />存为配方
           </button>
           <button
             type="button"
             className="studio-btn studio-btn-primary"
-            disabled={!queue.length || batchRunning}
-            onClick={() => setSaveAllOpen(true)}
+            disabled={!queue.length || batchRunning || !!exportBusy}
+            onClick={() => { setError(''); setPreflight(undefined); setSaveAllOpen(true) }}
           >
             <Download size={16} />{batchRunning ? '批处理中…' : `保存全部${queue.length ? ` (${queue.length})` : ''}`}
           </button>
@@ -1457,7 +1655,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                     className="studio-btn studio-btn-ghost"
                     onClick={(e) => {
                       e.stopPropagation()
-                      openSaveRecipeModal()
+                      openSaveRecipeModal(true)
                     }}
                   >
                     + 新建
@@ -1585,7 +1783,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                                 selectWatermark(activeWm.id)
                                 updateWatermarkLayer(activeWm.id, { source_type: 'logo', asset_key: '', logo_id: logo.id, enabled: true })
                               } else {
-                                const wm = createDefaultWatermark({ source_type: 'logo', logo_id: logo.id })
+                                const wm = createDefaultWatermark({ opacity: 1, source_type: 'logo', logo_id: logo.id })
                                 addWatermark(wm)
                               }
                             }}
@@ -1730,7 +1928,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                   </div>
 
                   {baseRecipe.compression.output_format === 'png' ? (
-                    <small>PNG 保留透明区域，按无损方式输出。需要限制体积时请选择 JPG。</small>
+                    <small>PNG 无损保留已有的透明区域。透明 Logo 叠在实底照片上，周围仍是照片。制作透明模板请使用透明底原图。</small>
                   ) : baseRecipe.compression.enabled ? (
                     <>
                       <div className="studio-field">
@@ -1901,8 +2099,26 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                   />
                 </div>
 
+                {!batchRunning && batchStatus.status === 'uploading' && (
+                  <div className="studio-warning-box">
+                    上传未结束。其他页面若仍在上传，请等待上传完成。提前结束后，缺少的图片需要另行导入。
+                    <div className="studio-batch-retries">
+                      <button type="button" className="studio-btn" disabled={!batchStatus.uploaded}
+                        onClick={() => void restoreBatch(batchStatus.batch_id, true)}>仅处理已上传的 {batchStatus.uploaded} 张</button>
+                      <button type="button" className="studio-btn" onClick={() => void handleCancelBatch()}>取消任务</button>
+                    </div>
+                  </div>
+                )}
+                {!batchRunning && retryable.length > 1 && batchStatus.status !== 'uploading' && (
+                  <div className="studio-batch-retries">
+                    <button type="button" className="studio-btn" disabled={!!exportBusy}
+                      onClick={() => void handleRetryFailedItems(retryable, false)}>仅重试未完成项 ({retryable.length})</button>
+                    {retryable.every(linkedSource) && <button type="button" className="studio-btn" disabled={!!exportBusy}
+                      onClick={() => void handleRetryFailedItems(retryable, true)}>按当前设置重做未完成项</button>}
+                  </div>
+                )}
                 <div className="studio-batch-items">
-                  {batchStatus.items.map((item) => (
+                  {batchStatus.items.slice(resultPage * pageSize, (resultPage + 1) * pageSize).map((item) => (
                     <div key={item.index} className="studio-batch-row">
                       <span className="studio-value-tag">#{String(item.index).padStart(2, '0')}</span>
                       <div style={{ minWidth: 0 }}>
@@ -1913,7 +2129,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                           {formatBytes(item.original_bytes)}
                           {item.output_bytes != null ? ` → ${formatBytes(item.output_bytes)}` : ''}
                           {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
-                          {item.quality ? ` · Q${item.quality}` : ''}
+                          {item.format && ' · ' + qualityLabel(item.format, item.quality, item.has_alpha, item.subsampling)}
                           {item.luma_priority ? ' · 亮度优先' : ''}
                           {item.error ? ` · ${item.error}` : ''}
                         </small>
@@ -1938,9 +2154,12 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       </span>
                       <div>
                         {(item.status === 'failed' || item.status === 'cancelled') && batchStatus.status !== 'cancelling' ? (
-                          <button type="button" className="studio-btn" onClick={() => void handleRetryFailedItem(item.index)}>
-                            重试
-                          </button>
+                          <div className="studio-batch-retries">
+                            <button type="button" className="studio-btn" disabled={batchRunning || !!exportBusy || batchStatus.status === 'uploading'}
+                              onClick={() => void handleRetryFailedItems([item.index], false)}>原设置重试</button>
+                            {linkedSource(item.index) && <button type="button" className="studio-btn" disabled={batchRunning || !!exportBusy || batchStatus.status === 'uploading'}
+                              onClick={() => void handleRetryFailedItems([item.index], true)}>按当前设置重做</button>}
+                          </div>
                         ) : item.status === 'done' && item.output_url ? (
                           <a
                             className="studio-btn"
@@ -1955,6 +2174,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                     </div>
                   ))}
                 </div>
+
+                {pageCount > 1 && <div className="studio-batch-retries">
+                  <button type="button" className="studio-btn" disabled={!resultPage} onClick={() => setResultPage(n => n - 1)}>上一页</button>
+                  第 {resultPage + 1} / {pageCount} 页
+                  <button type="button" className="studio-btn" disabled={resultPage >= pageCount - 1} onClick={() => setResultPage(n => n + 1)}>下一页</button>
+                  {retryable.length > 0 && <button type="button" className="studio-btn" onClick={() =>
+                    setResultPage(Math.floor(batchStatus.items.findIndex(i => i.index === retryable[0]) / pageSize))}>定位首张未完成图片</button>}
+                </div>}
 
                 {/* 3 Export landing controls once any image succeeded */}
                 {!batchRunning && batchStatus.succeeded > 0 && (
@@ -1987,31 +2214,45 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       <button
                         type="button"
                         className="studio-btn"
-                        disabled={!!exportBusy}
-                        onClick={() => void handleSaveTemplates(batchStatus.batch_id, false)}
+                        disabled={!!exportBusy || savedTemplatesInfo?.saved_count === batchStatus.succeeded}
+                        onClick={() => void handleSaveTemplates(batchStatus, false)}
                       >
-                        存入共享模板库
+                        {savedTemplatesInfo?.saved_count === batchStatus.succeeded ? '已全部入库' :
+                          savedTemplatesInfo ? `仅补传未入库的 ${batchStatus.succeeded - savedTemplatesInfo.saved_count} 张` : '存入共享模板库'}
                       </button>
                       <button
                         type="button"
                         className="studio-btn studio-btn-primary"
                         disabled={!!exportBusy}
-                        onClick={() => void handleSaveTemplates(batchStatus.batch_id, true)}
+                        onClick={() => void handleSaveTemplates(batchStatus, true)}
                       >
-                        {exportBusy === 'templates' ? '入库中…' : '存入模板库并立即去海报合成 →'}
+                        {exportBusy === 'templates' ? '入库中…' : savedTemplatesInfo?.saved_count === batchStatus.succeeded ? '带入海报合成 →' : savedTemplatesInfo ? '补传后去海报合成 →' : '存入模板库并立即去海报合成 →'}
                       </button>
                     </div>
                     {folderExportResult && (
-                      <small className="studio-success">
+                      <small className={folderExportResult.failed.length ? 'studio-warning-box' : 'studio-success'}>
                         已写入新目录「{folderExportResult.folderName}」：成功 {folderExportResult.succeeded} 张
                         {folderExportResult.failed.length > 0 ? `，失败 ${folderExportResult.failed.length} 张` : ''}（未覆盖任何原图）
                       </small>
                     )}
+                    {!!folderExportResult?.failed.length && (
+                      <div className="studio-check-list">
+                        <button type="button" className="studio-btn" disabled={!!exportBusy}
+                          onClick={() => void handleExportLocalFolder(batchStatus, undefined, folderExportResult.failed.map(i => i.index))}>
+                          仅补写失败的 {folderExportResult.failed.length} 张到新目录
+                        </button>
+                        {folderExportResult.failed.map(i => <div key={i.index}>{i.name} · {i.reason}</div>)}
+                      </div>
+                    )}
                     {savedTemplatesInfo && (
-                      <small className="studio-success">
-                        已入库共享模板库：{savedTemplatesInfo.saved_count} 个模板（ID：{savedTemplatesInfo.template_ids.slice(0, 3).join(', ')}
-                        {savedTemplatesInfo.template_ids.length > 3 ? '…' : ''}）
-                      </small>
+                      <div className={savedTemplatesInfo.failed.length ? 'studio-warning-box' : 'studio-success'}>
+                        共享模板库已入库 {savedTemplatesInfo.saved_count} / {batchStatus.succeeded} 张
+                        {!!savedTemplatesInfo.failed.length && <div className="studio-check-list">
+                          {savedTemplatesInfo.failed.map(i => <div key={i.index}>
+                            {batchStatus.items.find(it => it.index === i.index)?.output_name ?? '#' + i.index} · {i.error}
+                          </div>)}
+                        </div>}
+                      </div>
                     )}
                   </>
                 )}
@@ -2118,9 +2359,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             <div className="studio-server-banner">
               <div>
                 <span>
-                  服务端真实输出：{serverPreview.width} × {serverPreview.height} px · {serverPreview.format.toUpperCase()} ·{' '}
+                  成品 {serverPreview.width} × {serverPreview.height} px · {qualityLabel(serverPreview.format, serverPreview.quality, serverPreview.hasAlpha, serverPreview.subsampling)} ·{' '}
                   {formatBytes(serverPreview.originalBytes)} → <strong>{formatBytes(serverPreview.bytes)}</strong>
-                  {serverPreview.quality != null ? ` · Q${serverPreview.quality}` : ''}
                   {serverPreview.lumaPriority ? ' · 亮度优先保真' : ''}
                 </span>
                 {serverPreview.warnings.length > 0 && (
@@ -2140,7 +2380,15 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             </div>
           )}
 
-          {notice && !error && (
+          {failedFont && !error && !serverPreview && (
+            <div className="studio-error-banner" role="alert">
+              <span>「{fontName(failedFont)}」预览字体加载失败</span>
+              <button type="button" className="studio-btn studio-btn-ghost" onClick={() => loadFont(failedFont)}>
+                重试字体
+              </button>
+            </div>
+          )}
+          {notice && !error && !failedFont && (
             <div className="studio-server-banner">
               <span>{notice}</span>
               <button type="button" className="studio-btn studio-btn-ghost" onClick={() => setNotice('')}>
@@ -2170,6 +2418,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         )}
         {inspecting && (
           <StudioTextPanel key={activeTxt.id} layer={activeTxt} fonts={fonts} defaultFontId={defaultFontId}
+            fontState={fontStates[activeTxt.font_id || defaultFontId]} retryFont={loadFont}
             width={canvasW} height={canvasH} update={(patch) => updateTextLayer(activeTxt.id, patch)}
             duplicate={canAdd('texts') ? duplicateText : undefined}
             close={() => setSelectedCanvasLayer(null)} />
@@ -2244,8 +2493,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       {saveRecipeOpen && (
         <div className="studio-modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setSaveRecipeOpen(false)}>
           <div className="studio-modal" role="dialog" aria-modal="true" aria-label="保存团队配方">
-            <h3>存为团队配方</h3>
-            {activeRecipeId && recipes.find((r) => r.id === activeRecipeId)?.created_by !== 'system' && (
+            <h3>{recipeSaveMode === 'update' ? '更新团队配方' : '新建团队配方'}</h3>
+            {recipeSaveMode === 'update' && <div className="studio-warning-box">将更新团队配方「{activeRecord?.name}」</div>}
+            {error && <div className="studio-warning-box" role="alert">{error}</div>}
+            {!newRecipeOnly && activeRecord && activeRecord.created_by !== 'system' && (
               <div className="studio-seg">
                 <button
                   type="button"
@@ -2304,7 +2555,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                 disabled={recipeSaving}
                 onClick={() => void handleSaveRecipeSubmit()}
               >
-                {recipeSaving ? '保存中…' : '确认保存'}
+                {recipeSaving ? '保存中…' : recipeSaveMode === 'update' ? '确认覆盖' : '确认保存'}
               </button>
             </div>
           </div>
@@ -2312,6 +2563,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       )}
 
       {/* ---------------- Save All 3-Line Confirmation Modal ---------------- */}
+      {recentOpen && <StudioRecent close={() => setRecentOpen(false)} restore={id => void restoreBatch(id)}
+        hours={limits?.retention_hours ?? 24} />}
       {saveAllOpen && (
         <div className="studio-modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setSaveAllOpen(false)}>
           <div className="studio-modal" role="dialog" aria-modal="true" aria-label="批量保存确认">
@@ -2340,7 +2593,36 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             {recipeSummary.originalPngHint && (
               <div className="studio-warning-box">{recipeSummary.originalPngHint}</div>
             )}
-            {dimensionWarning && <div className="studio-warning-box">{dimensionWarning}</div>}
+            <div className="studio-check" aria-live="polite">
+              {!preflight ? <span>正在检查图片尺寸、水印和字体… {checked} / {queue.length}</span> :
+                preflight.error ? <div className="studio-warning-box">{preflight.error}
+                  <button type="button" className="studio-btn" onClick={() => setCheckAttempt(n => n + 1)}>重新检查</button>
+                </div> : <>
+                  <strong>可处理 {preflight.usable} 张{preflight.issues.length ? ` · 需调整 ${preflight.issues.length} 张` : ' · 整批检查通过'}</strong>
+                  {!!preflight.flattenCount && <div className="studio-warning-box">
+                    {preflight.flattenCount} 张图片可能包含透明区域。当前 JPG 会填实底，用于叠加的海报模板建议选 PNG。
+                    <button type="button" className="studio-btn" onClick={() => mutateBaseRecipe(r => ({
+                      ...r, compression: { ...r.compression, output_format: 'png' },
+                    }))}>整批切换为无损 PNG</button>
+                  </div>}
+                  {!!preflight.solidCount && <div className="studio-warning-box">
+                    {preflight.solidCount} 张图片可能有透明区域，当前“加背景”会填上实色。要保留透明，请在裁剪中选择“透明背景”并导出 PNG。
+                  </div>}
+                  {!!preflight.issues.length && <>
+                    <div className="studio-check-list">{preflight.issues.map(issue =>
+                      <button type="button" key={issue.uid} onClick={() => {
+                        setSelectedUid(issue.uid)
+                        setSaveAllOpen(false)
+                        setBatchViewOpen(false)
+                        setPerImageMode(true)
+                      }}><b>{issue.name}</b> · {issue.reason}　去调整 ›</button>)}
+                    </div>
+                    {!!preflight.usable && <label><input type="checkbox" checked={skipIssues}
+                      onChange={e => setSkipIssues(e.target.checked)} /> 跳过上述图片，只处理合格的 {preflight.usable} 张</label>}
+                  </>}
+                </>}
+            </div>
+            {error && <div className="studio-warning-box" role="alert">{error}</div>}
 
             {namingControls}
 
@@ -2382,7 +2664,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
               <button type="button" className="studio-btn" onClick={() => setSaveAllOpen(false)}>
                 取消
               </button>
-              <button type="button" className="studio-btn studio-btn-primary" disabled={!!dimensionWarning || (exportIntent === 'folder' && !canExportToLocalFolder())} onClick={() => void handleStartBatch()}>
+              <button type="button" className="studio-btn studio-btn-primary" disabled={!canSubmit || (exportIntent === 'folder' && !canExportToLocalFolder())} onClick={() => void handleStartBatch()}>
                 确认并开始批处理
               </button>
             </div>

@@ -17,6 +17,157 @@ async function load(name) {
 const recipeMod = await load('studioRecipe')
 const canvasMod = await load('studioCanvas')
 const requestMod = await load('studioRequest')
+const fontMod = await load('studioFonts')
+const checks = await load('studioPreflight')
+
+test('preflight checks every image using its own edits, deduplicates glyphs and skips hidden watermark files', async () => {
+  const recipe = recipeMod.createDefaultRecipe()
+  recipe.resize_crop = { ...recipe.resize_crop, enabled: true, mode: 'percent', percent: 400 }
+  recipe.watermarks = [
+    recipeMod.createDefaultWatermark({ id: 'hidden', source_type: 'temp', enabled: false, asset_key: 'unused' }),
+    recipeMod.createDefaultWatermark({ id: 'active', source_type: 'temp', enabled: true, asset_key: 'used' }),
+  ]
+  recipe.texts = [{ id: 'title', font_id: 'face', content: '咖啡咖啡', enabled: true, opacity: 1 }]
+  const limits = { max_file_bytes: 10, max_pixels: 30000000, max_files: 2, max_batch_bytes: 10, formats: ['PNG'] }
+  assert.equal(checks.importIssue({ name: 'x.svg', size: 5 }), '不支持此格式')
+  assert.equal(checks.importIssue({ name: 'x.png', size: 11 }, limits), '超过单图大小上限')
+  assert.deepEqual(checks.usedAssetKeys(recipe), ['used'])
+  const queue = ['small', 'large'].map(uid => ({ uid, url: uid, name: uid, file: new File(['xxxx'], uid + '.png') }))
+  const temp = new Map([['used', { size: 2 }], ['unused', { size: 1000 }]])
+  const packets = []
+  const oldFetch = globalThis.fetch
+  const oldImage = globalThis.Image
+  try {
+    globalThis.Image = class {
+      set src(value) {
+        this.naturalWidth = value === 'small' ? 600 : 1280
+        this.naturalHeight = value === 'small' ? 400 : 720
+        this.onload()
+      }
+    }
+    globalThis.fetch = async (_, opts) => {
+      packets.push(JSON.parse(opts.body))
+      return { ok: true, json: async () => ({ missing: {}, unavailable: [] }) }
+    }
+    const check = (overrides = {}) => checks.preflightBatch(queue, { recipe, overrides }, limits, temp, new Set(),
+      new AbortController().signal, () => {})
+    const first = await check()
+    assert.deepEqual(packets, [{ face: '咖啡' }])
+    assert.equal(first.usable, 1)
+    assert.equal(first.issues[0].uid, 'large')
+    assert.match(first.issues[0].reason, /5120/)
+    const fixed = { large: { resize_crop: { percent: 100, rotate: 90 } } }
+    assert.deepEqual(await check(fixed), { usable: 2, issues: [], error: undefined })
+    limits.max_batch_bytes--
+    assert.match((await check(fixed)).error, /超过/)
+  } finally {
+    globalThis.fetch = oldFetch
+    if (oldImage) globalThis.Image = oldImage
+    else delete globalThis.Image
+  }
+})
+
+test('PNG alpha warnings inspect the RGBA and palette header, results label actual transparency separately', async () => {
+  function file(type, chunk) {
+    const bytes = Buffer.alloc(64)
+    bytes.writeUInt32BE(0x89504e47, 0)
+    bytes[25] = type
+    bytes.write(chunk, 37)
+    return new File([bytes], 'logo.png', { type: 'image/png' })
+  }
+  assert.equal(await checks.mayHaveAlpha(file(6, 'IDAT')), true)
+  assert.equal(await checks.mayHaveAlpha(file(4, 'IDAT')), true)
+  assert.equal(await checks.mayHaveAlpha(file(3, 'tRNS')), true)
+  assert.equal(await checks.mayHaveAlpha(file(2, 'IDAT')), false)
+  assert.equal(await checks.mayHaveAlpha(file(3, 'IDAT')), false)
+  assert.equal(requestMod.qualityLabel('png', 100, true), 'PNG 无损 · 含透明区域')
+  assert.equal(requestMod.qualityLabel('png', 100, false), 'PNG 无损 · 全图不透明')
+  assert.equal(requestMod.qualityLabel('jpeg', 93, false, 0), 'JPG · Q93 · 4:4:4')
+  assert.equal(requestMod.formatBytes(299999), '299.999 KB')
+  assert.equal(requestMod.formatBytes(300000), '300 KB')
+  const recipe = recipeMod.createDefaultRecipe()
+  Object.assign(recipe.compression, { output_format: 'png', mode: 'quality', quality: 50 })
+  assert.equal(recipeMod.summarizeRecipeFeatures(recipe).compressionLabel, 'PNG 无损')
+})
+
+test('original-format naming recognises lossy and lossless WebP alpha from the file header', async () => {
+  for (const [chunk, offset] of [['VP8X', 20], ['VP8L', 24], ['VP8 ', 24]]) {
+    const bytes = Buffer.alloc(25)
+    bytes.write(chunk, 12)
+    bytes[offset] = 16
+    assert.equal(await checks.webpHasAlpha(new File([bytes], 't.webp')), chunk !== 'VP8 ')
+    bytes[offset] = 0
+    assert.equal(await checks.webpHasAlpha(new File([bytes], 't.webp')), false)
+  }
+})
+
+test('deltas replace only changed rows, keep item ordering and cannot leak across batches', () => {
+  const initial = { batch_id: 'a', revision: 1, items: [{ index: 2, status: 'done' }, { index: 3, status: 'failed' }] }
+  const delta = { batch_id: 'a', revision: 2, delta: true, items: [{ index: 3, status: 'done' }, { index: 1, status: 'failed' }] }
+  const merged = requestMod.mergeProgress(initial, delta)
+  assert.deepEqual(merged.items.map(i => [i.index, i.status]), [[1, 'failed'], [2, 'done'], [3, 'done']])
+  assert.equal(merged.items[1], initial.items[0])
+  assert.equal(requestMod.mergeProgress(merged, { ...delta, batch_id: 'b' }).items.length, 2)
+  assert.equal(requestMod.previewStudioFilename('a.webp', 1, 1, '', 'original', 1, 'original', true), '001_a.png')
+  assert.equal(requestMod.previewStudioFilename('a.jpg', 1, 1, '', 'original', 1, 'jpeg', true), '001_a.jpg')
+})
+
+test('recipe history keeps the target and version together through edits and undo/redo', () => {
+  const a = { recipeId: 'a', recipeVersion: '1', recipe: recipeMod.createDefaultRecipe(), overrides: {} }
+  const history = recipeMod.pushHistory(recipeMod.createHistory(a), { ...a, recipeId: 'b', recipeVersion: '2' })
+  const undone = recipeMod.undoHistory(history)
+  assert.equal(undone.present.recipeId, 'a')
+  assert.equal(recipeMod.editStudio(undone.present, 'image', false, { resize_crop: { rotate: 90 } }).recipeVersion, '1')
+  assert.equal(recipeMod.redoHistory(undone).present.recipeId, 'b')
+})
+
+test('font gallery searches Chinese names, file names and weights, filters favorites and leaves old metadata usable', () => {
+  const fonts = [
+    { id: 'western', display_name: 'Arial', file_name: 'arial.ttf', supports_cjk: false, weight: 400 },
+    { id: 'noto-sans-sc-black', display_name: '思源黑体 Black', file_name: 'NotoSansSC-VF.ttf', weight: 900 },
+    { id: 'ma-shan-zheng', display_name: '马善政楷书', file_name: 'MaShanZheng-Regular.ttf', weight: 400, category: '手写' },
+    { id: 'smiley-sans-oblique', display_name: '得意黑', file_name: 'SmileySans-Oblique.ttf', weight: 400, category: '标题' },
+  ]
+  const matches = (filter, query = '') => fontMod.filterFonts(fonts, filter, query, ['ma-shan-zheng']).map(fontMod.fontName)
+  assert.deepEqual(matches('全部'), ['得意黑', '马善政楷书', '思源黑体 特黑', 'Arial'])
+  assert.deepEqual(matches('全部', '特黑'), ['思源黑体 特黑'])
+  assert.deepEqual(matches('正文', '900'), ['思源黑体 特黑'])
+  assert.deepEqual(matches('标题', 'Smiley Sans'), ['得意黑'])
+  assert.deepEqual(matches('手写', '楷'), ['马善政楷书'])
+  assert.deepEqual(matches('收藏'), ['马善政楷书'])
+  assert.deepEqual(matches('收藏', '得意黑'), [])
+  assert.deepEqual(matches('西文'), ['Arial'])
+  assert.equal(fonts[0].id, 'western')
+  assert.deepEqual(fontMod.readFavoriteFonts(), [])
+})
+
+test('font loading shares pending work and a failed load can be retried', async () => {
+  const saved = ['window', 'FontFace', 'document'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])
+  let calls = 0
+  const font = { id: 'test-retry', weight: 400, file_url: '/fonts/mock' }
+  try {
+    globalThis.window = {}
+    globalThis.document = { fonts: new Set() }
+    globalThis.FontFace = class {
+      async load() {
+        if (++calls === 1) throw new Error('offline')
+        return this
+      }
+    }
+    const first = canvasMod.ensureStudioFontLoaded(font)
+    assert.equal(canvasMod.ensureStudioFontLoaded(font), first)
+    assert.equal(await first, false)
+    assert.equal(await canvasMod.ensureStudioFontLoaded(font), true)
+    assert.equal(await canvasMod.ensureStudioFontLoaded(font), true)
+    assert.equal(calls, 2)
+    assert.equal(document.fonts.size, 1)
+  } finally {
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else delete globalThis[key]
+    }
+  }
+})
 
 test('studioRecipe defaults, override merge immutability, feature count and undo/redo history', () => {
   const base = recipeMod.createDefaultRecipe()

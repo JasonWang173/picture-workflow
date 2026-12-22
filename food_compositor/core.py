@@ -315,7 +315,7 @@ def fit_cover(image: Image.Image, size: tuple[int, int], focal: tuple[float, flo
         return image.copy()
     scale = max(width / image.width, height / image.height)
     resized = image.resize((round(image.width * scale), round(image.height * scale)), Image.Resampling.LANCZOS)
-    if scale < 0.98:
+    if scale < 0.98 and not _has_transparency(resized):
         resized = resized.filter(ImageFilter.UnsharpMask(radius=0.45, percent=105, threshold=3))
     left = round((resized.width - width) * min(max(focal[0], 0), 1))
     top = round((resized.height - height) * min(max(focal[1], 0), 1))
@@ -784,27 +784,31 @@ def _build_overlay_layers(
     preserve_logo_pill: bool = True,
     outline_strength: float = 0.78,
 ) -> tuple[Image.Image, ...]:
+    if _has_transparency(template):
+        # The product covers the poster. Fit the complete transparent artwork
+        # inside it so an aspect change cannot cut off a corner logo. Resample
+        # premultiplied RGBA once, without sharpening or keying the alpha edges.
+        scale = min(size[0] / template.width, size[1] / template.height)
+        target = (max(1, round(template.width * scale)), max(1, round(template.height * scale)))
+        graphic = template.resize(target, Image.Resampling.LANCZOS) if target != template.size else template.copy()
+        if target != size:
+            page = Image.new("RGBA", size)
+            page.paste(graphic, ((size[0] - target[0]) // 2, (size[1] - target[1]) // 2))
+            graphic = page
+        graphic.info["native_overlay"] = True
+        return (graphic,)
+
     layers = []
     page = fit_cover(template, size)
-    # A PNG template's alpha channel is authoritative. The RGB values behind
-    # transparent pixels are often black (or a checkerboard preview), so
-    # flattening it before compositing recreates the exact bug this path fixes.
-    uses_native_alpha = _has_transparency(page)
-    if uses_native_alpha:
-        alpha = page.getchannel("A")
-    else:
-        # For legacy JPG templates, prefer a black/white/neutral edge key. The
-        # fallback preserves the original white-key behavior for unusual ones.
-        alpha = _edge_background_alpha(page)
-        if alpha is None:
-            alpha = _wand_background_alpha(page)
-        if alpha is None:
-            alpha = _soft_white_alpha(page)
-        alpha = _glyph_counter_alpha(page, alpha)
+    # Legacy opaque templates require background removal.
+    alpha = _edge_background_alpha(page)
+    if alpha is None:
+        alpha = _wand_background_alpha(page)
+    if alpha is None:
+        alpha = _soft_white_alpha(page)
+    alpha = _glyph_counter_alpha(page, alpha)
 
-    # Native-alpha templates already contain the designer's exact pill and
-    # edge treatment. Do not enlarge or redraw either of them.
-    if preserve_logo_pill and not uses_native_alpha:
+    if preserve_logo_pill:
         bbox = _top_left_logo_bbox(page, alpha)
         if bbox is not None:
             x0, y0, x1, y1 = bbox
@@ -826,16 +830,13 @@ def _build_overlay_layers(
                 ImageDraw.Draw(pill).rounded_rectangle(bbox, radius=radius, fill=fill)
                 layers.append(pill)
 
-    if uses_native_alpha:
-        graphic = _with_alpha(page, alpha)
-    else:
-        graphic = _unmultiply_page_fringe(page, alpha)
+    graphic = _unmultiply_page_fringe(page, alpha)
 
     # A restrained white keyline keeps orange promotional type legible over
     # food. Solid black type already carries its own contrast, so the keyline
     # is masked away next to dark artwork: a white ring hugging a black
     # headline reads as a cutout artifact instead of a design stroke.
-    if outline_strength > 0.01 and not uses_native_alpha:
+    if outline_strength > 0.01:
         expanded = alpha.filter(ImageFilter.MaxFilter(9))
         border = ImageChops.subtract(expanded, alpha)
         border = border.point(lambda value: round(value * max(0.0, min(1.0, outline_strength))))
@@ -2587,8 +2588,18 @@ def _prepare_template(identity, size, mode, preserve_logo_pill, outline_strength
     if mode != "overlay":
         if mode in {"template_replace", "cutout"} and manual_slot is not None:
             mapped_slot = _manual_slot_for_contain(template, manual_slot, output_size)
-        elif mode == "auto" and output_size == template.size and _has_transparency(template):
-            selected = "overlay"
+        elif mode == "auto" and _has_transparency(template):
+            # A real interior product opening still needs slot placement on
+            # resized posters. Never infer a green/black slot from invisible RGB.
+            blank_corners = all(template.getpixel(pos)[3] == 0 for pos in (
+                (0, 0), (0, template.height - 1), (template.width - 1, 0), (template.width - 1, template.height - 1)
+            ))
+            opening = _transparent_product_slot(template) if output_size != template.size and not blank_corners else None
+            if opening is None:
+                selected = "overlay"
+            else:
+                selected = "cutout"
+                mapped_slot = _slot_for_contain(opening, output_size)
         else:
             native_slot = _template_replace_slot(
                 template, include_frame=(mode == "template_replace"), require_unambiguous_green=True,
@@ -2663,7 +2674,9 @@ def compose(
             result = _place_cutout(template_page, product=product, detected=mapped_slot)
         # Apply the detail pass after product compositing so both the preserved
         # template typography and the inserted product benefit from it.
-        if not isinstance(mapped_slot, (_GreenSlot, _TransparentSlot)) and not (selected == "cutout" and manual_slot is not None):
+        native_overlay = selected == "overlay" and layers and layers[-1].info.get("native_overlay")
+        if (not native_overlay and not isinstance(mapped_slot, (_GreenSlot, _TransparentSlot))
+                and not (selected == "cutout" and manual_slot is not None)):
             result = _enhance_output_detail(result, source_size, output_size)
     check_cancelled()
     destination = Path(output_path)

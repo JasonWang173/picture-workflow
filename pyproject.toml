@@ -18,6 +18,13 @@ include = ["food_compositor*"]
 [tool.setuptools.package-data]
 food_compositor = [
     "assets/fonts/NotoSansSC-VF.ttf",
-    "assets/fonts/OFL-NotoSansSC.txt",
+    "assets/fonts/SmileySans-Oblique.ttf",
+    "assets/fonts/ZCOOLKuaiLe-Regular.ttf",
+    "assets/fonts/ZCOOLQingKeHuangYou-Regular.ttf",
+    "assets/fonts/ZCOOLXiaoWei-Regular.ttf",
+    "assets/fonts/MaShanZheng-Regular.ttf",
+    "assets/fonts/LongCang-Regular.ttf",
+    "assets/fonts/LiuJianMaoCao-Regular.ttf",
+    "assets/fonts/OFL-*.txt",
     "assets/fonts/README.md",
 ]

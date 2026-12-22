@@ -276,7 +276,7 @@ export function TemplateLibrary({
           {search.results.map((item) => (
             <article className={`template-card ${selectedIds.includes(item.id) ? 'is-selected' : ''}`} key={item.id}>
               <button className="template-card-preview" type="button" onClick={() => onPreview(item)} aria-label={`预览模板 ${item.name}`}>
-                <img src={item.thumb_url || item.url} alt={item.name} loading="lazy" />
+                <img className={item.source === 'template_studio' ? 'studio-template-thumb' : undefined} src={item.thumb_url || item.url} alt={item.name} loading="lazy" />
                 <span className="template-card-preview-hint"><Icon name="zoom" size={12} /> 预览</span>
               </button>
               <button className="template-card-check" type="button" disabled={busy || selectedIds.includes(item.id)} onClick={() => onSelect(item)} aria-pressed={selectedIds.includes(item.id)} aria-label={selectedIds.includes(item.id) ? `模板 ${item.name} 已在队列中` : `选择模板 ${item.name}`}><Icon name="check" size={11} /></button>
@@ -354,7 +354,7 @@ export function TemplatePickerModal({
               {search.results.map((item) => (
                 <article className={`template-card ${selectedIds.includes(item.id) || pendingIds.includes(item.id) ? 'is-selected' : ''}`} key={item.id}>
                   <button className="template-card-preview" type="button" onClick={() => onPreview(item)} aria-label={`预览模板 ${item.name}`}>
-                    <img src={item.thumb_url || item.url} alt={item.name} loading="lazy" />
+                    <img className={item.source === 'template_studio' ? 'studio-template-thumb' : undefined} src={item.thumb_url || item.url} alt={item.name} loading="lazy" />
                     <span className="template-card-preview-hint"><Icon name="zoom" size={12} /> 预览</span>
                   </button>
                   <button className="template-card-check" type="button" disabled={busy || selectedIds.includes(item.id)} onClick={() => togglePick(item.id)} aria-pressed={selectedIds.includes(item.id) || pendingIds.includes(item.id)} aria-label={selectedIds.includes(item.id) ? `模板 ${item.name} 已在队列中` : `${pendingIds.includes(item.id) ? '取消选择' : '选择'}模板 ${item.name}`}><Icon name="check" size={11} /></button>

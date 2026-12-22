@@ -28,6 +28,8 @@ export interface StudioFontInfo {
   mime_type?: string
   format?: string
   file_url: string
+  sample_url?: string
+  category?: string
 }
 
 export interface CanvasHitBox {
@@ -405,6 +407,7 @@ export function ensureStudioFontLoaded(font: StudioFontInfo | undefined | null):
     }
   })()
   loadedFonts.set(font.id, task)
+  void task.then(ok => { if (!ok) loadedFonts.delete(font.id) })
   return task
 }
 
@@ -843,7 +846,9 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   // CSS shows transparency behind both the canvas and the actual server output.
   const bg = recipe.resize_crop.background_color
   const format = recipe.compression.output_format
-  const supportsAlpha = format === 'png' || (format === 'original' && options.sourceType !== 'image/jpeg')
+  const rc = recipe.resize_crop
+  const transparentPadding = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' && bg === 'transparent'
+  const supportsAlpha = format === 'png' || (format === 'original' && (transparentPadding || options.sourceType !== 'image/jpeg'))
   if (!supportsAlpha || (placement.mode === 'contain' && bg !== 'transparent')) {
     ctx.fillStyle = bg === 'transparent' ? '#FFFFFF' : bg
     ctx.fillRect(0, 0, canvasW, canvasH)

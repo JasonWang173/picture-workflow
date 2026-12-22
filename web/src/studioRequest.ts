@@ -3,6 +3,7 @@
  * and 3-way export helpers (ZIP, File System Access folder, Shared Template Library).
  */
 
+import { usedAssetKeys } from './studioPreflight'
 import type { StudioFontInfo } from './studioCanvas'
 import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe } from './studioRecipe'
 
@@ -41,6 +42,8 @@ export interface StudioPreviewResult {
   bytes: number
   originalBytes: number
   quality: number | null
+  hasAlpha?: boolean
+  subsampling?: number | null
   lumaPriority: boolean
   warnings: string[]
 }
@@ -58,6 +61,8 @@ export interface StudioBatchItemStatus {
   original_height?: number | null
   format: string | null
   quality: number | null
+  has_alpha?: boolean | null
+  subsampling?: number | null
   luma_priority: boolean | null
   warnings: string[]
   has_override: boolean
@@ -66,6 +71,8 @@ export interface StudioBatchItemStatus {
 }
 
 export interface StudioBatchStatus {
+  revision?: number
+  delta?: boolean
   id: string
   batch_id: string
   status: 'uploading' | 'processing' | 'cancelling' | 'done' | 'failed' | 'cancelled'
@@ -90,6 +97,7 @@ export interface StudioBatchStatus {
   status_url: string
   download_url: string
   save_to_templates_url: string
+  saved_templates?: Record<string, SaveToTemplatesResponse['templates'][number]>
 }
 
 export interface SaveToTemplatesResponse {
@@ -133,10 +141,22 @@ async function readJson<T>(response: Response, fallbackError: string): Promise<T
   return (await response.json()) as T
 }
 
+export function qualityLabel(format: string | null, quality: number | null, hasAlpha?: boolean | null, subsampling?: number | null) {
+  if (format === 'png') return hasAlpha == null ? 'PNG 无损' : hasAlpha ? 'PNG 无损 · 含透明区域' : 'PNG 无损 · 全图不透明'
+  if (format !== 'jpeg') return ''
+  const chroma = subsampling != null ? ['4:4:4', '4:2:2', '4:2:0'][subsampling] : ''
+  return ['JPG', quality && 'Q' + quality, chroma].filter(Boolean).join(' · ')
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—'
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  // Target limits on both renderers are decimal KB (300 KB = 300,000 bytes).
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(2)} MB`
+  if (bytes >= 1000) {
+    // Do not round a valid 299,999 byte result up to the strict 300 KB limit.
+    const rounded = Number((bytes / 1000).toFixed(1))
+    return `${rounded * 1000 > bytes && Number.isInteger(rounded) ? bytes / 1000 : rounded} KB`
+  }
   return `${bytes} B`
 }
 
@@ -195,7 +215,7 @@ export async function createStudioRecipe(payload: {
 
 export async function updateStudioRecipe(
   recipeId: string,
-  payload: { name?: string; description?: string; business_tag?: string; recipe?: StudioRecipe },
+  payload: { name?: string; description?: string; business_tag?: string; recipe?: StudioRecipe; expected_updated_at?: string },
 ): Promise<StudioRecipeRecord> {
   const response = await fetch(`/api/studio/recipes/${encodeURIComponent(recipeId)}`, {
     method: 'PUT',
@@ -229,11 +249,12 @@ export async function requestStudioPreview(params: {
   if (cleanOverride) {
     body.append('override', JSON.stringify(cleanOverride))
   }
-  if (params.tempWatermarks && params.tempWatermarks.size > 0) {
-    const keys: string[] = []
-    for (const [key, wmFile] of params.tempWatermarks.entries()) {
-      keys.push(key)
-      body.append('watermark_files', wmFile)
+  const keys = [...new Set(usedAssetKeys(mergeRecipeOverride(params.recipe, cleanOverride)))]
+  if (keys.length) {
+    for (const key of keys) {
+      const file = params.tempWatermarks?.get(key)
+      if (!file) throw new Error('请重新选择临时水印')
+      body.append('watermark_files', file)
     }
     body.append('watermark_keys', JSON.stringify(keys))
   }
@@ -251,6 +272,8 @@ export async function requestStudioPreview(params: {
     bytes?: number
     original_bytes?: number
     quality?: number | null
+    has_alpha?: boolean
+    subsampling?: number | null
     luma_priority?: boolean
     warnings?: string[]
   } = {}
@@ -276,6 +299,8 @@ export async function requestStudioPreview(params: {
     bytes,
     originalBytes,
     quality: qualityRaw != null && qualityRaw !== '' ? Number(qualityRaw) : null,
+    hasAlpha: meta.has_alpha,
+    subsampling: meta.subsampling,
     lumaPriority: Boolean(meta.luma_priority ?? response.headers.get('X-Studio-Luma-Priority') === '1'),
     warnings: Array.isArray(meta.warnings) ? meta.warnings : [],
   }
@@ -315,11 +340,12 @@ export async function uploadStudioBatchAsset(
   assetKey: string,
   file: File,
   signal?: AbortSignal,
+  retry = false,
 ): Promise<void> {
   const body = new FormData()
   body.append('file', file)
   body.append('asset_key', assetKey)
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/assets`, {
+  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/assets${retry ? '?retry=1' : ''}`, {
     method: 'POST',
     body,
     signal,
@@ -357,9 +383,43 @@ export async function startStudioBatch(batchId: string, signal?: AbortSignal): P
   return readJson(response, '启动批处理任务失败')
 }
 
-export async function fetchStudioBatchStatus(batchId: string, signal?: AbortSignal): Promise<StudioBatchStatus> {
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}`, { signal })
-  return readJson(response, '读取批处理进度失败')
+export function mergeProgress(previous: StudioBatchStatus | undefined, update: StudioBatchStatus) {
+  if (!update.delta || !previous || update.batch_id !== previous.batch_id) return update
+  const rows = new Map(previous.items.map(item => [item.index, item]))
+  for (const item of update.items) rows.set(item.index, item)
+  return { ...update, delta: false, items: [...rows.values()].sort((a, b) => a.index - b.index) }
+}
+
+export async function fetchStudioBatchStatus(
+  batchId: string, signal?: AbortSignal, previous?: StudioBatchStatus, mode?: 'summary' | 'restore',
+): Promise<StudioBatchStatus> {
+  const query = mode ? '?' + mode + '=true' : previous?.revision ? '?since=' + previous.revision : ''
+  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}${query}`, { signal })
+  const update = await readJson<StudioBatchStatus>(response, '读取批处理进度失败')
+  return mergeProgress(previous, update)
+}
+
+export function recentBatchIds(): string[] {
+  try {
+    const ids = JSON.parse(localStorage.getItem('studio.recent.v1') || '[]')
+    return Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && /^[0-9a-f]{16}$/.test(id)).slice(0, 8) : []
+  } catch { return [] }
+}
+
+export function rememberBatch(id: string) {
+  try {
+    // The server re-checks workspace and account. Never cache names, images or recipes here.
+    localStorage.setItem('studio.recent.v1', JSON.stringify([id, ...recentBatchIds().filter(key => key !== id)].slice(0, 8)))
+  } catch { /* Storage may be disabled. The current batch remains accessible in memory. */ }
+}
+
+export async function retryStudioItems(batchId: string, indices: number[], signal: AbortSignal,
+  settings?: { recipe: StudioRecipe; overrides: Record<number, ImageOverride> }) {
+  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/retry`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+    body: JSON.stringify({ indices, ...settings }),
+  })
+  await readJson(response, '重试失败')
 }
 
 export async function retryStudioBatchItem(
@@ -413,12 +473,18 @@ export async function pollStudioBatchUntilFinished(
   signal?: AbortSignal,
 ): Promise<StudioBatchStatus> {
   let transientFailures = 0
+  let previous: StudioBatchStatus | undefined
+  let delay = 600
   while (true) {
     if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
     try {
-      const status = await fetchStudioBatchStatus(batchId, signal)
+      const status = await fetchStudioBatchStatus(batchId, signal, previous)
       transientFailures = 0
-      onUpdate(status)
+      if (!previous || !status.revision || previous.revision !== status.revision) {
+        onUpdate(status)
+        delay = status.total > 100 ? 1200 : 600
+      } else delay = Math.min(3000, delay + 400)
+      previous = status
       if (['done', 'failed', 'cancelled'].includes(status.status)) {
         return status
       }
@@ -428,7 +494,7 @@ export async function pollStudioBatchUntilFinished(
       transientFailures += 1
       if (transientFailures > 8) throw error
     }
-    await sleep(600, signal)
+    await sleep(typeof document !== 'undefined' && document.hidden ? 5000 : delay, signal)
   }
 }
 
@@ -468,30 +534,20 @@ export async function runStreamingStudioBatch(params: {
   params.onBatchCreated?.(batchId)
   params.onStatusUpdate?.(created)
 
-  // Upload every temp watermark asset referenced by either the base recipe OR any
-  // per-image override (e.g. a watermark disabled globally but enabled for one image).
-  if (tempWatermarks && tempWatermarks.size > 0) {
-    const neededKeys = new Set<string>()
-    for (const wm of recipe.watermarks) {
-      if (wm.enabled && wm.source_type === 'temp' && wm.asset_key) {
-        neededKeys.add(wm.asset_key)
-      }
+  try {
+    const needed = new Set<string>()
+    for (const item of items) {
+      const effective = item.override ? mergeRecipeOverride(recipe, item.override) : recipe
+      for (const key of usedAssetKeys(effective)) needed.add(key)
     }
-    for (const entry of items) {
-      if (!entry.override) continue
-      const effective = mergeRecipeOverride(recipe, entry.override)
-      for (const wm of effective.watermarks) {
-        if (wm.enabled && wm.source_type === 'temp' && wm.asset_key) {
-          neededKeys.add(wm.asset_key)
-        }
-      }
+    for (const key of needed) {
+      const file = tempWatermarks?.get(key)
+      if (!file) throw new Error('请重新选择临时水印')
+      await uploadStudioBatchAsset(batchId, key, file, signal)
     }
-    for (const assetKey of neededKeys) {
-      const wmFile = tempWatermarks.get(assetKey)
-      if (wmFile) {
-        await uploadStudioBatchAsset(batchId, assetKey, wmFile, signal)
-      }
-    }
+  } catch (err) {
+    await cancelStudioBatch(batchId).catch(() => {})
+    throw err
   }
 
   // Upload images in bounded concurrency (default 2) so the server processes smoothly while receiving.
@@ -504,6 +560,7 @@ export async function runStreamingStudioBatch(params: {
   let nextCursor = 0
   let uploadedCount = 0
   let lastPollAt = 0
+  let lastStatus = created
 
   const uploadWithTransientRetry = async (idx: number, entry: StudioQueueUploadItem): Promise<void> => {
     for (let attempt = 0; ; attempt += 1) {
@@ -536,7 +593,9 @@ export async function runStreamingStudioBatch(params: {
       if (now - lastPollAt > 900) {
         lastPollAt = now
         try {
-          const live = await fetchStudioBatchStatus(batchId, uploadAbort.signal)
+          const live = await fetchStudioBatchStatus(batchId, uploadAbort.signal, lastStatus)
+          if (live.revision && lastStatus.revision && live.revision < lastStatus.revision) continue
+          lastStatus = live
           params.onStatusUpdate?.(live)
           if (live.status === 'cancelled' || live.status === 'cancelling') {
             uploadAbort.abort()
@@ -562,6 +621,7 @@ export async function runStreamingStudioBatch(params: {
   }
   if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
 
+  if (uploadAbort.signal.aborted) return fetchStudioBatchStatus(batchId, signal)
   const started = await startStudioBatch(batchId, signal)
   params.onStatusUpdate?.(started)
   if (['done', 'failed', 'cancelled'].includes(started.status)) {
@@ -779,6 +839,7 @@ export async function saveStudioBatchToTemplates(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      reuse_saved: true,
       ...(options?.indices ? { indices: options.indices } : {}),
       ...(options?.namePrefix ? { name_prefix: options.namePrefix } : {}),
     }),
@@ -789,7 +850,7 @@ export async function saveStudioBatchToTemplates(
 /** Mirror _build_output_filename. The server determines actual transparency after decode. */
 export function previewStudioFilename(
   name: string, index: number, total: number, prefix: string, mode: 'original' | 'sequence',
-  sequenceStart: number, format: 'jpeg' | 'png' | 'original',
+  sequenceStart: number, format: 'jpeg' | 'png' | 'original', transparentPadding = false,
 ): string {
   const clean = (s: string) => s.replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '_').replace(/^[ ._]+|[ ._]+$/g, '')
   const width = Math.max(3, String(sequenceStart + Math.max(total, 1) - 1).length)
@@ -798,6 +859,6 @@ export function previewStudioFilename(
   const base = name.split(/[\\/]/).pop() || ''
   const stem = [...clean(base.lastIndexOf('.') > 0 ? base.slice(0, base.lastIndexOf('.')) : base)]
     .slice(0, 60).join('').replace(/[ ._]+$/, '') || 'img_' + seq
-  const ext = format === 'png' || (format === 'original' && /\.png$/i.test(name)) ? '.png' : '.jpg'
+  const ext = format === 'png' || (format === 'original' && (transparentPadding || /\.png$/i.test(name))) ? '.png' : '.jpg'
   return [head, seq, mode === 'original' ? stem : ''].filter(Boolean).join('_') + ext
 }

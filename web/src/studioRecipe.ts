@@ -359,6 +359,8 @@ export function mergeRecipeOverride(recipe: StudioRecipe, override?: ImageOverri
 }
 
 export interface StudioEditState {
+  recipeId?: string
+  recipeVersion?: string
   recipe: StudioRecipe
   overrides: Record<string, ImageOverride>
 }
@@ -514,7 +516,7 @@ export function summarizeRecipeFeatures(recipe: StudioRecipe): {
       ? isPngTargetKbConflict
         ? `${fmtLabel}（保持无损，目标体积上限 ≤ ${recipe.compression.target_kb} KB 仅对 JPG 生效）`
         : `${fmtLabel} · 体积上限 ≤ ${recipe.compression.target_kb} KB`
-      : `${fmtLabel} · 质量档位 ${recipe.compression.quality}%`
+      : fmtLabel === 'PNG 无损' ? fmtLabel : `${fmtLabel} · 质量档位 ${recipe.compression.quality}%`
     : fmtLabel === 'PNG 无损' ? fmtLabel : `${fmtLabel} · 高画质输出（JPG Q94 / 4:4:4）`
 
   return {
@@ -522,10 +524,10 @@ export function summarizeRecipeFeatures(recipe: StudioRecipe): {
     sizeLabel: describeOutputSize(recipe.resize_crop),
     compressionLabel,
     pngTargetKbWarning: isPngTargetKbConflict
-      ? `当前输出格式为无损 PNG，无法按「≤ ${recipe.compression.target_kb} KB」有损强压；如需严格控制体积上限请切换为 JPG 格式。`
+      ? `当前输出为无损 PNG，保留已有的透明区域。${recipe.compression.target_kb} KB 限制仅对 JPG 生效，切换 JPG 会失去透明底。`
       : null,
     originalPngHint: isOriginalTargetKb
-      ? `保留原格式时，PNG 原图将维持无损画质（≤ ${recipe.compression.target_kb} KB 上限仅对 JPG 生效），若超出上限将在结果列表中逐张标注提示。`
+      ? `保留原格式时，PNG 原图、带透明通道的图片和透明补边会输出无损 PNG（≤ ${recipe.compression.target_kb} KB 上限仅对 JPG 生效），若超出上限将在结果列表中逐张标注提示。`
       : null,
   }
 }

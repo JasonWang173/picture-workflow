@@ -86,6 +86,7 @@ h1 em { color: #f5b597; font-style: normal; }
 .template-card.is-selected { border-color: #e07b55; box-shadow: 0 0 0 1px rgba(224,123,85,.28); }
 .template-card-preview { position: relative; display: block; width: 100%; padding: 0; border: 0; color: inherit; background: #111411; text-align: left; cursor: zoom-in; }
 .template-card-preview img { display: block; width: 100%; aspect-ratio: 4 / 5; object-fit: cover; opacity: .82; transition: opacity .18s; }
+.template-card-preview img.studio-template-thumb { object-fit: contain; opacity: 1; }
 .template-card-preview:hover img { opacity: 1; }
 .template-card-preview-hint { position: absolute; right: 5px; bottom: 5px; display: inline-flex; align-items: center; gap: 4px; padding: 4px 5px; color: #f4eee7; background: rgba(8,10,8,.76); font-size: 8px; opacity: 0; transform: translateY(2px); transition: opacity .18s, transform .18s; pointer-events: none; }
 .template-card-preview:hover .template-card-preview-hint, .template-card-preview:focus-visible .template-card-preview-hint { opacity: 1; transform: translateY(0); }

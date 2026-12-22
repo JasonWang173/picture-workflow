@@ -1,10 +1,12 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
-  AlignCenter, AlignLeft, AlignRight, Bold, Copy, Eye, EyeOff, Plus,
+  AlignCenter, AlignLeft, AlignRight, Bold, ChevronRight, Copy, Eye, EyeOff, Plus,
   RotateCcw, Trash2, Type, X,
 } from 'lucide-react'
 import { ANCHOR_GRID, clamp, type TextLayer, type TextOverride } from './studioRecipe'
 import { STROKE_STEPS_PER_EM, textStrokeRadius, type StudioFontInfo } from './studioCanvas'
+import { FontStatus, StudioFontLibrary } from './StudioFontLibrary'
+import { fontName, type FontState } from './studioFonts'
 
 const colors = ['#FFFFFF', '#000000', '#FFCD38', '#F66D32', '#E73749', '#4968ED', '#20A48D']
 const looks = [
@@ -144,17 +146,27 @@ function Effect({ label, enabled, change, children }: {
   )
 }
 
-export function StudioTextPanel({ layer, fonts, defaultFontId, width, height, update, duplicate, close }: {
+export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryFont, width, height, update, duplicate, close }: {
   layer: TextLayer; fonts: StudioFontInfo[]; defaultFontId: string; width: number; height: number
+  fontState?: FontState; retryFont: (font: StudioFontInfo) => void
   update: (patch: TextOverride) => void; duplicate?: () => void; close: () => void
 }) {
+  const [libraryOpen, setLibraryOpen] = useState(false)
+  const fontButton = useRef<HTMLButtonElement>(null)
   const shortEdge = Math.min(width, height)
   const base = layer.font_size_base === 'width' ? width : shortEdge
   const fontPx = Math.max(10, Math.round(base * layer.font_size_pct / 100))
   const strokeSize = layer.stroke_size ?? Math.min(100, Math.round(
     STROKE_STEPS_PER_EM * textStrokeRadius({ ...layer, stroke_enabled: true }, shortEdge, fontPx) / fontPx))
   const currentFont = fonts.find((font) => font.id === (layer.font_id || defaultFontId))
-  const family = currentFont?.id.replace(/-(regular|medium|bold)$/, '')
+  if (libraryOpen) return (
+    <StudioFontLibrary fonts={fonts} current={currentFont} content={layer.content} state={fontState} retry={retryFont}
+      select={font_id => update({ font_id })} close={() => {
+        setLibraryOpen(false)
+        requestAnimationFrame(() => fontButton.current?.focus())
+      }} />
+  )
+  const family = currentFont?.id.replace(/-(light|regular|medium|bold|black)$/, '')
   const pairedFont = currentFont && fonts.find((font) =>
     font.id === family + (currentFont.weight >= 600 ? '-regular' : '-bold'))
   const anchorPosition = (value: TextLayer['anchor']) => ({
@@ -176,13 +188,16 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, width, height, up
             value={layer.content} onChange={(e) => update({ content: e.target.value })} />
           {!layer.enabled && <button type="button" className="studio-btn" onClick={() => update({ enabled: true })}>显示此图层</button>}
           <div className="studio-font-row">
-            <select className="studio-select" aria-label="字体" value={layer.font_id || defaultFontId} onChange={(e) => update({ font_id: e.target.value })}>
-              {fonts.map((f) => <option value={f.id} key={f.id}>{f.display_name}</option>)}
-            </select>
+            <button ref={fontButton} className="studio-font-trigger" type="button" aria-label="打开字体库"
+              title={currentFont ? fontName(currentFont) : '选择字体'} onClick={() => setLibraryOpen(true)}>
+              <span>{currentFont ? fontName(currentFont) : '选择字体'}</span>
+              <small>字体库<ChevronRight size={13} /></small>
+            </button>
             <NumberBox label="字号" value={fontPx} min={Math.max(10, Math.round(base * 0.008))}
               max={Math.max(10, Math.round(base * 0.3))} unit="px"
               change={(n) => update({ font_size_pct: clamp(n * 100 / base, 0.8, 30) })} />
           </div>
+          <FontStatus font={currentFont} state={fontState} retry={retryFont} />
           <Palette label="字色" value={layer.color} change={(color) => update({ color })} />
           <div className="studio-align">
             {pairedFont && <button type="button" title="粗体" aria-pressed={currentFont!.weight >= 600}

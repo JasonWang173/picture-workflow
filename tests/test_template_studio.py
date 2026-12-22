@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 import server
-from food_compositor import execution, oss_rest
+from food_compositor import core, execution, oss_rest
 from food_compositor.request_limits import RequestLimits
 from food_compositor.studio_api import StudioJobs
 from food_compositor.studio_engine import (
@@ -168,13 +168,55 @@ class StudioStoreTest(unittest.TestCase):
             store = StudioStore(self.db_path, logo_dir=self.logo_dir, include_system_fonts=False)
 
         bundled_path = BUILTIN_FONTS_DIR / "NotoSansSC-VF.ttf"
-        for variant, weight in (("regular", 400), ("bold", 700)):
+        for variant, weight in (("light", 300), ("regular", 400), ("medium", 500), ("bold", 700), ("black", 900)):
             with self.subTest(variant=variant):
                 font_id = f"noto-sans-sc-{variant}"
                 self.assertEqual(store.resolve_font(font_id), (bundled_path, weight))
                 font = store.get_font(font_id)
                 self.assertTrue(font["is_builtin"])
                 self.assertTrue(font["supports_cjk"])
+
+        urls = {font["file_url"] for font in store.list_fonts() if font["file_name"] == bundled_path.name}
+        self.assertEqual(urls, {"/api/studio/fonts/noto-sans-sc-regular/file"})
+        self.assertEqual(store.default_font_id(), "noto-sans-sc-bold")
+
+    def test_bundled_chinese_fonts_render_distinct_stroked_titles_without_system_fonts(self):
+        with patch.dict(os.environ, {"STUDIO_FONTS_DIR": ""}):
+            store = StudioStore(self.db_path, logo_dir=self.logo_dir, include_system_fonts=False)
+        faces = store.list_fonts()
+        self.assertEqual(len({font["file_name"] for font in faces}), 8)
+        self.assertEqual(len(faces), 12)
+        specs = store.font_map()
+        fallback = store.default_font_spec()
+        source = _encode_image(Image.new("RGBA", (600, 320)))
+        recipe = default_recipe()
+        recipe["compression"].update(enabled=False, output_format="png")
+        recipe["texts"] = [{
+            "id": "title", "content": "手冲咖啡 9.9元", "font_size_pct": 16, "anchor": "center",
+            "stroke_enabled": True, "stroke_size": 5, "stroke_color": "#000000", "color": "#FFFFFF",
+            "bg_enabled": False,
+        }]
+        results = set()
+        for face in faces:
+            with self.subTest(font=face["id"]):
+                self.assertTrue(face["supports_cjk"])
+                family = face["file_name"].split("-")[0]
+                self.assertTrue((BUILTIN_FONTS_DIR / f"OFL-{family}.txt").is_file())
+                recipe["texts"][0]["font_id"] = face["id"]
+                data, _ = render_studio_image(source, recipe, font_specs=specs, fallback_font=fallback)
+                with Image.open(io.BytesIO(data)) as output:
+                    pixels = np.asarray(output.convert("RGBA"))
+                    opaque = pixels[:, :, 3] > 200
+                    self.assertTrue((opaque & (pixels[:, :, 0] < 64)).any())
+                    self.assertTrue((opaque & (pixels[:, :, 0] > 192)).any())
+                    results.add(output.tobytes())
+        self.assertEqual(len(results), len(faces))
+
+        recipe["texts"][0].update(font_id="ma-shan-zheng", content="手冲·咖啡")
+        with self.assertRaisesRegex(ValueError, "马善政楷书.*·.*思源黑体"):
+            render_studio_image(source, recipe, font_specs=specs, fallback_font=fallback)
+        with self.assertRaisesRegex(ValueError, "未找到字体"):
+            render_studio_image(source, recipe, font_specs={}, fallback_font=fallback)
 
     def test_custom_builtin_font_discovery_ignores_ttc(self):
         # Drop a fake .ttc and a copy of a real .ttf (if available on system) into builtin_fonts_dir.
@@ -206,6 +248,25 @@ class StudioEngineTest(unittest.TestCase):
 
     def tearDown(self):
         self.tmpdir.cleanup()
+
+    def test_original_format_transparent_padding_keeps_alpha_for_opaque_inputs(self):
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="custom", width=400, height=400,
+                                      fit="contain", background_color="transparent")
+        recipe["compression"].update(output_format="original")
+        for fmt, mode in [("JPEG", "RGB"), ("WEBP", "RGB"), ("WEBP", "RGBA"), ("PNG", "RGB")]:
+            with self.subTest(fmt=fmt, mode=mode):
+                data = _encode_image(Image.new(mode, (300, 150), "red" if mode == "RGB" else (255, 0, 0, 120)), fmt)
+                raw, meta = render_studio_image(data, recipe)
+                self.assertEqual(meta["format"], "png")
+                with Image.open(io.BytesIO(raw)) as output:
+                    self.assertEqual(output.getpixel((0, 0))[3], 0)
+                    self.assertGreater(output.getpixel((200, 200))[3], 0)
+        recipe["compression"].update(output_format="jpeg")
+        raw, meta = render_studio_image(data, recipe)
+        self.assertEqual(meta["format"], "jpeg")
+        with Image.open(io.BytesIO(raw)) as output:
+            self.assertEqual(output.getpixel((0, 0)), (255, 255, 255))
 
     def test_exif_transpose_and_lanczos_cover_offset(self):
         # Source is 800x400 with EXIF orientation 6 (90° CW -> becomes 400x800 portrait).
@@ -264,6 +325,65 @@ class StudioEngineTest(unittest.TestCase):
             # Side bars (contain for 300x600 rotated portrait inside 600x600) must match #112233.
             self.assertEqual(img.convert("RGB").getpixel((10, 300)), (0x11, 0x22, 0x33))
             self.assertEqual(img.convert("RGB").getpixel((590, 300)), (0x11, 0x22, 0x33))
+
+    def test_rotated_logo_opacity_is_applied_after_resampling_and_hidden_rgb_never_bleeds(self):
+        source = _encode_image(Image.new("RGBA", (640, 360)))
+        path = self.root / "mark.png"
+        recipe = default_recipe()
+        recipe["compression"].update(output_format="png")
+        for mode, opacity, native_alpha in [("single", 0.50, 255), ("tile", 0.85, 255), ("single", 1.0, 128)]:
+            with self.subTest(mode=mode, opacity=opacity, alpha=native_alpha):
+                recipe["watermarks"] = [{
+                    "source_type": "temp", "asset_key": "mark", "mode": mode, "rotation": 31,
+                    "tile_angle": -23, "opacity": opacity, "scale_pct": 32, "anchor": "center",
+                }]
+                outputs = []
+                for hidden in [(255, 0, 255, 0), (0, 0, 0, 0)]:
+                    logo = Image.new("RGBA", (184, 101), hidden)
+                    ImageDraw.Draw(logo).ellipse((12, 12, 133, 90), fill=(255, 255, 255, native_alpha))
+                    logo.save(path)
+                    data, meta = render_studio_image(source, recipe, temp_assets={"mark": str(path)})
+                    self.assertTrue(meta["has_alpha"])
+                    with Image.open(io.BytesIO(data)) as result:
+                        self.assertEqual(result.getchannel("A").getextrema(), (0, round(native_alpha * opacity)))
+                        visible = np.asarray(result)
+                        self.assertGreaterEqual(visible[..., :3][visible[..., 3] > 20].min(), 252)
+                        outputs.append(result.tobytes())
+                self.assertEqual(outputs[0], outputs[1])
+
+    def test_png_template_overlay_preserves_corner_logo_at_every_aspect(self):
+        source = self.root / "mark.png"
+        product = self.root / "product.png"
+        out = self.root / "poster.png"
+        rng = np.random.default_rng(123)
+        pixels = rng.integers(0, 256, size=(360, 640, 4), dtype=np.uint8)
+        pixels[..., 3] = 0
+        logo = Image.fromarray(pixels)
+        ImageDraw.Draw(logo).ellipse((8, 5, 155, 130), fill=(255, 100, 15, 184))
+        logo.save(source)
+        for size in [(640, 360), (320, 180), (960, 540), (320, 480)]:
+            scale = min(size[0] / 640, size[1] / 360)
+            mark = logo.resize((round(640 * scale), round(360 * scale)), Image.Resampling.LANCZOS)
+            for mode, color in [("auto", (20, 27, 72)), ("overlay", (255, 250, 240))]:
+                with self.subTest(size=size, mode=mode):
+                    expected = Image.new("RGBA", size, color)
+                    expected.convert("RGB").save(product)
+                    expected.alpha_composite(mark, ((size[0] - mark.width) // 2, (size[1] - mark.height) // 2))
+                    core.compose(product, source, out, mode=mode, size=size)
+                    with Image.open(out) as result:
+                        self.assertEqual(result.convert("RGB").tobytes(), expected.convert("RGB").tobytes())
+
+    def test_jpeg_flags_flattening_low_quality_and_logo_upscaling(self):
+        recipe = default_recipe()
+        recipe["compression"].update(mode="quality", quality=55)
+        path = self.root / "tiny.png"
+        _make_transparent_logo(60).save(path)
+        recipe["watermarks"] = [{"source_type": "logo", "logo_id": "mark", "scale_pct": 40}]
+        source = _encode_image(Image.new("RGBA", (640, 360)))
+        _, meta = render_studio_image(source, recipe, logo_paths={"mark": str(path)})
+        self.assertFalse(meta["has_alpha"])
+        for message in ["JPG 不支持透明", "Q55", "放大"]:
+            self.assertIn(message, " ".join(meta["warnings"]))
 
     def test_single_and_tiled_transparent_watermark_no_dark_halo(self):
         bg = Image.new("RGB", (800, 600), (255, 240, 200))
@@ -654,6 +774,31 @@ class StudioAPITest(unittest.TestCase):
         self.executor.shutdown(wait=True)
         self.tmpdir.cleanup()
 
+    def test_font_gallery_samples_are_small_distinct_and_cacheable(self):
+        fonts = self.client.get("/api/studio/fonts").json()["fonts"]
+        samples = set()
+        etags = set()
+        for font in fonts:
+            if not (BUILTIN_FONTS_DIR / font["file_name"]).is_file():
+                continue
+            sample = self.client.get(font["sample_url"])
+            self.assertEqual(sample.status_code, 200)
+            self.assertEqual(sample.headers["Content-Type"], "image/png")
+            self.assertLess(len(sample.content), 12000)
+            self.assertEqual(sample.headers["X-Content-Type-Options"], "nosniff")
+            with Image.open(io.BytesIO(sample.content)) as im:
+                self.assertEqual(im.size, (268, 80))
+                left, top, right, bottom = im.getbbox()
+                self.assertGreater(min(left, top, im.width - right, im.height - bottom), 0)
+            etag = sample.headers["ETag"]
+            cached = self.client.get(font["sample_url"], headers={"If-None-Match": etag})
+            self.assertEqual(cached.status_code, 304)
+            samples.add(sample.content)
+            etags.add(etag)
+        self.assertEqual(len(samples), 12)
+        self.assertEqual(len(etags), 12)
+        self.assertEqual(self.client.get("/api/studio/fonts/unknown/sample").status_code, 404)
+
     def test_fonts_logos_recipes_and_precision_preview_api(self):
         # 1. Fonts list + cached binary fetch with ETag / 304
         fonts_resp = self.client.get("/api/studio/fonts")
@@ -752,6 +897,47 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/studio/logos/{logo['id']}").status_code, 200)
         self.assertEqual(self.client.delete(f"/api/studio/logos/{logo['id']}").status_code, 404)
 
+    def test_png_preview_batch_zip_shared_library_and_poster_use_the_same_master(self):
+        src = _encode_image(Image.new("RGBA", (640, 360), (235, 0, 255, 0)))
+        logo = _make_transparent_logo(180)
+        ImageDraw.Draw(logo).rectangle((76, 76, 104, 104), fill=(255, 65, 10, 128))
+        raw_logo = _encode_image(logo)
+        rec = self.client.post("/api/studio/logos", files={"file": ("logo.png", raw_logo, "image/png")}).json()
+        self.assertEqual(self.client.get(rec["file_url"]).content, raw_logo)
+        recipe = default_recipe()
+        recipe["compression"].update(output_format="png", target_kb=50)
+        recipe["watermarks"] = [{"source_type": "logo", "logo_id": rec["id"], "scale_pct": 50,
+                                 "anchor": "center", "offset_x_pct": 0, "offset_y_pct": 0, "opacity": 1}]
+        files = {"image": ("base.png", src, "image/png")}
+        preview = self.client.post("/api/studio/preview", files=files, data={"recipe": json.dumps(recipe)})
+        self.assertEqual(preview.status_code, 200)
+        self.assertTrue(json.loads(unquote(preview.headers["X-Studio-Metadata"]))["has_alpha"])
+        batch = self.client.post("/api/studio/batches", json={"recipe": recipe, "expected_count": 1}).json()
+        url = "/api/studio/batches/" + batch["batch_id"]
+        self.client.put(url + "/items/1", files={"file": files["image"]}).raise_for_status()
+        self.client.post(url + "/start").raise_for_status()
+        item = self._wait_batch_done(batch["batch_id"])["items"][0]
+        self.assertTrue(item["has_alpha"])
+        self.assertEqual(self.client.get(item["output_url"]).content, preview.content)
+        with zipfile.ZipFile(io.BytesIO(self.client.get(url + "/download").content)) as zf:
+            self.assertEqual([Path(name).name for name in zf.namelist()], [item["output_name"]])
+            self.assertEqual(zf.read(zf.namelist()[0]), preview.content)
+        record = self.client.post(url + "/save-to-templates", json={"reuse_saved": True}).json()["templates"][0]
+        saved = self.client.get(record["url"]).content
+        self.assertEqual(saved, preview.content)
+        with Image.open(io.BytesIO(saved)) as template:
+            self.assertEqual(template.getpixel((0, 0))[3], 0)
+            self.assertEqual(template.getpixel((320, 180)), (255, 65, 10, 128))
+            expected = Image.new("RGBA", template.size, (30, 60, 90))
+            expected.convert("RGB").save(self.root / "product.png")
+            expected.alpha_composite(template)
+        with Image.open(io.BytesIO(self.client.get(record["thumb_url"]).content)) as preview_thumb:
+            self.assertGreater(min(preview_thumb.getpixel((3, 3))), 145)
+        (self.root / "shared.png").write_bytes(saved)
+        core.compose(self.root / "product.png", self.root / "shared.png", self.root / "out.png", mode="auto")
+        with Image.open(self.root / "out.png") as poster:
+            self.assertEqual(poster.tobytes(), expected.convert("RGB").tobytes())
+
     def test_temp_watermark_asset_and_worker_pickleability(self):
         from food_compositor.studio_api import _render_studio_item_worker, _render_studio_preview_worker
 
@@ -838,6 +1024,68 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual({item["index"]: item["output_name"] for item in status["items"]},
                          {1: "门店_0999.jpg", 2: "门店_1000.jpg"})
         self.assertTrue(all((item["width"], item["height"]) == (300, 400) for item in status["items"]))
+
+    def test_batch_preflight_and_stale_recipe_conflict(self):
+        limits = self.client.get("/api/studio/limits").json()
+        self.assertIn("JPEG", limits["formats"])
+        self.assertGreater(limits["max_pixels"], 0)
+        exif = Image.Exif()
+        exif[274] = 6
+        data = _encode_image(_make_split_photo(320, 180), "JPEG", exif=exif)
+        check = "/api/studio/preflight"
+        self.assertEqual(self.client.post(check + "/header", content=data).json(), {"width": 180, "height": 320})
+        self.assertEqual(self.client.post(check + "/header", content=b"z" * 131073).status_code, 413)
+        result = self.client.post(check, json={"ma-shan-zheng": "手冲·咖啡", "bad-font": "测"}).json()
+        self.assertIn("·", result["missing"]["ma-shan-zheng"])
+        self.assertEqual(result["unavailable"], ["bad-font"])
+        self.assertEqual(self.client.post(check, json={"a": "测" * 1025}).status_code, 400)
+
+        path = "/api/studio/recipes"
+        first = self.client.post(path, json={"name": "原配方", "recipe": default_recipe()}).json()
+        url = path + "/" + first["id"]
+        payload = {"name": "新版", "expected_updated_at": first["updated_at"]}
+        self.assertEqual(self.client.put(url, json=payload).status_code, 200)
+        self.assertEqual(self.client.put(url, json={**payload, "name": "旧页面"}).status_code, 409)
+        self.assertEqual(self.store.get_recipe(first["id"])["name"], "新版")
+
+    def test_bulk_retry_updates_only_failed_rows_and_recent_tasks_respect_account(self):
+        recipe = default_recipe()
+        recipe["texts"] = [{"id": "title", "content": "手冲·咖啡", "font_id": "ma-shan-zheng"}]
+        path = "/api/studio/batches"
+        created = self.client.post(path, json={"recipe": recipe, "expected_count": 3, "auto_process": False}).json()
+        batch_id = created["batch_id"]
+        path += "/" + batch_id
+        image = _encode_image(_make_split_photo(420, 300), "JPEG")
+        for i in range(1, 4):
+            patch_data = {"texts": {"title": {"enabled": False}}} if i == 1 else {}
+            response = self.client.put(f"{path}/items/{i}", files={"file": ("a.jpg", image, "image/jpeg")},
+                                       data={"override": json.dumps(patch_data)})
+            self.assertEqual(response.status_code, 200, response.text)
+        self.client.post(path + "/start")
+        first = self._wait_batch_done(batch_id)
+        self.assertEqual((first["succeeded"], first["failed"]), (1, 2))
+        original = self.client.get(path + "/items/1/output").content
+        self.assertTrue(original.startswith(b"\xff\xd8"))
+        with patch.object(server.studio_jobs, "get_username", lambda _req: "another"):
+            self.assertEqual(self.client.get(path + "?summary=true").status_code, 404)
+            self.assertEqual(self.client.get(path + "/items/1/output").status_code, 404)
+        self.assertEqual(self.client.get(path + "?summary=true").json()["items"], [])
+        self.assertEqual(self.client.get(path, params={"since": first["revision"]}).json()["items"], [])
+        self.assertEqual(self.client.post(path + "/retry", json={"indices": [2, 1]}).status_code, 409)
+        self.assertEqual(self.client.post(path + "/retry", json={"indices": [2]}).status_code, 200)
+        self.assertEqual(self._wait_batch_done(batch_id)["failed"], 2)
+        recipe["texts"][0]["font_id"] = "noto-sans-sc-regular"
+        retry = self.client.post(path + "/retry", json={
+            "indices": [2, 3], "recipe": recipe, "overrides": {"2": {}, "3": {"resize_crop": {"rotate": 90}}},
+        })
+        self.assertEqual(retry.status_code, 200, retry.text)
+        final = self._wait_batch_done(batch_id)
+        self.assertEqual(final["succeeded"], 3, final)
+        self.assertEqual(self.client.get(path + "/items/1/output").content, original)
+        changes = self.client.get(path, params={"since": first["revision"]}).json()
+        self.assertTrue(changes["delta"])
+        self.assertEqual([i["index"] for i in changes["items"]], [2, 3])
+        self.assertEqual([i["width"] for i in changes["items"]], [420, 300])
 
     def test_streaming_batch_retry_zip_and_save_to_shared_templates(self):
         recipe = default_recipe()
@@ -933,12 +1181,20 @@ class StudioAPITest(unittest.TestCase):
         # 8. One-click save to shared template library -> immediately visible in GET /api/templates!
         saved = self.client.post(
             f"/api/studio/batches/{batch_id}/save-to-templates",
-            json={"indices": [1, 3], "name_prefix": "新品模板"},
+            json={"indices": [1, 3], "name_prefix": "新品模板", "reuse_saved": True},
         )
         self.assertEqual(saved.status_code, 200, saved.text)
         saved_payload = saved.json()
         self.assertEqual(saved_payload["saved_count"], 2)
         self.assertEqual(len(saved_payload["template_ids"]), 2)
+        path = f"/api/studio/batches/{batch_id}"
+        restored = self.client.get(path + "?restore=true").json()["saved_templates"]
+        self.assertEqual([restored[str(i)]["id"] for i in (1, 3)], saved_payload["template_ids"])
+        self.assertNotIn("saved_templates", self.client.get(path + "?summary=true").json())
+        with patch.object(server.studio_jobs, "save_to_template_library") as persist:
+            repeated = self.client.post(path + "/save-to-templates", json={"indices": [3], "reuse_saved": True})
+            self.assertEqual(repeated.json()["template_ids"], [restored["3"]["id"]])
+            persist.assert_not_called()
 
         tpl_list = self.client.get("/api/templates")
         self.assertEqual(tpl_list.status_code, 200, tpl_list.text)

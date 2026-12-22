@@ -21,7 +21,11 @@ from typing import Any, Callable
 from PIL import Image, UnidentifiedImageError
 
 from .storage_guard import ensure_space
-from .studio_engine import MAX_STUDIO_INPUT_PIXELS, default_starter_recipes, font_supports_cjk, validate_recipe
+from .studio_engine import DISPLAY_FONTS, MAX_STUDIO_INPUT_PIXELS, default_starter_recipes, font_supports_cjk, validate_recipe
+
+
+class RecipeConflictError(ValueError):
+    """An editor submitted a stale snapshot of a team recipe."""
 
 
 class LogoInUseError(ValueError):
@@ -55,7 +59,11 @@ _LOGO_FORMATS = {
 # Only .ttf / .otf files are registered so browsers and Pillow load the exact same binary.
 _CURATED_SYSTEM_FONTS: list[tuple[str, str, str, int]] = [
     ("notosanssc-vf.ttf", "noto-sans-sc-regular", "思源黑体 Regular", 400),
+    ("notosanssc-vf.ttf", "noto-sans-sc-light", "思源黑体 Light", 300),
+    ("notosanssc-vf.ttf", "noto-sans-sc-medium", "思源黑体 Medium", 500),
     ("notosanssc-vf.ttf", "noto-sans-sc-bold", "思源黑体 Bold", 700),
+    ("notosanssc-vf.ttf", "noto-sans-sc-black", "思源黑体 Black", 900),
+    *((filename.lower(), key, name, 400) for key, (filename, name, _) in DISPLAY_FONTS.items()),
     ("notosanssc-regular.ttf", "noto-sans-sc-regular", "思源黑体 Regular", 400),
     ("notosanssc-bold.ttf", "noto-sans-sc-bold", "思源黑体 Bold", 700),
     ("notosanssc-medium.ttf", "noto-sans-sc-medium", "思源黑体 Medium", 500),
@@ -459,6 +467,10 @@ class StudioStore:
             "created_at": row["created_at"],
             "mime_type": mime_type,
             "format": css_format,
+            "category": DISPLAY_FONTS[row["id"]][2] if row["id"] in DISPLAY_FONTS else (
+                "正文" if supports_cjk else "西文"
+            ),
+            "sample_url": f"/api/studio/fonts/{row['id']}/sample",
             "file_url": f"/api/studio/fonts/{row['id']}/file",
         }
 
@@ -473,12 +485,20 @@ class StudioStore:
                               WHEN font_key LIKE 'source-han-sans%' THEN 1
                               WHEN font_key LIKE 'noto-serif-sc%' THEN 2
                               ELSE 3 END ASC,
+                         CASE WHEN font_key = 'noto-sans-sc-regular' THEN 0 ELSE 1 END,
                          weight ASC,
                          display_name ASC
                 """
             ).fetchall()
             items = [self._format_font_row(row) for row in rows]
         items.sort(key=lambda item: (0 if item["supports_cjk"] else 1))
+        # Multiple weights of a variable font need just one URL in the browser's HTTP cache.
+        urls: dict[Path, str] = {}
+        with self._font_lock:
+            for item in items:
+                path = self._font_paths.get(item["id"])
+                if path is not None:
+                    item["file_url"] = urls.setdefault(path, item["file_url"])
         return items
 
     def has_cjk_fonts(self) -> bool:
@@ -837,6 +857,7 @@ class StudioStore:
         description: str | None = None,
         recipe: dict[str, Any] | None = None,
         business_tag: str | None = None,
+        expected_updated_at: str | None = None,
     ) -> dict[str, Any] | None:
         if not recipe_id or not _ID_RE.fullmatch(recipe_id):
             return None
@@ -848,6 +869,8 @@ class StudioStore:
             row = conn.execute("SELECT * FROM studio_recipes WHERE id = ?", (recipe_id,)).fetchone()
             if row is None:
                 return None
+            if expected_updated_at is not None and expected_updated_at != row["updated_at"]:
+                raise RecipeConflictError("配方已被其他人修改。请另存为新配方，或刷新后重新套用。")
             new_name = str(row["name"]) if name is None else name.strip()
             if not new_name or len(new_name) > 80:
                 raise ValueError("配方名称不能为空且不能超过 80 个字符")

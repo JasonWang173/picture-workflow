@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
@@ -33,18 +34,22 @@ from starlette.concurrency import run_in_threadpool
 from .activity import foreground_work
 from .cancellation import CompositionCancelled, cancellation_scope
 from .execution import submit_composition, worker_count
+from .image_conversion import capabilities as image_capabilities
 from .storage_guard import StorageFull, ensure_space
 from .studio_engine import (
+    DISPLAY_FONTS,
     MAX_STUDIO_INPUT_PIXELS,
     StudioMemoryBudgetError,
     check_studio_memory_limit,
     estimate_studio_memory,
+    font_supports_text_chars,
     merge_recipe_override,
+    render_font_sample,
     render_studio_image,
     validate_override,
     validate_recipe,
 )
-from .studio_store import LogoInUseError, StudioStore
+from .studio_store import LogoInUseError, RecipeConflictError, StudioStore
 
 LOGGER = logging.getLogger(__name__)
 
@@ -234,6 +239,9 @@ class StudioJobs:
         self.max_file_mb = max_file_mb
         self.max_file_bytes = max_file_mb * 1024 * 1024
         self.max_batch_bytes = max_batch_bytes
+        self._glyph_lock = Lock()
+        self._saving_batches: set[str] = set()
+        self._save_lock = Lock()
         self._locks = [Lock() for _ in range(64)]
         self._runner_lock = Lock()
         self._running: dict[str, str] = {}
@@ -294,6 +302,13 @@ class StudioJobs:
         raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
 
     def _write_state(self, batch_dir: Path, state: dict[str, Any]) -> None:
+        revision = state["revision"] = state.get("revision", 0) + 1
+        # Replacement uploads create fresh rows. Every other public row mutation
+        # accompanies a status transition, including retries and cancellation.
+        for item in state.get("items", {}).values():
+            if item.get("_last_status") != item.get("status"):
+                item["_revision"] = revision
+                item["_last_status"] = item.get("status")
         path = self._state_path(batch_dir)
         tmp = path.with_name(f"state.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -312,6 +327,8 @@ class StudioJobs:
         state = self._read_state(batch_dir)
         owner = state.get("owner")
         if not owner or owner != self.get_owner(request, None):
+            raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
+        if self.get_username and state.get("username") != self.get_username(request):
             raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
         return batch_dir, state
 
@@ -414,7 +431,10 @@ class StudioJobs:
         fallback_font = self.store.default_font_spec()
         return logo_paths, temp_assets, font_specs, fallback_font
 
-    def _summarize_state(self, batch_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    def _summarize_state(self, batch_id: str, state: dict[str, Any], *,
+                         since: int | None = None, summary: bool = False) -> dict[str, Any]:
+        revision = state.get("revision", 0)
+        delta = since is not None and 0 < since <= revision and not summary
         items_dict: dict[str, dict[str, Any]] = state.get("items", {})
         ordered_items = [items_dict[k] for k in sorted(items_dict, key=lambda x: int(x))]
         public_items = []
@@ -431,6 +451,8 @@ class StudioJobs:
                 cancelled += 1
             else:
                 queued += 1
+            if summary or (delta and item.get("_revision", revision) <= since):
+                continue
             idx = int(item["index"])
             public_items.append({
                 "index": idx,
@@ -445,6 +467,8 @@ class StudioJobs:
                 "original_height": item.get("original_height"),
                 "format": item.get("format"),
                 "quality": item.get("quality"),
+                "has_alpha": item.get("has_alpha"),
+                "subsampling": item.get("subsampling"),
                 "luma_priority": item.get("luma_priority"),
                 "warnings": item.get("warnings", []),
                 "has_override": bool(item.get("override")),
@@ -477,10 +501,27 @@ class StudioJobs:
             "finished_at": state.get("finished_at"),
             "error": state.get("error"),
             "items": public_items,
+            "revision": revision,
+            "delta": delta,
             "status_url": f"/api/studio/batches/{batch_id}",
             "download_url": f"/api/studio/batches/{batch_id}/download",
             "save_to_templates_url": f"/api/studio/batches/{batch_id}/save-to-templates",
         }
+
+    @staticmethod
+    def _saved_templates(batch_dir: Path) -> dict[int, dict[str, Any]]:
+        # Separate append-only receipts keep the progress file small and survive reloads.
+        receipts: dict[int, dict[str, Any]] = {}
+        try:
+            with (batch_dir / "templates.jsonl").open(encoding="utf-8") as stream:
+                for line in stream:
+                    index, template = json.loads(line)
+                    receipts[index] = template
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            raise HTTPException(status_code=409, detail="入库记录暂时无法读取，请先核对模板库") from None
+        return receipts
 
     def _schedule_runner(self, batch_id: str) -> bool:
         """Schedule a detached asyncio task so HTTP upload slots release immediately."""
@@ -544,58 +585,62 @@ class StudioJobs:
                     if item["status"] == "queued":
                         item["status"] = "processing"
                         item["error"] = None
-                        claimed.append((int(key), dict(item), state["recipe"], logo_snaps, uploaded_assets))
+                        current = state.get("retry_recipes", {}).get(item.get("retry_key"), state["recipe"])
+                        claimed.append((int(key), dict(item), current, logo_snaps, uploaded_assets))
                 if claimed:
                     if state["upload_complete"] and state["status"] != "processing":
                         state["status"] = "processing"
                     self._write_state(batch_dir, state)
             return claimed
 
-        def record_completion(idx: int, future: Future[dict[str, Any]]) -> None:
-            key = str(idx)
+        def record_completions(completed: list[tuple[int, Future[dict[str, Any]]]]) -> None:
             with self._runner_lock:
                 if self._running.get(batch_id) != runner_token:
                     return
                 with self.lock(batch_id):
                     state = self._read_state(batch_dir)
-                    item = state["items"].get(key)
-                    if item is None:
-                        return
-                    if future.cancelled():
-                        item["status"] = "cancelled"
-                        item["error"] = None
-                    else:
-                        try:
-                            meta = future.result()
-                        except CompositionCancelled:
+                    for idx, future in completed:
+                        key = str(idx)
+                        item = state["items"].get(key)
+                        if item is None:
+                            continue
+                        if future.cancelled():
                             item["status"] = "cancelled"
                             item["error"] = None
-                        except Exception as exc:
-                            item["status"] = "failed"
-                            item["error"] = str(exc) or "图片处理失败"
                         else:
-                            total_hint = max(int(state.get("expected_count", 1)), len(state["items"]))
-                            item["status"] = "done"
-                            item["error"] = None
-                            item["output_file"] = meta["output_file"]
-                            item["output_name"] = _build_output_filename(
-                                idx,
-                                item.get("original_name", ""),
-                                state.get("name_prefix", ""),
-                                state.get("naming_mode", "original"),
-                                meta["format"],
-                                total_hint,
-                                state.get("sequence_start", 1),
-                            )
-                            item["output_bytes"] = int(meta["bytes"])
-                            item["width"] = int(meta["width"])
-                            item["height"] = int(meta["height"])
-                            item["original_width"] = int(meta.get("original_width", 0))
-                            item["original_height"] = int(meta.get("original_height", 0))
-                            item["format"] = meta["format"]
-                            item["quality"] = meta.get("quality")
-                            item["luma_priority"] = bool(meta.get("luma_priority", False))
-                            item["warnings"] = list(meta.get("warnings", []))
+                            try:
+                                meta = future.result()
+                            except CompositionCancelled:
+                                item["status"] = "cancelled"
+                                item["error"] = None
+                            except Exception as exc:
+                                item["status"] = "failed"
+                                item["error"] = str(exc) or "图片处理失败"
+                            else:
+                                total_hint = max(int(state.get("expected_count", 1)), len(state["items"]))
+                                item["status"] = "done"
+                                item["error"] = None
+                                item["output_file"] = meta["output_file"]
+                                item["output_name"] = _build_output_filename(
+                                    idx,
+                                    item.get("original_name", ""),
+                                    state.get("name_prefix", ""),
+                                    state.get("naming_mode", "original"),
+                                    meta["format"],
+                                    total_hint,
+                                    state.get("sequence_start", 1),
+                                )
+                                item["output_bytes"] = int(meta["bytes"])
+                                item["width"] = int(meta["width"])
+                                item["height"] = int(meta["height"])
+                                item["original_width"] = int(meta.get("original_width", 0))
+                                item["original_height"] = int(meta.get("original_height", 0))
+                                item["format"] = meta["format"]
+                                item["quality"] = meta.get("quality")
+                                item["has_alpha"] = meta.get("has_alpha")
+                                item["subsampling"] = meta.get("subsampling")
+                                item["luma_priority"] = bool(meta.get("luma_priority", False))
+                                item["warnings"] = list(meta.get("warnings", []))
                     self._write_state(batch_dir, state)
 
         try:
@@ -693,9 +738,8 @@ class StudioJobs:
                         return
 
                     completed, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
-                    for fut in completed:
-                        idx = futures.pop(fut)
-                        record_completion(idx, fut)
+                    if completed:
+                        record_completions([(futures.pop(fut), fut) for fut in completed])
         except Exception:
             LOGGER.exception("模板工坊批处理运行异常：%s", batch_id)
             with self._runner_lock:
@@ -715,8 +759,7 @@ class StudioJobs:
                     for fut in futures:
                         fut.cancel()
                 wait(futures)
-                for fut, idx in list(futures.items()):
-                    record_completion(idx, fut)
+                record_completions([(idx, fut) for fut, idx in futures.items()])
             with self._runner_lock:
                 is_owner = self._running.get(batch_id) == runner_token
                 if is_owner and cancel_marker.exists():
@@ -817,6 +860,66 @@ class StudioJobs:
     def _build_router(self) -> APIRouter:
         router = APIRouter(prefix="/api/studio", tags=["模板工坊"])
 
+        @router.get("/limits")
+        def get_limits() -> dict[str, Any]:
+            return {
+                "max_files": self.max_files, "max_file_bytes": self.max_file_bytes,
+                "max_batch_bytes": self.max_batch_bytes, "max_pixels": MAX_STUDIO_INPUT_PIXELS,
+                "max_logo_bytes": _MAX_LOGO_BYTES, "formats": image_capabilities()["input_formats"],
+                "retention_hours": max(1, _DEFAULT_RETENTION_HOURS),
+            }
+
+        @router.post("/preflight")
+        async def preflight(request: Request) -> dict[str, Any]:
+            # Only unique, non-ASCII glyphs are needed, never full images or recipes.
+            groups = await _read_json_body(request, max_bytes=65536)
+            if len(groups) > 32 or any(not _ASSET_KEY_RE.fullmatch(k) or not isinstance(v, str)
+                                       or len(v) > 1024 for k, v in groups.items()):
+                raise HTTPException(status_code=400, detail="字体预检参数无效")
+            if sum(map(len, groups.values())) > 2048:
+                raise HTTPException(status_code=400, detail="请分组检查字体")
+
+            def check_fonts() -> dict[str, Any]:
+                with self._glyph_lock:
+                    specs = self.store.font_map()
+                    missing: dict[str, list[str]] = {}
+                    unavailable = []
+                    for key, chars in groups.items():
+                        if key not in specs:
+                            unavailable.append(key)
+                        else:
+                            _, absent = font_supports_text_chars(*specs[key], chars)
+                            # Legacy faces can use a whole-layer fallback, unlike explicit display fonts.
+                            if absent and key not in DISPLAY_FONTS:
+                                if any(font_supports_text_chars(*spec, chars)[0] for spec in specs.values() if spec != specs[key]):
+                                    continue
+                            if absent:
+                                missing[key] = absent
+                    return {"missing": missing, "unavailable": unavailable}
+
+            return await run_in_threadpool(check_fonts)
+
+        @router.post("/preflight/header")
+        async def inspect_header(request: Request) -> dict[str, int]:
+            header = bytearray()
+            async for chunk in request.stream():
+                if len(header) + len(chunk) > 128 * 1024:
+                    raise HTTPException(status_code=413, detail="图片头过大")
+                header.extend(chunk)
+
+            def inspect() -> dict[str, int]:
+                try:
+                    formats = image_capabilities()["input_formats"]
+                    with Image.open(io.BytesIO(header), formats=formats) as image:
+                        width, height = image.size
+                        if image.getexif().get(274) in (5, 6, 7, 8):
+                            width, height = height, width
+                        return {"width": width, "height": height}
+                except (ValueError, OSError, Image.DecompressionBombError, SyntaxError):
+                    raise HTTPException(status_code=400, detail="无法读取图片尺寸，请转为 PNG 或 JPG") from None
+
+            return await run_in_threadpool(inspect)
+
         # -------------------- Fonts --------------------
         @router.get("/fonts")
         def list_fonts() -> JSONResponse:
@@ -826,13 +929,17 @@ class StudioJobs:
             )
 
         @router.get("/fonts/{font_id}/file")
+        @router.get("/fonts/{font_id}/sample")
         def get_font_file(font_id: str, request: Request) -> Response:
             record = self.store.get_font(font_id)
             resolved = self.store.resolve_font(font_id)
             if record is None or resolved is None:
                 raise HTTPException(status_code=404, detail="字体不存在")
-            font_path, _weight = resolved
+            font_path, weight = resolved
             etag = _file_etag(font_path)
+            sample = request.url.path.endswith("/sample")
+            if sample:
+                etag = f'"sample-v1-{weight}-{etag[1:-1]}"'
             headers = {
                 "ETag": etag,
                 "Cache-Control": "public, max-age=86400",
@@ -840,6 +947,12 @@ class StudioJobs:
             }
             if request.headers.get("if-none-match") == etag:
                 return Response(status_code=304, headers=headers)
+            if sample:
+                try:
+                    data = render_font_sample(str(font_path), weight, record["supports_cjk"], etag)
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(status_code=404, detail="字体样张不可用") from exc
+                return Response(data, media_type="image/png", headers=headers)
             return FileResponse(font_path, media_type=record["mime_type"], headers=headers)
 
         # -------------------- Public Logo Library --------------------
@@ -964,11 +1077,14 @@ class StudioJobs:
                 updated = await run_in_threadpool(
                     self.store.update_recipe,
                     recipe_id,
+                    expected_updated_at=payload.get("expected_updated_at"),
                     name=name,
                     description=description,
                     recipe=recipe_raw,
                     business_tag=business_tag,
                 )
+            except RecipeConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
             if updated is None:
@@ -1167,8 +1283,14 @@ class StudioJobs:
             file: Annotated[UploadFile, File(description="批次临时水印图片")],
             asset_key: Annotated[Optional[str], Form()] = None,
         ) -> dict[str, Any]:
-            batch_dir, state = self._owned_state(batch_id, request)
-            if state["status"] in _FINISHED_STATUSES or (batch_dir / "cancel.requested").exists():
+            batch_dir, state = await run_in_threadpool(self._owned_state, batch_id, request)
+            retry_asset = request.query_params.get("retry") == "1"
+            if retry_asset:
+                if state["status"] not in _FINISHED_STATUSES or not any(
+                    item["status"] in {"failed", "cancelled"} for item in state["items"].values()
+                ):
+                    raise HTTPException(status_code=409, detail="仅可为已结束批次的失败项补充素材")
+            elif state["status"] in _FINISHED_STATUSES or (batch_dir / "cancel.requested").exists():
                 raise HTTPException(status_code=409, detail="批次已结束或已取消")
             key = (asset_key or uuid.uuid4().hex[:12]).strip()
             if not _ASSET_KEY_RE.fullmatch(key):
@@ -1199,7 +1321,10 @@ class StudioJobs:
                 # Phase 1: pre-commit staging + atomic state.json persistence (rollback on any failure)
                 try:
                     latest = self._read_state(batch_dir)
-                    if latest["status"] in _FINISHED_STATUSES or (batch_dir / "cancel.requested").exists():
+                    if retry_asset:
+                        if latest["status"] not in _FINISHED_STATUSES or key in latest.get("uploaded_assets", {}):
+                            raise HTTPException(status_code=409, detail="重试素材必须使用未占用的新标识")
+                    elif latest["status"] in _FINISHED_STATUSES or (batch_dir / "cancel.requested").exists():
                         raise HTTPException(status_code=409, detail="批次已结束或已取消")
                     uploaded_assets = latest.setdefault("uploaded_assets", {})
                     asset_sizes = latest.setdefault("asset_sizes", {})
@@ -1252,7 +1377,7 @@ class StudioJobs:
             index: int,
             request: Request,
         ) -> dict[str, Any]:
-            batch_dir, state = self._owned_state(batch_id, request)
+            batch_dir, state = await run_in_threadpool(self._owned_state, batch_id, request)
             if not (1 <= index <= self.max_files) or index > int(state["expected_count"]):
                 raise HTTPException(status_code=404, detail="图片序号超出批次范围")
             if state["status"] in _FINISHED_STATUSES or state.get("upload_complete") or (batch_dir / "cancel.requested").exists():
@@ -1426,7 +1551,7 @@ class StudioJobs:
 
         @router.post("/batches/{batch_id}/start")
         async def start_batch(batch_id: str, request: Request) -> JSONResponse:
-            batch_dir, _ = self._owned_state(batch_id, request)
+            batch_dir, _ = await run_in_threadpool(self._owned_state, batch_id, request)
             need_runner = False
             with self.lock(batch_id):
                 state = self._read_state(batch_dir)
@@ -1452,60 +1577,78 @@ class StudioJobs:
             return JSONResponse(summary, headers={"Cache-Control": "private, no-store"})
 
         @router.get("/batches/{batch_id}")
-        def get_batch_status(batch_id: str, request: Request) -> JSONResponse:
-            _batch_dir, state = self._owned_state(batch_id, request)
-            return JSONResponse(
-                self._summarize_state(batch_id, state),
-                headers={"Cache-Control": "private, no-store"},
-            )
+        def get_batch_status(batch_id: str, request: Request, since: int | None = None,
+                             summary: bool = False, restore: bool = False) -> JSONResponse:
+            batch_dir, state = self._owned_state(batch_id, request)
+            result = self._summarize_state(batch_id, state, since=since, summary=summary)
+            if restore and not summary:
+                with self.lock(batch_id):
+                    result["saved_templates"] = self._saved_templates(batch_dir)
+            return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
-        @router.post("/batches/{batch_id}/items/{index}/retry")
-        async def retry_batch_item(
-            batch_id: str,
-            index: int,
-            request: Request,
-        ) -> dict[str, Any]:
-            payload = await _read_json_body(request, allow_empty=True)
-            new_override = None
-            if "override" in payload:
-                try:
-                    new_override = validate_override(payload["override"])
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from None
+        def queue_retries(batch_id: str, request: Request, payload: dict[str, Any], indices: list[int]) -> None:
+            if (not isinstance(indices, list) or not indices or len(indices) > self.max_files
+                    or any(type(i) is not int or i < 1 for i in indices) or len(set(indices)) != len(indices)):
+                raise HTTPException(status_code=400, detail="请指定有效的重试图片序号")
+            overrides = payload.get("overrides", {})
+            if not isinstance(overrides, dict) or not set(overrides).issubset({str(i) for i in indices}):
+                raise HTTPException(status_code=400, detail="单图微调序号无效")
+            try:
+                recipe = validate_recipe(payload["recipe"]) if "recipe" in payload else None
+                patches = {k: validate_override(v) for k, v in overrides.items()}
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc) or "重试设置无效") from None
 
             batch_dir, _ = self._owned_state(batch_id, request)
             with self.lock(batch_id):
                 state = self._read_state(batch_dir)
-                if state["status"] == "cancelling":
-                    raise HTTPException(status_code=409, detail="批次正在取消中，暂不能重试")
-                item = state["items"].get(str(index))
-                if item is None:
-                    raise HTTPException(status_code=404, detail="图片序号不存在")
-                if item["status"] not in {"failed", "cancelled"}:
-                    raise HTTPException(status_code=409, detail="仅失败或已取消的图片支持单张重试")
-                source_path = _safe_child_path(batch_dir / "inputs", item["input_file"])
-                if not source_path.is_file():
-                    raise HTTPException(status_code=410, detail="原图文件已清理，请重新上传")
-                if new_override is not None:
-                    item["override"] = new_override
-                    self._snapshot_batch_logos(
-                        batch_dir, state["recipe"], state.setdefault("logo_snapshots", {}), new_override
-                    )
+                if state["status"] == "cancelling" or (recipe and state["status"] not in _FINISHED_STATUSES):
+                    raise HTTPException(status_code=409, detail="请等待当前批次结束后再重试")
+                versions = state.setdefault("retry_recipes", {})
+                if recipe is not None:
+                    retry_key = uuid.uuid4().hex
+                    versions[retry_key] = recipe
+                for index in indices:
+                    key = str(index)
+                    item = state["items"].get(key)
+                    if not item:
+                        raise HTTPException(status_code=404, detail="图片序号不存在")
+                    if item["status"] not in {"failed", "cancelled"}:
+                        raise HTTPException(status_code=409, detail="仅失败或已取消的图片支持重试")
+                    if not _safe_child_path(batch_dir / "inputs", item["input_file"]).is_file():
+                        raise HTTPException(status_code=410, detail="原图文件已清理，请重新上传")
+                    if recipe is not None:
+                        item["retry_key"] = retry_key
+                    if key in patches:
+                        item["override"] = patches[key]
+                    if recipe is not None or key in patches:
+                        current = versions.get(item.get("retry_key"), state["recipe"])
+                        self._snapshot_batch_logos(batch_dir, current, state.setdefault("logo_snapshots", {}), item.get("override"))
+                    item.update(status="queued", error=None)
+                used = {it.get("retry_key") for it in state["items"].values()}
+                state["retry_recipes"] = {key: value for key, value in versions.items() if key in used}
                 (batch_dir / "cancel.requested").unlink(missing_ok=True)
-                item["status"] = "queued"
-                item["error"] = None
-                # Retrying after a terminal state (including mid-upload cancel) must finalize upload_complete
-                # so the runner transitions the batch cleanly to done/failed instead of stalling in uploading.
                 if state["status"] in _FINISHED_STATUSES or state.get("upload_complete"):
                     state["upload_complete"] = True
                     state["status"] = "processing"
                 else:
                     state["status"] = "uploading"
-                state["error"] = None
-                state["finished_at"] = None
-                state["updated_at"] = _utc_now()
+                state.update(error=None, finished_at=None, updated_at=_utc_now())
                 self._write_state(batch_dir, state)
 
+        @router.post("/batches/{batch_id}/retry")
+        async def retry_batch_items(batch_id: str, request: Request) -> dict[str, Any]:
+            payload = await _read_json_body(request)
+            await run_in_threadpool(queue_retries, batch_id, request, payload, payload.get("indices"))
+            self._schedule_runner(batch_id)
+            return {"batch_id": batch_id, "status": "queued"}
+
+        @router.post("/batches/{batch_id}/items/{index}/retry")
+        async def retry_batch_item(batch_id: str, index: int, request: Request) -> dict[str, Any]:
+            payload = await _read_json_body(request, allow_empty=True)
+            if "override" in payload:
+                payload["overrides"] = {str(index): payload["override"]}
+            await run_in_threadpool(queue_retries, batch_id, request, payload, [index])
             self._schedule_runner(batch_id)
             return {"batch_id": batch_id, "index": index, "status": "queued"}
 
@@ -1633,7 +1776,20 @@ class StudioJobs:
                 raise HTTPException(status_code=400, detail="模板名称前缀不能超过 60 个字符")
             clean_prefix = prefix.strip()
 
-            batch_dir, state = self._owned_state(batch_id, request)
+            batch_dir, state = await run_in_threadpool(self._owned_state, batch_id, request)
+            reuse = payload.get("reuse_saved") is True
+            with self._save_lock:
+                if batch_id in self._saving_batches:
+                    raise HTTPException(status_code=409, detail="该批次正在入库，请稍后再试")
+                self._saving_batches.add(batch_id)
+            try:
+                return await run_in_threadpool(save_selected, batch_id, batch_dir, state, selected_set, clean_prefix, reuse)
+            finally:
+                with self._save_lock:
+                    self._saving_batches.discard(batch_id)
+
+        def save_selected(batch_id: str, batch_dir: Path, state: dict[str, Any],
+                          selected_set: set[int] | None, clean_prefix: str, reuse: bool) -> dict[str, Any]:
             done_items = [
                 state["items"][k]
                 for k in sorted(state["items"], key=lambda x: int(x))
@@ -1647,7 +1803,12 @@ class StudioJobs:
             failed: list[dict[str, Any]] = []
             effective_prefix = clean_prefix or state.get("name_prefix", "").strip()
 
+            receipts = self._saved_templates(batch_dir) if reuse else {}
             for item in done_items:
+                index = int(item["index"])
+                if index in receipts:
+                    saved_records.append(receipts[index])
+                    continue
                 src = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
                 if src.parent != (batch_dir / "outputs").resolve() or not src.is_file():
                     failed.append({"index": int(item["index"]), "error": "成品文件不存在"})
@@ -1660,13 +1821,15 @@ class StudioJobs:
                 else:
                     template_name = base_stem[:80]
                 try:
-                    record = await run_in_threadpool(
-                        self.save_to_template_library,
-                        src,
-                        name=template_name,
-                        source="template_studio",
-                    )
+                    record = self.save_to_template_library(src, name=template_name, source="template_studio")
                     saved_records.append(record)
+                    if reuse:
+                        try:
+                            with self.lock(batch_id), (batch_dir / "templates.jsonl").open("a", encoding="utf-8") as stream:
+                                stream.write(json.dumps([index, record], ensure_ascii=False) + "\n")
+                        except OSError:
+                            # The shared library already accepted the file. Do not report it as failed.
+                            LOGGER.warning("模板已入库但无法写入批次回执：%s/%s", batch_id, index, exc_info=True)
                 except HTTPException:
                     # Propagate OSS configuration / availability errors (e.g. 503) directly.
                     if not saved_records:
