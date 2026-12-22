@@ -91,7 +91,8 @@ import {
   startStudioBatch,
   runStreamingStudioBatch,
   StudioApiError,
-  triggerStudioZipDownload,
+  downloadStudioZip,
+  qualityRisks,
   filterResults,
   exportableResults,
   type ResultFilter,
@@ -235,6 +236,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const [exportBusy, setExportBusy] = useState('')
   const [folderExportResult, setFolderExportResult] = useState<LocalFolderExportResult | null>(null)
   const [overwriteOpen, setOverwriteOpen] = useState(false)
+  const [riskAccepted, setRiskAccepted] = useState(false)
+  const [canvasWarning, setCanvasWarning] = useState('')
+  const [decodeFailed, setDecodeFailed] = useState(false)
   const [overwritten, setOverwritten] = useState(new Set<number>())
   const [writeProgress, setWriteProgress] = useState('')
   const writeAbort = useRef<AbortController | null>(null)
@@ -297,10 +301,6 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     queueRef.current = queue
   }, [queue])
 
-  useEffect(() => {
-    serverPreviewRef.current = serverPreview
-  }, [serverPreview])
-
   // Clean up object URLs & active abort controller on unmount
   useEffect(() => {
     return () => {
@@ -314,7 +314,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   }, [])
 
   useEffect(() => {
-    if (!overwriteOpen) return
+    if (!overwriteOpen) { setRiskAccepted(false); return }
     const dialog = confirmRef.current!
     dialog.showModal()
     return () => dialog.close()
@@ -453,10 +453,11 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   )
 
   useEffect(() => {
-    if (!selectedItem) {
-      setLoadedImage(null)
-      return
-    }
+    setLoadedImage(null)
+    setDecodeFailed(false)
+    setLayerBox(null)
+    setCanvasWarning('')
+    if (!selectedItem) return
     let cancelled = false
     void loadHtmlImage(selectedItem.url)
       .then((img) => {
@@ -465,7 +466,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       .catch(() => {
         if (!cancelled) {
           setLoadedImage(null)
-          setError(`无法预览图片「${selectedItem.name}」，请确认图片格式有效`)
+          setDecodeFailed(true)
         }
       })
     return () => {
@@ -478,11 +479,10 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     previewRequest.current?.abort()
     setPreviewBusy(false)
     setShowOriginal(false)
-    setServerPreview((prev) => {
-      if (prev) URL.revokeObjectURL(prev.url)
-      return null
-    })
-  }, [effectiveRecipe, selectedUid])
+    if (serverPreviewRef.current) URL.revokeObjectURL(serverPreviewRef.current.url)
+    serverPreviewRef.current = null
+    setServerPreview(null)
+  }, [effectiveRecipe, selectedUid, logos])
 
   useEffect(() => {
     if (!notice) return
@@ -506,7 +506,12 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       defaultFontId,
       showGuides,
       showOriginal,
+      maxRenderEdge: zoomPct === 100 || zoomPct === 150 ? 8192 : 1600,
     })
+    const clipped = result.hitBoxes.find(box => box.overflow)
+    setCanvasWarning(clipped
+      ? (clipped.kind === 'text' ? '文字' : '水印') + '可能超出画布，请调整大小或位置，使用成品预览检查边缘。'
+      : zoomPct !== 'fit' && result.renderScale < Math.min(1, zoomPct / 100) ? '大图编辑预览已缩小，可用成品预览核对原像素。' : '')
     setLayerBox(result.hitBoxes.find((box) => box.kind === selectedCanvasLayer?.kind && box.id === selectedCanvasLayer.id) ?? null)
     hitBoxesRef.current = result.hitBoxes
     placementRef.current = result.placement
@@ -521,6 +526,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     logoImagesTick,
     showGuides,
     showOriginal,
+    zoomPct,
     selectedCanvasLayer,
     serverPreview,
     batchViewOpen,
@@ -1138,6 +1144,12 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   // ---- Server Precision Preview Verification ----
   const handleServerPrecisionPreview = async () => {
     if (!selectedItem || previewBusy) return
+    if (serverPreviewRef.current) {
+      setShowOriginal(false)
+      setError('')
+      setServerPreview(serverPreviewRef.current)
+      return
+    }
     const controller = new AbortController()
     previewRequest.current = controller
     setPreviewBusy(true)
@@ -1154,10 +1166,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         URL.revokeObjectURL(result.url)
         return
       }
-      setServerPreview((prev) => {
-        if (prev) URL.revokeObjectURL(prev.url)
-        return result
-      })
+      serverPreviewRef.current = result
+      setServerPreview(result)
       setShowOriginal(false)
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '服务端精准校验失败')
@@ -1167,6 +1177,23 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   }
 
   // ---- Streaming Batch Execution & 3 Export Modes ----
+  const exportZip = async (batch: StudioBatchStatus, indices?: number[]) => {
+    if (writeAbort.current) return
+    const controller = new AbortController()
+    writeAbort.current = controller
+    setError('')
+    setExportBusy('zip')
+    try {
+      await downloadStudioZip(batch, indices, controller.signal)
+      setNotice('已请求浏览器下载 ZIP，可在下载列表查看进度。')
+    } catch (err) {
+      if (!controller.signal.aborted) setError((err instanceof Error ? err.message : '下载失败') + '。成品仍在，可直接重试下载。')
+    } finally {
+      writeAbort.current = null
+      setExportBusy('')
+    }
+  }
+
   const handleStartBatch = async () => {
     if (!queue.length || importLocked) return
     if (!preflight || preflight.error || !preflight.usable || (preflight.issues.length && !skipIssues)) return
@@ -1232,14 +1259,15 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       setBatchStatus(finished)
       setBatchRunning(false)
 
-      if (finished.failed || finished.cancelled) {
+      if (finished.failed || finished.cancelled || finished.status !== 'done' || finished.uploaded < finished.expected_count) {
         setError(`成功 ${finished.succeeded} / ${finished.total} 张，已暂停自动导出。可重试失败项或只导出成功项。`)
       } else if (finished.status === 'done' && finished.succeeded > 0) {
         if (reviewFirst) {
           setNotice('处理完成。点击缩略图查看成品，勾选图片可限定导出范围。')
+        } else if (exportIntent !== 'overwrite' && finished.items.some(item => qualityRisks(item).length)) {
+          setError('部分成品有画质或透明背景提示，已暂停自动导出。请查看「有提示」的图片，检查后选择导出范围。')
         } else if (exportIntent === 'zip') {
-          triggerStudioZipDownload(finished.batch_id)
-          setNotice(`已完成 ${finished.succeeded} 张处理，已触发 ZIP 下载`)
+          await exportZip(finished)
         } else if (exportIntent === 'folder') {
           await handleExportLocalFolder(finished, prePickedDir)
         } else {
@@ -1432,7 +1460,15 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       (overwriteJobs.some(({ item, source }) => originalFormat(source.file.name) !== item.format)
         ? '成品格式与原图不一致。请在“保存全部”中选择“覆盖原图”重新处理。' : '')
 
+  const riskyCount = overwriteJobs.filter(({ item }) => qualityRisks(item, true).length).length
+  const missing = useMemo(() => {
+    if (batchRunning || !batchStatus || !['done', 'cancelled', 'failed'].includes(batchStatus.status) ||
+        batchStatus.expected_count <= batchStatus.uploaded) return []
+    const uploaded = new Set(batchStatus.items.map(item => item.index))
+    return Array.from({ length: batchStatus.expected_count }, (_, i) => i + 1).filter(i => !uploaded.has(i))
+  }, [batchStatus, batchRunning])
   const confirmOverwrite = async () => {
+    if (riskyCount && !riskAccepted) return
     if (!batchStatus || writeAbort.current || overwriteProblem || !overwriteJobs.length) return
     const controller = new AbortController()
     writeAbort.current = controller
@@ -1516,8 +1552,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const { canvasW, canvasH } = resolveCanvasDimensions(
     loadedImage?.naturalWidth || 1280, loadedImage?.naturalHeight || 720, effectiveRecipe.resize_crop,
   )
-  const imageW = showOriginal && loadedImage ? loadedImage.naturalWidth : canvasW
-  const imageH = showOriginal && loadedImage ? loadedImage.naturalHeight : canvasH
+  const imageW = serverPreview?.width ?? (showOriginal && loadedImage ? loadedImage.naturalWidth : canvasW)
+  const imageH = serverPreview?.height ?? (showOriginal && loadedImage ? loadedImage.naturalHeight : canvasH)
   const zoom = zoomPct === 'fit' ? Math.min(areaSize.width / imageW, areaSize.height / imageH, 1) : zoomPct / 100
   const canvasStyle = { width: Math.max(1, Math.floor(imageW * zoom)), height: Math.max(1, Math.floor(imageH * zoom)) }
   const inspecting = activeTxt && selectedCanvasLayer?.kind === 'text' && activeTxt.id === selectedCanvasLayer.id && !batchViewOpen
@@ -1807,7 +1843,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                   editing={showCropFrame} toggle={() => {
                     chooseTool('resize_crop')
                     setCropEditing(!showCropFrame)
-                    if (serverPreview) { URL.revokeObjectURL(serverPreview.url); setServerPreview(null) }
+                    if (serverPreview) setServerPreview(null)
                   }} />
               )}
             </section>
@@ -2106,9 +2142,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                 <Grid2X2 size={15} /><span>参考线</span>
               </button>
               <button type="button" className={`studio-toggle-chip ${showOriginal ? 'is-active' : ''}`}
-                aria-label="对比原图" aria-pressed={showOriginal} disabled={!selectedItem}
+                aria-label="对比原图" aria-pressed={showOriginal} disabled={!loadedImage || batchViewOpen}
                 onClick={() => {
-                  if (serverPreview) URL.revokeObjectURL(serverPreview.url)
                   setServerPreview(null)
                   setShowOriginal((v) => !v)
                 }}>
@@ -2176,6 +2211,10 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                   />
                 </div>
 
+                {missing.length > 0 && <div className="studio-warning-box" role="alert">
+                  共 {batchStatus.expected_count} 张，已上传 {batchStatus.uploaded} 张，缺少 {missing.length} 张。
+                  第 {missing.slice(0, 6).join('、')}{missing.length > 6 ? ' 等' : ''} 张未上传，不在本次导出中，请返回编辑后重新提交。
+                </div>}
                 {!batchRunning && batchStatus.status === 'uploading' && (
                   <div className="studio-warning-box">
                     上传未结束。其他页面若仍在上传，请等待上传完成。提前结束后，缺少的图片需要另行导入。
@@ -2204,8 +2243,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                     <div className="studio-batch-exports">
                       <strong>{selection === null ? '将导出当前范围内' : '已勾选'} {exportTargets.length} 张</strong>
                       <button type="button" className="studio-btn studio-btn-primary" disabled={!!exportBusy || !exportIndices.length}
-                        onClick={() => triggerStudioZipDownload(batchStatus.batch_id, exportIndices)}>
-                        <FileArchive size={15}/>下载 ZIP 压缩包 ({exportTargets.length} 张)
+                        onClick={() => void exportZip(batchStatus, exportIndices)}>
+                        <FileArchive size={15}/>{exportBusy === 'zip' ? '正在打包…' : `下载 ZIP 压缩包 (${exportTargets.length} 张)`}
                       </button>
                       <button type="button" className="studio-btn" disabled={!!exportBusy || !!overwriteProblem || !pendingOriginals.length}
                         title={overwriteProblem || '保留原文件名，写入前再次确认'}
@@ -2321,7 +2360,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           {selectedItem && !batchViewOpen && (
             <div className="studio-view-controls">
               <span title={selectedItem.name}>{selectedItem.name}</span>
-              <span>{imageW} × {imageH} px</span>
+              <span>{serverPreview || loadedImage ? `${imageW} × ${imageH} px` : decodeFailed ? '待成品预览' : '读取中…'}</span>
               {showCropFrame ? <strong>拖动取景框调整位置，拖拽边角缩放</strong> : <div className="studio-stage-bar-group">
                 <button type="button" className="studio-icon" title="缩小" disabled={zoomPct === 50}
                   onClick={() => setZoomPct(zoomPct === 150 ? 100 : 50)}><ZoomOut size={16} /></button>
@@ -2354,7 +2393,6 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                 type="button"
                 className="studio-btn studio-btn-ghost"
                 onClick={() => {
-                  URL.revokeObjectURL(serverPreview.url)
                   setServerPreview(null)
                 }}
               >
@@ -2363,6 +2401,10 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             </div>
           )}
 
+          {!error && !batchViewOpen && !serverPreview && !showOriginal && !showCropFrame && selectedItem &&
+            (canvasWarning || decodeFailed) && <div className="studio-server-banner" role="status">
+              <span>{decodeFailed ? '浏览器无法直接显示这张图，请点「成品预览」查看实际效果。' : canvasWarning}</span>
+            </div>}
           {failedFont && !error && !serverPreview && (
             <div className="studio-error-banner" role="alert">
               <span>「{fontName(failedFont)}」预览字体加载失败</span>
@@ -2571,8 +2613,17 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           {overwriteJobs.map(({ item, source }) => <div key={item.index}>
             <span>{source.path || source.file.name}</span>
             <small>{formatBytes(item.original_bytes)} → {formatBytes(item.output_bytes ?? 0)}</small>
+            <small className="studio-original-info">
+              {item.original_width && item.original_height ? `${item.original_width} × ${item.original_height} → ` : ''}
+              {item.width} × {item.height} px · {qualityLabel(item.format, item.quality, item.has_alpha, item.subsampling)}
+            </small>
+            {qualityRisks(item, true).map(reason => <small className="studio-original-info studio-warning-inline" key={reason}>{reason}</small>)}
           </div>)}
         </div>
+        {!!riskyCount && !overwriteProblem && !exportBusy && <label className="studio-review-first studio-warning-box">
+          <input type="checkbox" checked={riskAccepted} onChange={event => setRiskAccepted(event.target.checked)} />
+          已检查 {riskyCount} 张有画质或尺寸风险的成品，仍要覆盖原图
+        </label>}
         {overwriteProblem ? <div className="studio-warning-box">{overwriteProblem}</div> :
           exportBusy ? <strong role="status">{writeProgress}</strong> :
             <small>{needsSourceFolder(overwriteJobs.map(job => job.source)) &&
@@ -2581,7 +2632,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           {exportBusy ? <button type="button" className="studio-btn" onClick={() => writeAbort.current?.abort()}>停止后续写入</button> : <>
             <button type="button" className="studio-btn" autoFocus onClick={() => setOverwriteOpen(false)}>取消</button>
             <button type="button" className="studio-btn studio-confirm-overwrite"
-              disabled={!!overwriteProblem || !overwriteJobs.length} onClick={() => void confirmOverwrite()}>确认覆盖原图</button>
+              disabled={!!overwriteProblem || !overwriteJobs.length || (!!riskyCount && !riskAccepted)} onClick={() => void confirmOverwrite()}>确认覆盖原图</button>
           </>}
         </div>
       </dialog>}

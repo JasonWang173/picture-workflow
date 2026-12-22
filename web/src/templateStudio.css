@@ -706,7 +706,8 @@
 .studio-overwrite-dialog::backdrop { background: #111e366b; }
 .studio-overwrite-dialog h3, .studio-overwrite-dialog p { margin: 0; }
 .studio-original-list { max-height: min(28vh, 220px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
-.studio-original-list div { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
+.studio-original-list div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; padding: 8px 10px; }
+.studio-original-info { flex-basis: 100%; line-height: 1.5; overflow-wrap: anywhere; }
 .studio-original-list div + div { border-top: 1px solid var(--line); }
 .studio-original-list span { overflow-wrap: anywhere; }
 .studio-original-list small { flex-shrink: 0; }

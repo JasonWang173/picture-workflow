@@ -74,6 +74,18 @@ export interface StudioBatchItemStatus {
   output_url: string | null
 }
 
+export function qualityRisks(item: StudioBatchItemStatus, overwrite = false): string[] {
+  const reasons = (item.warnings ?? []).filter(message => /裁切|失真|放大超过|透明区域已填充/.test(message))
+  if (item.format === 'jpeg' && item.quality != null && item.quality < 80 && !reasons.some(v => v.includes('失真'))) {
+    reasons.push('压缩较强，文字或细节可能模糊。')
+  }
+  if (overwrite && item.original_width && item.original_height && item.width && item.height &&
+      (item.width < item.original_width || item.height < item.original_height)) {
+    reasons.push('画面尺寸缩小，原有细节可能丢失。')
+  }
+  return reasons
+}
+
 export type ResultFilter = 'all' | 'unfinished' | 'over' | 'warnings'
 
 export function overTarget(item: StudioBatchItemStatus) {
@@ -550,6 +562,18 @@ export async function runStreamingStudioBatch(params: {
   params.onBatchCreated?.(batchId)
   params.onStatusUpdate?.(created)
 
+  const stopIncompleteBatch = async () => {
+    if (signal?.aborted) return // The UI owns an explicit user cancellation.
+    const stopped = await cancelStudioBatch(batchId).catch(() => undefined)
+    const snapshot = stopped && 'items' in stopped
+      ? stopped : await fetchStudioBatchStatus(batchId, signal).catch(() => undefined)
+    if (!snapshot || signal?.aborted) return
+    params.onStatusUpdate?.(snapshot)
+    if (snapshot.status === 'cancelling') {
+      await pollStudioBatchUntilFinished(batchId, st => params.onStatusUpdate?.(st), signal).catch(() => undefined)
+    }
+  }
+
   try {
     const needed = new Set<string>()
     for (const item of items) {
@@ -562,7 +586,7 @@ export async function runStreamingStudioBatch(params: {
       await uploadStudioBatchAsset(batchId, key, file, signal)
     }
   } catch (err) {
-    await cancelStudioBatch(batchId).catch(() => {})
+    await stopIncompleteBatch()
     throw err
   }
 
@@ -585,12 +609,20 @@ export async function runStreamingStudioBatch(params: {
         return
       } catch (err) {
         if (uploadAbort.signal.aborted || signal?.aborted) throw err
-        if (err instanceof StudioApiError && err.status === 429 && attempt < 2) {
-          const waitMs = Math.min(2500, Math.max(300, (err.retryAfterSec ?? 1) * 1000))
-          await sleep(waitMs, uploadAbort.signal)
-          continue
+        const status = err instanceof StudioApiError ? err.status : 0
+        const transient = [429, 502, 503, 504].includes(status) || err instanceof TypeError
+        if ((transient && status !== 429) || (attempt > 0 && status === 409)) {
+          // A proxy can lose the response after the server committed this file.
+          const live = await fetchStudioBatchStatus(batchId, uploadAbort.signal).catch(() => undefined)
+          const row = live?.items.find(item => item.index === idx + 1)
+          if (row && row.original_bytes === entry.file.size && row.original_name === entry.file.name) return
+          if (row || live?.upload_complete || uploadAbort.signal.aborted) throw err
         }
-        throw err
+        if (!transient || attempt >= 2) {
+          throw new Error(`第 ${idx + 1} 张「${entry.file.name}」上传失败。\n${err instanceof Error ? err.message : '请检查网络连接'}`)
+        }
+        const seconds = err instanceof StudioApiError ? err.retryAfterSec : undefined
+        await sleep(Math.min(3000, Math.max(300, seconds ? seconds * 1000 : 700 * 2 ** attempt)), uploadAbort.signal)
       }
     }
   }
@@ -612,6 +644,7 @@ export async function runStreamingStudioBatch(params: {
         lastPollAt = now
         try {
           const live = await fetchStudioBatchStatus(batchId, uploadAbort.signal, lastStatus)
+          if (uploadAbort.signal.aborted) return
           if (live.revision && lastStatus.revision && live.revision < lastStatus.revision) continue
           lastStatus = live
           params.onStatusUpdate?.(live)
@@ -630,16 +663,14 @@ export async function runStreamingStudioBatch(params: {
     await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()))
   } catch (err) {
     uploadAbort.abort()
-    if (!signal?.aborted) {
-      await cancelStudioBatch(batchId).catch(() => {})
-    }
+    await stopIncompleteBatch()
     throw err
   } finally {
     signal?.removeEventListener('abort', onExternalAbort)
   }
   if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
 
-  if (uploadAbort.signal.aborted) return fetchStudioBatchStatus(batchId, signal)
+  if (uploadAbort.signal.aborted) return pollStudioBatchUntilFinished(batchId, st => params.onStatusUpdate?.(st), signal)
   const started = await startStudioBatch(batchId, signal)
   params.onStatusUpdate?.(started)
   if (['done', 'failed', 'cancelled'].includes(started.status)) {
@@ -652,15 +683,50 @@ export async function runStreamingStudioBatch(params: {
 // ZIP and non-destructive writes to a user-selected directory
 // ---------------------------------------------------------------------------
 
-export function triggerStudioZipDownload(batchId: string, indices?: number[]): void {
-  if (indices && !indices.length) return
-  const query = indices && indices.length ? `?indices=${indices.join(',')}` : ''
+function zipUrl(batchId: string, indices?: number[]) {
+  const query = indices?.length ? `?indices=${indices.join(',')}` : ''
+  return `/api/studio/batches/${encodeURIComponent(batchId)}/download${query}`
+}
+
+function saveDownload(url: string, name: string) {
   const link = document.createElement('a')
-  link.href = `/api/studio/batches/${encodeURIComponent(batchId)}/download${query}`
-  link.download = `template-studio-${batchId.slice(0, 6)}.zip`
+  link.href = url
+  link.download = name
   document.body.appendChild(link)
   link.click()
   link.remove()
+}
+
+export function triggerStudioZipDownload(batchId: string, indices?: number[]): void {
+  if (indices && !indices.length) return
+  saveDownload(zipUrl(batchId, indices), `template-studio-${batchId.slice(0, 6)}.zip`)
+}
+
+export async function downloadStudioZip(batch: StudioBatchStatus, indices?: number[], signal?: AbortSignal) {
+  if (indices && !indices.length) return
+  const selected = indices && new Set(indices)
+  const bytes = batch.items.reduce((sum, item) =>
+    item.status === 'done' && (!selected || selected.has(item.index)) ? sum + (item.output_bytes || Infinity) : sum, 0)
+  const url = zipUrl(batch.batch_id, indices)
+  // Let the browser stream large archives directly to disk after validation.
+  const large = bytes > 32 * 1024 * 1024
+  const response = await fetch(large ? url + (url.includes('?') ? '&' : '?') + 'check=true' : url, { signal })
+  if (!response.ok) throw await parseError(response, '打包失败，请稍后重试')
+  if (large) {
+    if (response.status !== 204) throw new Error('下载校验失败，请刷新页面后重试')
+    triggerStudioZipDownload(batch.batch_id, indices)
+    return
+  }
+  if (!response.headers.get('Content-Type')?.includes('application/zip')) throw new Error('未能获取 ZIP，请刷新页面重试')
+  const name = response.headers.get('Content-Disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+  const blob = await response.blob()
+  if (!blob.size || signal?.aborted) throw new Error('下载中断，请重试')
+  const blobUrl = URL.createObjectURL(blob)
+  try {
+    saveDownload(blobUrl, name ? decodeURIComponent(name) : `template-studio-${batch.batch_id.slice(0, 6)}.zip`)
+  } finally {
+    globalThis.setTimeout(() => URL.revokeObjectURL(blobUrl), 30000)
+  }
 }
 
 export function canExportToLocalFolder(): boolean {

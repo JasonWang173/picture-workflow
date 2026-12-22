@@ -872,11 +872,25 @@ def _tile_stamp(canvas: Image.Image, stamp: Image.Image, layer: dict[str, Any]) 
             _composite_clipped(canvas, stamp, x, y)
 
 
+def _check_layer_bounds(
+    name: str, x: int, y: int, width: int, height: int,
+    canvas: Image.Image, warnings: list[str] | None,
+) -> None:
+    """Allow deliberate bleed, but never silently omit a single layer."""
+    if x >= canvas.width or y >= canvas.height or x + width <= 0 or y + height <= 0:
+        raise ValueError(f"{name}位于画布外，请调整位置或隐藏该图层")
+    if warnings is not None and (x < 0 or y < 0 or x + width > canvas.width or y + height > canvas.height):
+        message = f"{name}部分超出画布，边缘可能被裁切，请检查位置。"
+        if message not in warnings:
+            warnings.append(message)
+
+
 def _apply_watermarks(
     canvas: Image.Image,
     watermarks: list[dict[str, Any]],
     logo_paths: dict[str, str],
     temp_assets: dict[str, str],
+    warnings: list[str] | None = None,
 ) -> bool:
     enlarged = False
     cw, ch = canvas.size
@@ -915,6 +929,7 @@ def _apply_watermarks(
                 cw, ch, stamp.width, stamp.height,
                 wm["anchor"], float(wm["offset_x_pct"]), float(wm["offset_y_pct"]),
             )
+            _check_layer_bounds("图片水印", x, y, stamp.width, stamp.height, canvas, warnings)
             _composite_clipped(canvas, stamp, x, y)
         else:
             _tile_stamp(canvas, stamp, wm)
@@ -1153,6 +1168,7 @@ def _apply_texts(
     texts: list[dict[str, Any]],
     font_specs: dict[str, tuple[str, int]],
     fallback_font: tuple[str, int] | None,
+    warnings: list[str] | None = None,
 ) -> None:
     cw, ch = canvas.size
     short_edge = min(cw, ch)
@@ -1241,13 +1257,12 @@ def _apply_texts(
             layer_w_ss = box_w_ss + margin_l + margin_r
             layer_h_ss = box_h_ss + margin_t + margin_b
 
-        # Clamp pathological vertical overflow to canvas height + margin so RAM stays bounded.
-        max_layer_w = min(cw * ss + margin_l + margin_r, MAX_OUTPUT_EDGE * ss)
-        max_layer_h = min(ch * ss + margin_t + margin_b, MAX_OUTPUT_EDGE * ss)
-        layer_w_ss = max(1, min(layer_w_ss, max_layer_w))
-        layer_h_ss = max(1, min(layer_h_ss, max_layer_h))
-        box_w_ss = min(box_w_ss, max(1, layer_w_ss - margin_l - margin_r))
-        box_h_ss = min(box_h_ss, max(1, layer_h_ss - margin_t - margin_b))
+        # Original-size inputs can be wider than MAX_OUTPUT_EDGE. Bound the
+        # actual allocation by area, never cut through characters at that edge.
+        if box_w_ss > cw * ss or box_h_ss > ch * ss:
+            raise ValueError("文字排版超出画布，请减小字号、缩短文案或调整行距和最大宽度")
+        if layer_w_ss * layer_h_ss > MAX_TEXT_SS_PIXELS:
+            raise ValueError("文字图层面积过大，请减小字号或拆分成多个文字图层")
 
         composed_ss = Image.new("RGBA", (layer_w_ss, layer_h_ss), (0, 0, 0, 0))
 
@@ -1360,6 +1375,7 @@ def _apply_texts(
             cw, ch, bound_w, bound_h,
             layer["anchor"], float(layer["offset_x_pct"]), float(layer["offset_y_pct"]),
         )
+        _check_layer_bounds("文字", box_x, box_y, bound_w, bound_h, canvas, warnings)
         box_x += _round_px((bound_w - logical_w) / 2)
         box_y += _round_px((bound_h - logical_h) / 2)
         paste_x = box_x - _round_px(margin_l / ss)
@@ -1426,7 +1442,8 @@ def _encode_output(
         has_alpha = _has_transparency(canvas)
         export_img = canvas if has_alpha else canvas.convert("RGB")
         buf = io.BytesIO()
-        export_img.save(buf, format="PNG", optimize=True, compress_level=9)
+        # Lossless level 6 avoids the much higher CPU cost of PNG optimize.
+        export_img.save(buf, format="PNG", optimize=False, compress_level=6)
         data = buf.getvalue()
         target_bytes = int(comp["target_kb"]) * 1000
         target_kb_enforced = True
@@ -1561,14 +1578,16 @@ def render_studio_image(
         check_cancelled()
         # Stable ties preserve the v1 stacking order, including local additions.
         enlarged_logo = False
+        layer_warnings: list[str] = []
         layers = [(layer, kind) for kind in ("watermarks", "texts") for layer in effective[kind]]
         for layer, kind in sorted(layers, key=lambda entry: entry[0]["z_index"]):
             if kind == "watermarks":
-                enlarged_logo |= _apply_watermarks(canvas, [layer], logo_paths or {}, temp_assets or {})
+                enlarged_logo |= _apply_watermarks(canvas, [layer], logo_paths or {}, temp_assets or {}, layer_warnings)
             else:
-                _apply_texts(canvas, [layer], font_specs or {}, fallback_font)
+                _apply_texts(canvas, [layer], font_specs or {}, fallback_font, layer_warnings)
         check_cancelled()
         output_bytes, meta = _encode_output(canvas, effective, source_format, source_had_alpha)
+        meta["warnings"].extend(layer_warnings)
         if enlarged_logo:
             meta["warnings"].append("水印放大超过原尺寸的 120%，小字可能变软。建议使用更大的原始 Logo 或缩小水印。")
         if meta["format"] == "jpeg" and meta["quality"] < 80:

@@ -21,6 +21,56 @@ const fontMod = await load('studioFonts')
 const checks = await load('studioPreflight')
 const styles = await load('studioStyles')
 
+test('original pixel view stays bounded and overwrite distinguishes lossy changes from PNG hints', () => {
+  assert.equal(canvasMod.previewScale(3000, 2000, 8192), 1)
+  assert.ok(canvasMod.previewScale(6000, 4000, 8192) ** 2 * 24_000_000 <= 8_000_001)
+  const item = { format: 'png', width: 600, height: 400, original_width: 600, original_height: 400,
+    quality: null, warnings: ['PNG 为无损格式，已保留无损画质'] }
+  assert.deepEqual(requestMod.qualityRisks(item, true), [])
+  assert.equal(requestMod.qualityRisks({ ...item, width: 300 }, true).length, 1)
+  assert.equal(requestMod.qualityRisks({ ...item, format: 'jpeg', quality: 9 }).length, 1)
+  assert.equal(requestMod.qualityRisks({ ...item, warnings: ['文字部分超出画布，可能被裁切。'] }).length, 1)
+})
+
+test('a lost response is reconciled without overwriting an already processed image', async () => {
+  const original = globalThis.fetch
+  const started = { batch_id: 'test', status: 'uploading', items: [], expected_count: 1 }
+  const done = { ...started, status: 'done', items: [{ index: 1, original_name: 'x.png', original_bytes: 1, status: 'done' }] }
+  let puts = 0
+  globalThis.fetch = async (url, opts) => {
+    if (url.endsWith('/batches')) return Response.json(started)
+    if (opts?.method === 'PUT') {
+      puts++
+      return Response.json({ detail: 'proxy timeout' }, { status: 504 })
+    }
+    if (url.endsWith('/start')) return Response.json(done)
+    return Response.json({ ...done, status: 'uploading' })
+  }
+  try {
+    const result = await requestMod.runStreamingStudioBatch({
+      items: [{ file: new File(['a'], 'x.png') }], recipe: recipeMod.createDefaultRecipe(),
+    })
+    assert.equal(result.status, 'done')
+    assert.equal(puts, 1)
+  } finally { globalThis.fetch = original }
+})
+
+test('small ZIP failures are visible and large downloads preflight only the selection', async () => {
+  const original = globalThis.fetch
+  const urls = []
+  globalThis.fetch = async url => {
+    urls.push(url)
+    return Response.json({ detail: '磁盘空间不足' }, { status: 507 })
+  }
+  try {
+    const batch = { batch_id: 'test', items: [1, 40].map((size, i) =>
+      ({ index: i + 1, status: 'done', output_bytes: size * 1024 ** 2 })) }
+    for (const n of [1, 2]) await assert.rejects(requestMod.downloadStudioZip(batch, [n]), /磁盘空间不足/)
+    await requestMod.downloadStudioZip(batch, [])
+    assert.deepEqual(urls, ['/api/studio/batches/test/download?indices=1', '/api/studio/batches/test/download?indices=2&check=true'])
+  } finally { globalThis.fetch = original }
+})
+
 test('layer stack respects legacy order, local additions, undo and locked layers', () => {
   const recipe = recipeMod.normalizeRecipe({
     watermarks: [{ id: 'a' }, { id: 'b' }], texts: [{ id: 'normal' }, { id: 'locked', locked: true }],

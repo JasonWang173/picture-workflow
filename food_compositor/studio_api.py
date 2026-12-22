@@ -36,6 +36,7 @@ from .cancellation import CompositionCancelled, cancellation_scope
 from .execution import submit_composition, worker_count
 from .image_conversion import capabilities as image_capabilities
 from .storage_guard import StorageFull, ensure_space
+from .studio_progress import load_items, stage_items
 from .studio_engine import (
     DISPLAY_FONTS,
     MAX_STUDIO_INPUT_PIXELS,
@@ -267,6 +268,7 @@ class StudioJobs:
         self._glyph_lock = Lock()
         self._saving_batches: set[str] = set()
         self._save_lock = Lock()
+        self._zip_lock = Lock()
         self._locks = [Lock() for _ in range(64)]
         self._runner_lock = Lock()
         self._running: dict[str, str] = {}
@@ -317,7 +319,7 @@ class StudioJobs:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
-                return data
+                return load_items(batch_dir, data)
             except FileNotFoundError:
                 raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期") from None
             except (PermissionError, json.JSONDecodeError):
@@ -336,20 +338,25 @@ class StudioJobs:
                 item["_last_status"] = item.get("status")
         path = self._state_path(batch_dir)
         tmp = path.with_name(f"state.{uuid.uuid4().hex[:8]}.tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        for attempt in range(10):
+        with stage_items(batch_dir, state, state.get("status") in _FINISHED_STATUSES) as snapshot:
             try:
-                tmp.replace(path)
-                return
-            except OSError:
-                if attempt == 9:
-                    tmp.unlink(missing_ok=True)
-                    raise
-                time.sleep(0.02)
+                tmp.write_text(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                for attempt in range(10):
+                    try:
+                        tmp.replace(path)
+                        break
+                    except OSError:
+                        if attempt == 9:
+                            raise
+                        time.sleep(0.02)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
     def _owned_state(self, batch_id: str, request: Request) -> tuple[Path, dict[str, Any]]:
         batch_dir = self._batch_dir(batch_id)
-        state = self._read_state(batch_dir)
+        with self.lock(batch_id):
+            state = self._read_state(batch_dir)
         owner = state.get("owner")
         if not owner or owner != self.get_owner(request, None):
             raise HTTPException(status_code=404, detail="模板工坊批次不存在或已过期")
@@ -452,6 +459,8 @@ class StudioJobs:
                     candidate = _safe_child_path(uploads_dir, str(uploaded_assets[key]))
                     if candidate.is_file():
                         temp_assets[key] = str(candidate)
+        if not any(t.get("enabled", True) and t.get("content", "").strip() for t in effective.get("texts", [])):
+            return logo_paths, temp_assets, {}, None
         font_specs = self.store.font_map()
         fallback_font = self.store.default_font_spec()
         return logo_paths, temp_assets, font_specs, fallback_font
@@ -769,7 +778,7 @@ class StudioJobs:
                     completed, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
                     if completed:
                         record_completions([(futures.pop(fut), fut) for fut in completed])
-        except Exception:
+        except Exception as exc:
             LOGGER.exception("模板工坊批处理运行异常：%s", batch_id)
             with self._runner_lock:
                 if self._running.get(batch_id) == runner_token:
@@ -777,7 +786,10 @@ class StudioJobs:
                         try:
                             state = self._read_state(batch_dir)
                             state["status"] = "failed"
-                            state["error"] = "批处理发生内部错误，请重试"
+                            state["error"] = str(exc) if isinstance(exc, StorageFull) else "批处理发生内部错误，请重试"
+                            for row in state["items"].values():
+                                if row["status"] in {"queued", "processing"}:
+                                    row.update(status="failed", error=state["error"])
                             state["finished_at"] = _utc_now()
                             self._write_state(batch_dir, state)
                         except Exception:
@@ -1737,7 +1749,8 @@ class StudioJobs:
             request: Request,
             background_tasks: BackgroundTasks,
             indices: str | None = None,
-        ) -> FileResponse:
+            check: bool = False,
+        ) -> Response:
             batch_dir, state = self._owned_state(batch_id, request)
             selected_set: set[int] | None = None
             if indices is not None:
@@ -1764,12 +1777,23 @@ class StudioJobs:
             zip_filename = f"{folder_name}.zip"
             zip_path = self.tmp_root / f"download-{batch_id}-{uuid.uuid4().hex[:12]}.zip"
             used_names: set[str] = set()
+            if not self._zip_lock.acquire(blocking=False):
+                raise HTTPException(status_code=429, detail="正在打包其他成品，请稍后再试", headers={"Retry-After": "3"})
             try:
+                outputs = (batch_dir / "outputs").resolve()
+                required = 65536
+                sources = []
+                for item in done_items:
+                    src = (outputs / Path(item["output_file"]).name).resolve()
+                    if src.parent != outputs or not src.is_file():
+                        raise HTTPException(status_code=409, detail="部分成品已过期，请重新处理")
+                    required += src.stat().st_size + 4096
+                    sources.append(src)
+                ensure_space(self.tmp_root, required)
+                if check:
+                    return Response(status_code=204, headers={"Cache-Control": "private, no-store"})
                 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as archive:
-                    for item in done_items:
-                        src = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
-                        if src.parent != (batch_dir / "outputs").resolve() or not src.is_file():
-                            raise HTTPException(status_code=409, detail="部分成品已过期，请重新处理")
+                    for item, src in zip(done_items, sources):
                         member_name = item.get("output_name") or src.name
                         if member_name in used_names:
                             p = Path(member_name)
@@ -1795,6 +1819,8 @@ class StudioJobs:
             except BaseException:
                 zip_path.unlink(missing_ok=True)
                 raise
+            finally:
+                self._zip_lock.release()
 
         @router.post("/batches/{batch_id}/save-to-templates")
         async def save_batch_to_templates(batch_id: str, request: Request) -> dict[str, Any]:

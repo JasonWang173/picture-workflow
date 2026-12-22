@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw
 import server
 from food_compositor import core, execution, oss_rest
 from food_compositor.request_limits import RequestLimits
+from food_compositor.storage_guard import StorageFull
 from food_compositor.studio_api import StudioJobs
 from food_compositor.studio_engine import (
     MAX_STUDIO_INPUT_PIXELS,
@@ -239,6 +240,31 @@ class StudioStoreTest(unittest.TestCase):
 
 
 class StudioEngineTest(unittest.TestCase):
+    def test_original_size_keeps_last_glyph_beyond_4096_and_reports_clipped_layers(self):
+        fonts = {"cjk": (str(BUILTIN_FONTS_DIR / "NotoSansSC-VF.ttf"), 400)}
+        layer = dict(id="title", font_id="cjk", anchor="center", offset_x_pct=0, offset_y_pct=0,
+                     font_size_pct=30, max_width_pct=84, stroke_enabled=False, font_size_base="short_edge")
+        recipe = {"texts": [layer], "compression": {"enabled": False, "output_format": "png"}}
+        source = _encode_image(Image.new("RGBA", (6000, 1200)))
+        ends = []
+        for char in "甲乙":
+            layer["content"] = "新品上市" * 3 + char
+            data, meta = render_studio_image(source, recipe, font_specs=fonts)
+            self.assertTrue(meta["has_alpha"])
+            with Image.open(io.BytesIO(data)) as im:
+                ends.append(im.crop((4980, 0, 6000, 1200)).getchannel("A").tobytes())
+        self.assertNotEqual(*ends)
+        source = _encode_image(Image.new("RGBA", (640, 480)))
+        layer.update(content="新品", font_size_pct=11, offset_x_pct=48)
+        _, meta = render_studio_image(source, recipe, font_specs=fonts)
+        self.assertIn("裁切", "".join(meta["warnings"]))
+        layer["offset_x_pct"] = 94
+        with self.assertRaisesRegex(ValueError, "位于画布外"):
+            render_studio_image(source, recipe, font_specs=fonts)
+        layer.update(content="新品\n" * 8 + "甲", offset_x_pct=0)
+        with self.assertRaisesRegex(ValueError, "文字排版超出画布"):
+            render_studio_image(source, recipe, font_specs=fonts)
+
     def test_stack_order_across_layer_types_and_legacy_recipe(self):
         raw = _encode_image(Image.new("RGBA", (240, 240)))
         logo = _encode_image(Image.new("RGB", (240, 240), "blue"))
@@ -796,6 +822,37 @@ class StudioAPITest(unittest.TestCase):
         self.executor.shutdown(wait=True)
         self.tmpdir.cleanup()
 
+    def test_large_progress_atomic_swap_delta_and_restart(self):
+        jobs = self.studio_jobs
+        batch_id = "acde" * 4
+        directory = jobs.root / batch_id
+        directory.mkdir()
+        state = {"status": "uploading", "items": {
+            str(i): {"index": i, "status": "queued", "original_name": str(i), "original_bytes": 3}
+            for i in range(1, 50)
+        }}
+        jobs._write_state(directory, state)
+        first = jobs._read_state(directory)
+        pages = set(directory.glob("rows-*.json"))
+        self.assertEqual(len(pages), 4)
+        first["items"]["17"]["status"] = "processing"
+        with patch.object(Path, "replace", side_effect=OSError("busy")), patch("food_compositor.studio_api.time.sleep"):
+            with self.assertRaises(OSError):
+                jobs._write_state(directory, first)
+        self.assertEqual(set(directory.glob("rows-*.json")), pages)
+        second = jobs._read_state(directory)
+        self.assertEqual(second["items"]["17"]["status"], "queued")
+        second["items"]["17"]["status"] = "processing"
+        jobs._write_state(directory, second)
+        self.assertEqual(len(pages.intersection(directory.glob("rows-*.json"))), 3)
+        latest = jobs._read_state(directory)
+        self.assertEqual([int(i) for i, row in latest["items"].items() if row["_revision"] == 2], [17])
+        jobs.purge(interrupted=True)
+        final = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(final["items"]), 49)
+        self.assertTrue(all(row["status"] == "failed" for row in final["items"].values()))
+        self.assertFalse(list(directory.glob("rows-*.json")))
+
     def test_font_gallery_samples_are_small_distinct_and_cacheable(self):
         fonts = self.client.get("/api/studio/fonts").json()["fonts"]
         samples = set()
@@ -941,6 +998,13 @@ class StudioAPITest(unittest.TestCase):
         item = self._wait_batch_done(batch["batch_id"])["items"][0]
         self.assertTrue(item["has_alpha"])
         self.assertEqual(self.client.get(item["output_url"]).content, preview.content)
+        with server.studio_jobs._zip_lock:
+            self.assertEqual(self.client.get(url + "/download").status_code, 429)
+        with patch("food_compositor.studio_api.ensure_space", side_effect=StorageFull("full")) as check:
+            self.assertEqual(self.client.get(url + "/download?check=true").status_code, 507)
+            self.assertGreater(check.call_args.args[1], len(preview.content))
+        self.assertEqual(self.client.get(url + "/download?check=true").status_code, 204)
+        self.assertFalse(list(self.studio_jobs.tmp_root.glob("*.zip")))
         with zipfile.ZipFile(io.BytesIO(self.client.get(url + "/download").content)) as zf:
             self.assertEqual([Path(name).name for name in zf.namelist()], [item["output_name"]])
             self.assertEqual(zf.read(zf.namelist()[0]), preview.content)

@@ -34,6 +34,7 @@ export interface StudioFontInfo {
 }
 
 export interface CanvasHitBox {
+  overflow?: boolean
   locked?: boolean
   kind: 'watermark' | 'text'
   id: string
@@ -531,6 +532,7 @@ function drawWatermarkLayers(
       ctx.restore()
       hitBoxes.push({
         kind: 'watermark', locked: wm.locked,
+        overflow: x < 0 || y < 0 || x + bounds.width > canvasW || y + bounds.height > canvasH,
         id: wm.id,
         x: x + (bounds.width - targetW) / 2,
         y: y + (bounds.height - targetH) / 2,
@@ -726,8 +728,15 @@ function drawTextLayers(
     hitBoxes.push({
       kind: 'text', locked: layer.locked, id: layer.id, x: boxX, y: boxY, w: boxW, h: boxH,
       anchor: layer.anchor, rotation: layer.rotation,
+      overflow: blockW + 2 * padX > canvasW || blockH + 2 * padY > canvasH ||
+        position.x < 0 || position.y < 0 || position.x + bounds.width > canvasW || position.y + bounds.height > canvasH,
     })
   }
+}
+
+// Keep the editing surface bounded even when zoomed to actual pixels (32 MiB RGBA).
+export function previewScale(width: number, height: number, maxEdge: number) {
+  return Math.min(1, maxEdge / Math.max(width, height), Math.sqrt(8_000_000 / (width * height)))
 }
 
 function drawSafeGuides(
@@ -795,7 +804,7 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   const srcH = source.naturalHeight || 1
 
   if (showOriginal) {
-    const scale = Math.min(1, maxRenderEdge / Math.max(srcW, srcH))
+    const scale = previewScale(srcW, srcH, maxRenderEdge)
     const rw = Math.max(1, Math.round(srcW * scale))
     const rh = Math.max(1, Math.round(srcH * scale))
     if (canvas.width !== rw) canvas.width = rw
@@ -831,7 +840,7 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
 
   const placement = computeImagePlacement(srcW, srcH, recipe.resize_crop)
   const { canvasW, canvasH } = placement
-  const renderScale = Math.min(1, maxRenderEdge / Math.max(canvasW, canvasH))
+  const renderScale = previewScale(canvasW, canvasH, maxRenderEdge)
   const pixelW = Math.max(1, Math.round(canvasW * renderScale))
   const pixelH = Math.max(1, Math.round(canvasH * renderScale))
 
