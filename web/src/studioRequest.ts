@@ -1,9 +1,11 @@
 /**
  * Template Studio HTTP API client, streaming batch uploader/poller,
- * and 3-way export helpers (ZIP, File System Access folder, Shared Template Library).
+ * and batch downloads. Local originals are handled separately in studioFiles.
  */
 
 import { usedAssetKeys } from './studioPreflight'
+import { fetchStudioOutput, fileError, withStudioWriteLock, writeStudioFile } from './studioFiles'
+import { fingerprint } from './namingFiles'
 import type { StudioFontInfo } from './studioCanvas'
 import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe } from './studioRecipe'
 
@@ -96,15 +98,6 @@ export interface StudioBatchStatus {
   items: StudioBatchItemStatus[]
   status_url: string
   download_url: string
-  save_to_templates_url: string
-  saved_templates?: Record<string, SaveToTemplatesResponse['templates'][number]>
-}
-
-export interface SaveToTemplatesResponse {
-  saved_count: number
-  template_ids: string[]
-  templates: Array<{ id: string; name: string; url: string; thumb_url?: string; source?: string; created_at?: string; size?: number }>
-  failed: Array<{ index: number; error: string }>
 }
 
 export class StudioApiError extends Error {
@@ -446,6 +439,7 @@ export async function cancelStudioBatch(batchId: string): Promise<StudioBatchSta
 
 export interface StudioQueueUploadItem {
   file: File
+  trackOriginal?: boolean
   override?: ImageOverride
 }
 
@@ -586,6 +580,8 @@ export async function runStreamingStudioBatch(params: {
       nextCursor += 1
       if (idx >= items.length) return
       const entry = items[idx]
+      // Cache a bounded, in-memory identity of the uploaded bytes for a later overwrite.
+      if (entry.trackOriginal) await fingerprint(entry.file)
       await uploadWithTransientRetry(idx, entry)
       uploadedCount += 1
       params.onUploadProgress?.(uploadedCount, items.length)
@@ -631,7 +627,7 @@ export async function runStreamingStudioBatch(params: {
 }
 
 // ---------------------------------------------------------------------------
-// 3 Export Modes: ZIP, Local Subfolder (File System Access), Shared Templates
+// ZIP and non-destructive writes to a user-selected directory
 // ---------------------------------------------------------------------------
 
 export function triggerStudioZipDownload(batchId: string, indices?: number[]): void {
@@ -662,80 +658,14 @@ export async function pickLocalExportDirectory(): Promise<FileSystemDirectoryHan
   return browser.showDirectoryPicker({ mode: 'readwrite' })
 }
 
-export function formatExportSubfolderName(nowMs = Date.now(), suffix?: string): string {
-  const bj = new Date(nowMs + 8 * 3600_000)
-  const iso = bj.toISOString()
-  const day = iso.slice(0, 10).replace(/-/g, '')
-  const time = iso.slice(11, 19).replace(/:/g, '')
-  const cleanSuffix = suffix ? suffix.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8) : ''
-  return cleanSuffix ? `模板工坊导出_${day}_${time}_${cleanSuffix}` : `模板工坊导出_${day}_${time}`
-}
-
-const inFlightExportSubfolders = new WeakMap<FileSystemDirectoryHandle, Set<string>>()
-
-function reserveSubfolderCandidate(parent: FileSystemDirectoryHandle, candidate: string): boolean {
-  let set = inFlightExportSubfolders.get(parent)
-  if (!set) {
-    set = new Set<string>()
-    inFlightExportSubfolders.set(parent, set)
-  }
-  if (set.has(candidate)) return false
-  set.add(candidate)
-  return true
-}
-
-function releaseSubfolderCandidate(parent: FileSystemDirectoryHandle, candidate: string): void {
-  inFlightExportSubfolders.get(parent)?.delete(candidate)
-}
-
-function randomShortToken(len = 4): string {
-  const chars = '0123456789abcdefghijklmnopqrstuvwxyz'
-  let out = ''
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    const buf = new Uint8Array(len)
-    crypto.getRandomValues(buf)
-    for (let i = 0; i < len; i += 1) out += chars[buf[i] % chars.length]
-    return out
-  }
-  for (let i = 0; i < len; i += 1) out += chars[Math.floor(Math.random() * chars.length)]
-  return out
-}
-
-async function createUniqueSubfolder(
-  parent: FileSystemDirectoryHandle,
-  baseName: string,
-): Promise<FileSystemDirectoryHandle> {
-  // Always include a 4-char random unique token on the very first attempt so even
-  // cross-tab or multi-handle exports in the exact same second never collide.
-  for (let n = 1; ; n += 1) {
-    const token = randomShortToken(4)
-    const candidate = n === 1 ? `${baseName}_${token}` : `${baseName}_${token}_${n}`
-    if (!reserveSubfolderCandidate(parent, candidate)) {
-      continue
-    }
-    try {
-      await parent.getDirectoryHandle(candidate)
-      // Already exists on disk; release reservation and generate a fresh unique name.
-      releaseSubfolderCandidate(parent, candidate)
-    } catch (error) {
-      if (error instanceof Error && error.name === 'NotFoundError') {
-        try {
-          return await parent.getDirectoryHandle(candidate, { create: true })
-        } finally {
-          releaseSubfolderCandidate(parent, candidate)
-        }
-      }
-      releaseSubfolderCandidate(parent, candidate)
-      if (!(error instanceof Error && error.name === 'TypeMismatchError')) throw error
-    }
-  }
-}
-
 async function resolveNonOverwritingFileHandle(
   folder: FileSystemDirectoryHandle,
   desiredName: string,
   usedNames: Set<string>,
 ): Promise<{ filename: string; handle: FileSystemFileHandle }> {
+  if (!desiredName || /[\\/\x00-\x1f]/.test(desiredName) || desiredName === '.' || desiredName === '..') {
+    throw new Error('成品文件名无效')
+  }
   const dot = desiredName.lastIndexOf('.')
   const stem = dot > 0 ? desiredName.slice(0, dot) : desiredName
   const ext = dot > 0 ? desiredName.slice(dot) : ''
@@ -759,6 +689,7 @@ async function resolveNonOverwritingFileHandle(
     }
     usedNames.add(candidate)
     const handle = await folder.getFileHandle(candidate, { create: true })
+    if ((await handle.getFile()).size !== 0) continue
     return { filename: candidate, handle }
   }
 }
@@ -785,13 +716,11 @@ export async function exportStudioBatchToLocalFolder(
   )
   if (!targets.length) throw new Error('没有可导出的已完成图片')
 
-  const parentDir = options?.parentDir
+  const folder = options?.parentDir
     ? options.parentDir
     : options?.pickDirectory
       ? await options.pickDirectory()
       : await pickLocalExportDirectory()
-  const folder = await createUniqueSubfolder(parentDir, formatExportSubfolderName())
-
   const usedNames = new Set<string>()
   const failed: Array<{ index: number; name: string; reason: string }> = []
   let succeeded = 0
@@ -803,48 +732,40 @@ export async function exportStudioBatchToLocalFolder(
     let finalName = desiredName
 
     try {
-      const resp = await fetch(item.output_url!, { signal: options?.signal })
-      if (!resp.ok) throw new Error(`拉取成品失败（HTTP ${resp.status}）`)
-      const blob = await resp.blob()
-      const resolved = await resolveNonOverwritingFileHandle(folder, desiredName, usedNames)
-      finalName = resolved.filename
-      const writable = await resolved.handle.createWritable()
-      try {
-        await writable.write(blob)
-        await writable.close()
-      } catch (writeErr) {
-        await writable.abort().catch(() => {})
-        throw writeErr
-      }
+      const blob = await fetchStudioOutput(batch.batch_id, item, options?.signal)
+      await withStudioWriteLock(async () => {
+        options?.signal?.throwIfAborted()
+        const resolved = await resolveNonOverwritingFileHandle(folder, desiredName, usedNames)
+        finalName = resolved.filename
+        const empty = async () => {
+          if ((await resolved.handle.getFile()).size !== 0) throw new Error('目标文件已被占用')
+        }
+        try {
+          await writeStudioFile(resolved.handle, blob, options?.signal, empty)
+        } catch (err) {
+          // Remove only our failed, still-empty placeholder. Preserve any subsequent change.
+          try {
+            const current = await folder.getFileHandle(finalName)
+            if (await current.isSameEntry(resolved.handle) && !(await current.getFile()).size) {
+              await folder.removeEntry(finalName)
+            }
+          } catch { /* Directory access may have been revoked. */ }
+          throw err
+        }
+      })
       succeeded += 1
     } catch (err) {
       if (options?.signal?.aborted) throw err
       failed.push({
         index: item.index,
         name: finalName,
-        reason: err instanceof Error ? err.message : '写入失败',
+        reason: fileError(err),
       })
     }
     options?.onProgress?.(i + 1, targets.length)
   }
 
   return { folderName: folder.name, succeeded, failed }
-}
-
-export async function saveStudioBatchToTemplates(
-  batchId: string,
-  options?: { indices?: number[]; namePrefix?: string },
-): Promise<SaveToTemplatesResponse> {
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/save-to-templates`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      reuse_saved: true,
-      ...(options?.indices ? { indices: options.indices } : {}),
-      ...(options?.namePrefix ? { name_prefix: options.namePrefix } : {}),
-    }),
-  })
-  return readJson(response, '存入共享模板库失败')
 }
 
 /** Mirror _build_output_filename. The server determines actual transparency after decode. */

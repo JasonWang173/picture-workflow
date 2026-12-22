@@ -1427,38 +1427,7 @@ function App() {
         <NamingTool open={namingOpen} onClose={() => setNamingOpen(false)} />
       </Suspense>}
       {studioOpen && <Suspense fallback={null}>
-        <TemplateStudio
-          onClose={closeStudio}
-          onSavedToTemplates={async (savedTemplates, { jumpToCompose }) => {
-            const refreshed = await loadTemplates(true)
-            if (jumpToCompose && savedTemplates.length > 0) {
-              const picked = await pickFromLibrary(savedTemplates)
-              if (!picked) {
-                return {
-                  ok: false,
-                  warning: '已存入共享模板库，但自动载入到海报合成队列失败，请返回后手动刷新并选择模板',
-                }
-              }
-              closeStudio()
-              if (!refreshed) {
-                flashNotice(`已带入 ${savedTemplates.length} 个模板，但刷新模板库列表失败，请手动刷新`)
-                return {
-                  ok: true,
-                  warning: '已存入并带入队列，但刷新模板库列表失败，请手动刷新',
-                }
-              }
-              flashNotice(`已从模板工坊带入 ${savedTemplates.length} 个模板，可直接合成海报`)
-              return { ok: true }
-            }
-            if (!refreshed) {
-              return {
-                ok: false,
-                warning: '已存入共享模板库，但刷新模板库列表失败，请手动刷新',
-              }
-            }
-            return { ok: true }
-          }}
-        />
+        <TemplateStudio onClose={closeStudio} />
       </Suspense>}
       {converterOpen && <PhotoConverter onClose={() => setConverterOpen(false)} />}
       {archiveOpen && <CompositionArchive onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}

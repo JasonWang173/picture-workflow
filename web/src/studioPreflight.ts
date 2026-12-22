@@ -28,6 +28,7 @@ const formats: Record<string, string> = {
   jfif: 'JPEG', jpe: 'JPEG', jp2: 'JPEG2000', j2k: 'JPEG2000', ico: 'ICO', dib: 'DIB',
   dds: 'DDS', pcx: 'PCX', ppm: 'PPM', psd: 'PSD', tga: 'TGA',
 }
+export const supportedStudioExtensions = Object.keys(formats).map(ext => '.' + ext)
 export function importIssue(file: File, limits?: StudioLimits) {
   const extension = (file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() : file.type?.split('/')[1]) || ''
   const format = Object.prototype.hasOwnProperty.call(formats, extension) ? formats[extension] : undefined
@@ -144,6 +145,7 @@ async function checkGlyphs(groups: Map<string, Set<string>>, signal: AbortSignal
 export async function preflightBatch(
   queue: QueueSource[], state: StudioEditState, limits: StudioLimits, temp: Map<string, File>,
   logos: Set<string>, signal: AbortSignal, progress: (done: number) => void, defaultFontId = '',
+  checkOriginal?: (sources: QueueSource[]) => string,
 ): Promise<PreflightResult> {
   const problems = new Map<string, string>()
   const groups = new Map<string, Set<string>>()
@@ -171,6 +173,14 @@ export async function preflightBatch(
       const source = queue[cursor++]
       const recipe = recipeFor(source.uid)
       let reason = importIssue(source.file, limits)
+      if (checkOriginal) {
+        reason ||= checkOriginal([source])
+        const rc = recipe.resize_crop
+        if (rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' &&
+            rc.background_color === 'transparent' && !/\.png$/i.test(source.name)) {
+          reason ||= '透明补边会转成 PNG，无法覆盖 JPG。请调整背景或另存。'
+        }
+      }
       for (const layer of labels(recipe)) {
         const fontId = layer.font_id || defaultFontId
         if (unavailable.has(fontId)) reason ||= '字体不可用，请更换字体'

@@ -615,13 +615,18 @@
 }
 .studio-modal { width: min(490px, 100%); gap: 16px; }
 .studio-modal h3 { margin: 0; font-size: 16px; }
+.studio-export-modal { width: min(550px, 100%); gap: 12px; padding-bottom: 0; }
+.studio-export-modal > * { flex: none; }
+.studio-export-modal .studio-modal-actions {
+  position: sticky; bottom: 0; padding: 12px 0 16px; background: white; border-top: 1px solid var(--line);
+}
 .studio-summary-box { background: var(--surface); border-radius: 8px; padding: 12px; gap: 6px; font-size: 12px; }
 .studio-summary-box span { color: var(--muted); }
 .studio-summary-box strong { text-align: right; overflow-wrap: anywhere; }
 .studio-export-choices { display: grid; gap: 6px; }
 .studio-shell .studio-export-choice {
   display: flex;
-  justify-content: space-between;
+  gap: 12px;
   align-items: center;
   text-align: left;
   border: 1px solid var(--line);
@@ -629,7 +634,25 @@
   border-radius: 8px;
 }
 .studio-shell .studio-export-choice.is-active { border-color: var(--accent); color: var(--accent); background: var(--soft); }
-.studio-export-choice small { display: block; margin-top: 2px; }
+.studio-export-choice span { flex: 1; }
+.studio-export-choice i { width: 16px; height: 16px; box-sizing: border-box; border: 1px solid #bbc3d3; border-radius: 50%; background: white; }
+.studio-export-choice.is-active i { border: 5px solid var(--accent); }
+.studio-export-choice small { display: block; margin-top: 2px; white-space: normal; }
+.studio-overwrite-dialog {
+  width: min(480px, calc(100% - 32px)); max-height: calc(100% - 48px); overflow: auto;
+  border: 1px solid var(--line); border-radius: 14px; padding: 22px;
+  color: var(--ink); background: white; box-shadow: 0 12px 35px #14244825;
+}
+.studio-overwrite-dialog[open] { display: grid; gap: 14px; }
+.studio-overwrite-dialog::backdrop { background: #111e366b; }
+.studio-overwrite-dialog h3, .studio-overwrite-dialog p { margin: 0; }
+.studio-original-list { max-height: min(28vh, 220px); overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.studio-original-list div { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; }
+.studio-original-list div + div { border-top: 1px solid var(--line); }
+.studio-original-list span { overflow-wrap: anywhere; }
+.studio-original-list small { flex-shrink: 0; }
+.studio-shell .studio-btn.studio-confirm-overwrite { color: white; background: #ba3139; border-color: #ba3139; }
+.studio-shell .studio-btn.studio-confirm-overwrite:hover:not(:disabled) { color: white; background: #98292f; }
 .studio-modal-actions { justify-content: flex-end; }
 
 /* Image queue */

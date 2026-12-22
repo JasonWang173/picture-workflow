@@ -1,8 +1,12 @@
 import {
-  ArrowLeft, BookmarkPlus, ChevronDown, Crop, Download, Eye, EyeOff, FileOutput, FolderOpen,
+  ArrowLeft, BookmarkPlus, ChevronDown, Crop, Download, Eye, EyeOff, FileArchive, FileOutput, FolderOpen, Replace,
   Grid2X2, History, ImagePlus, Images, Layers3, LayoutGrid, Minimize2, PanelLeft, Redo2, RotateCw,
   ScanLine, SplitSquareHorizontal, Stamp, Trash2, Type, Undo2, ZoomIn, ZoomOut,
 } from 'lucide-react'
+import {
+  droppedStudioInputs, fileError, needsSourceFolder, originalFormat, overwriteIssue, overwriteStudioOriginals,
+  pickStudioInputs, type OriginalJob, type StudioInput,
+} from './studioFiles'
 import { StudioRecent } from './StudioRecent'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
@@ -81,13 +85,11 @@ import {
   uploadStudioBatchAsset,
   startStudioBatch,
   runStreamingStudioBatch,
-  saveStudioBatchToTemplates,
   StudioApiError,
   triggerStudioZipDownload,
   updateStudioRecipe,
   uploadStudioLogo,
   type LocalFolderExportResult,
-  type SaveToTemplatesResponse,
   type StudioBatchStatus,
   type StudioLogoRecord,
   type StudioPreviewResult,
@@ -100,21 +102,16 @@ const tools = [
 ] as const
 type CategoryTab = typeof tools[number][0]
 type TextHandle = 'nw' | 'ne' | 'sw' | 'se' | 'rotate'
-type ExportIntent = 'zip' | 'folder' | 'templates_and_compose' | 'batch_only'
+type ExportIntent = 'zip' | 'overwrite' | 'folder'
 
-interface StudioQueueImage {
+interface StudioQueueImage extends StudioInput {
   uid: string
-  file: File
   url: string
   name: string
 }
 
 export interface TemplateStudioProps {
   onClose: () => void
-  onSavedToTemplates?: (
-    templates: SaveToTemplatesResponse['templates'],
-    options: { jumpToCompose: boolean },
-  ) => Promise<{ ok?: boolean; warning?: string } | void> | { ok?: boolean; warning?: string } | void
 }
 
 const QUICK_TARGET_KBS = [150, 200, 300, 500]
@@ -129,7 +126,7 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
-export default function TemplateStudio({ onClose, onSavedToTemplates }: TemplateStudioProps) {
+export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   // ---- Catalogs from backend ----
   const [fonts, setFonts] = useState<StudioFontInfo[]>([])
   const [defaultFontId, setDefaultFontId] = useState('')
@@ -224,8 +221,18 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
   const [batchViewOpen, setBatchViewOpen] = useState(false)
   const [exportBusy, setExportBusy] = useState('')
   const [folderExportResult, setFolderExportResult] = useState<LocalFolderExportResult | null>(null)
-  const [templatePrefixInput, setTemplatePrefixInput] = useState('')
-  const [savedTemplatesInfo, setSavedTemplatesInfo] = useState<(SaveToTemplatesResponse & { indices: number[] }) | null>(null)
+  const [overwriteOpen, setOverwriteOpen] = useState(false)
+  const [overwritten, setOverwritten] = useState(new Set<number>())
+  const [writeProgress, setWriteProgress] = useState('')
+  const writeAbort = useRef<AbortController | null>(null)
+  const confirmRef = useRef<HTMLDialogElement>(null)
+  const [importBusy, setImportBusy] = useState(false)
+  const overwriteMode = saveAllOpen && exportIntent === 'overwrite'
+  const saveState = useMemo<StudioEditState>(() => overwriteMode ? {
+    ...editState, recipe: {
+      ...baseRecipe, compression: { ...baseRecipe.compression, output_format: 'original' },
+    },
+  } : editState, [overwriteMode, editState, baseRecipe])
   const batchAbortRef = useRef<AbortController | null>(null)
   const batchIdRef = useRef<string | null>(null)
   const batchLaunchItemsRef = useRef(new Map<number, string>())
@@ -286,11 +293,26 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     return () => {
       previewRequest.current?.abort()
       batchAbortRef.current?.abort()
+      writeAbort.current?.abort()
       queueRef.current.forEach((item) => URL.revokeObjectURL(item.url))
       for (const url of tempWatermarkUrlsRef.current.values()) URL.revokeObjectURL(url)
       if (serverPreviewRef.current) URL.revokeObjectURL(serverPreviewRef.current.url)
     }
   }, [])
+
+  useEffect(() => {
+    if (!overwriteOpen) return
+    const dialog = confirmRef.current!
+    dialog.showModal()
+    return () => dialog.close()
+  }, [overwriteOpen])
+
+  useEffect(() => {
+    if (!exportBusy) return
+    const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true }
+    window.addEventListener('beforeunload', guard)
+    return () => window.removeEventListener('beforeunload', guard)
+  }, [exportBusy])
 
   // Keep temporary images alive for undo/redo, but not indefinitely after history eviction.
   useEffect(() => {
@@ -332,14 +354,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       setPreflight({ issues: [], usable: 0, error: '无法读取服务器限制，请重新检查' })
       return
     }
-    void preflightBatch(queue, editState, limits, tempWatermarksRef.current, new Set(logos.map(l => l.id)),
-      controller.signal, n => { if (!controller.signal.aborted) setChecked(n) }, defaultFontId)
+    void preflightBatch(queue, saveState, limits, tempWatermarksRef.current, new Set(logos.map(l => l.id)),
+      controller.signal, n => { if (!controller.signal.aborted) setChecked(n) }, defaultFontId, overwriteMode ? overwriteIssue : undefined)
       .then(result => { if (!controller.signal.aborted) setPreflight(result) })
       .catch(err => {
         if (!controller.signal.aborted) setPreflight({ issues: [], usable: 0, error: err.message || '预检失败' })
       })
     return () => controller.abort()
-  }, [saveAllOpen, queue, editState, limits, logos, checkAttempt, defaultFontId])
+  }, [saveAllOpen, queue, saveState, limits, logos, checkAttempt, defaultFontId, overwriteMode])
 
   // ---- Initial backend data fetch (fonts, logos, recipes) ----
   useEffect(() => {
@@ -597,6 +619,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
 
+      if (overwriteOpen) return
       if (saveAllOpen || saveRecipeOpen || recentOpen) {
         if (event.key === 'Escape' && !event.isComposing) setRecentOpen(false)
         if (event.key === 'Escape' && !event.isComposing) {
@@ -629,47 +652,63 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen])
+  }, [queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen, overwriteOpen])
 
   // ---- Import / Queue management ----
-  const appendFiles = useCallback((files: File[]) => {
-    const valid = files.filter(file => !importIssue(file, limits))
+  const appendFiles = (files: StudioInput[]) => {
+    const valid = files.filter(({ file }) => !importIssue(file, limits))
     const skipped = files.length - valid.length
     if (!valid.length) {
-      setError(files.length ? files[0].name + ' · ' + importIssue(files[0], limits) : '未找到图片文件')
+      setError(files.length ? files[0].file.name + ' · ' + importIssue(files[0].file, limits) : '未找到图片文件')
       return
     }
-    if (limits && valid.length + queue.length > limits.max_files) {
-      setError(`每批最多 ${limits.max_files} 张，已有 ${queue.length} 张，请分批导入`)
+    if (limits && valid.length + queueRef.current.length > limits.max_files) {
+      setError(`每批最多 ${limits.max_files} 张，已有 ${queueRef.current.length} 张，请分批导入`)
       return
     }
-    const additions: StudioQueueImage[] = valid.map((file) => ({
+    const additions: StudioQueueImage[] = valid.map(input => ({
+      ...input,
       uid: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-      file,
-      url: URL.createObjectURL(file),
-      name: file.name,
+      url: URL.createObjectURL(input.file),
+      name: input.file.name,
     }))
-    setQueue((prev) => {
-      const next = [...prev, ...additions]
-      return next
-    })
-    setSelectedUid((prev) => prev || additions[0].uid)
+    setQueue(prev => [...prev, ...additions])
+    setSelectedUid(prev => prev || additions[0].uid)
     setBatchViewOpen(false)
     setError('')
     setNotice(skipped ? `已导入 ${valid.length} 张，跳过 ${skipped} 个不支持或过大的文件` : '')
-  }, [queue.length, limits])
+  }
 
   const handleFileInput = (event: ChangeEvent<HTMLInputElement>) => {
-    const list = Array.from(event.target.files || [])
-    if (list.length) appendFiles(list)
+    const files = Array.from(event.target.files || [])
+    if (files.length) appendFiles(files.map(file => ({ file })))
     event.target.value = ''
+  }
+
+  const importLocked = importBusy || batchRunning || !!exportBusy
+  const importImages = async (folder: boolean, drop?: DataTransfer) => {
+    if (importLocked) return
+    const remaining = (limits?.max_files ?? 1000) - queue.length
+    setImportBusy(true)
+    try {
+      const items = drop ? await droppedStudioInputs(drop, remaining, limits)
+        : await pickStudioInputs(folder, remaining, limits)
+      if (items) appendFiles(items)
+      else (folder ? folderInputRef : fileInputRef).current?.click()
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return
+      if (!drop && err instanceof Error && err.name === 'SecurityError') {
+        (folder ? folderInputRef : fileInputRef).current?.click()
+      } else setError(fileError(err))
+    } finally {
+      setImportBusy(false)
+    }
   }
 
   const handleDropFiles = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()
     setStageDragging(false)
-    const files = Array.from(event.dataTransfer.files || [])
-    if (files.length) appendFiles(files)
+    void importImages(false, event.dataTransfer)
   }
 
   const removeQueueItem = (uid: string) => {
@@ -1103,7 +1142,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
 
   // ---- Streaming Batch Execution & 3 Export Modes ----
   const handleStartBatch = async () => {
-    if (!queue.length || batchRunning) return
+    if (!queue.length || importLocked) return
     if (!preflight || preflight.error || !preflight.usable || (preflight.issues.length && !skipIssues)) return
     const excluded = new Set(preflight.issues.map(item => item.uid))
     const selectedQueue = queue.filter(item => !excluded.has(item.uid))
@@ -1128,7 +1167,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     setBatchRunning(true)
     setNotice('')
     setFolderExportResult(null)
-    setSavedTemplatesInfo(null)
+    setOverwritten(new Set())
     setBatchStatus(null)
     setResultPage(0)
     setBatchUploadProgress({ done: 0, total: selectedQueue.length })
@@ -1147,8 +1186,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
 
     try {
       const finished = await runStreamingStudioBatch({
-        items: selectedQueue.map((q) => ({ file: q.file, override: editState.overrides[q.uid] })),
-        recipe: baseRecipe,
+        items: selectedQueue.map(q => ({
+          file: q.file, override: editState.overrides[q.uid], trackOriginal: !!q.handle && !!originalFormat(q.name),
+        })),
+        recipe: saveState.recipe,
         tempWatermarks: new Map(tempWatermarksRef.current),
         namePrefix: namePrefix.trim(),
         namingMode,
@@ -1172,10 +1213,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           setNotice(`已完成 ${finished.succeeded} 张处理，已触发 ZIP 下载`)
         } else if (exportIntent === 'folder') {
           await handleExportLocalFolder(finished, prePickedDir)
-        } else if (exportIntent === 'templates_and_compose') {
-          await handleSaveTemplates(finished, true, null)
         } else {
-          setNotice(`批处理完成：成功 ${finished.succeeded} 张${finished.failed ? `，失败 ${finished.failed} 张` : ''}`)
+          setOverwriteOpen(true)
         }
       }
     } catch (err) {
@@ -1245,15 +1284,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       if (batchIdRef.current !== id) {
         batchLaunchItemsRef.current.clear()
         batchAssets.current.clear()
-        setSavedTemplatesInfo(null)
+        setOverwritten(new Set())
         setFolderExportResult(null)
-      }
-      if (status.saved_templates && Object.keys(status.saved_templates).length) {
-        const templates = Object.values(status.saved_templates)
-        setSavedTemplatesInfo({
-          saved_count: templates.length, templates, failed: [],
-          indices: Object.keys(status.saved_templates).map(Number), template_ids: templates.map(t => t.id),
-        })
       }
       batchIdRef.current = id
       setResultPage(0)
@@ -1334,80 +1366,79 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
     prePickedDir?: FileSystemDirectoryHandle,
     indices?: number[],
   ) => {
+    if (writeAbort.current) return
+    const controller = new AbortController()
+    writeAbort.current = controller
     setExportBusy('folder')
     setError('')
     try {
       const result = await exportStudioBatchToLocalFolder(targetBatch, {
-        parentDir: prePickedDir,
+        parentDir: prePickedDir, signal: controller.signal,
         indices,
-        onProgress: (written, total) => setNotice(`正在写入本地新文件夹：${written} / ${total}`),
+        onProgress: (written, total) => setNotice(`正在导出到所选文件夹：${written} / ${total}`),
       })
       setFolderExportResult(result)
       setNotice(
-        `已写入新子目录「${result.folderName}」：成功 ${result.succeeded} 张${result.failed.length ? `，失败 ${result.failed.length} 张` : ''}`,
+        `已写入文件夹「${result.folderName}」：成功 ${result.succeeded} 张${result.failed.length ? `，失败 ${result.failed.length} 张` : ''}`,
       )
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return
-      setError(err instanceof Error ? err.message : '写入本地文件夹失败')
+      setError(fileError(err))
     } finally {
+      writeAbort.current = null
       setExportBusy('')
     }
   }
 
-  const handleSaveTemplates = async (
-    batch: StudioBatchStatus, jumpToCompose: boolean, previous = savedTemplatesInfo,
-  ) => {
-    setExportBusy('templates')
+  const pendingOriginals = batchStatus?.items.filter(item => item.status === 'done' && !overwritten.has(item.index)) ?? []
+  const overwriteJobs: OriginalJob[] = pendingOriginals.flatMap(item => {
+    const source = linkedSource(item.index)
+    return source ? [{ source, item }] : []
+  })
+  const overwriteProblem = pendingOriginals.length !== overwriteJobs.length
+    ? '无法重新关联这批原图，请下载 ZIP 或导出到文件夹。'
+    : overwriteIssue(overwriteJobs.map(job => job.source)) ||
+      (overwriteJobs.some(({ item, source }) => originalFormat(source.file.name) !== item.format)
+        ? '成品格式与原图不一致。请在“保存全部”中选择“覆盖原图”重新处理。' : '')
+
+  const confirmOverwrite = async () => {
+    if (!batchStatus || writeAbort.current || overwriteProblem || !overwriteJobs.length) return
+    const controller = new AbortController()
+    writeAbort.current = controller
+    setExportBusy('overwrite')
+    setWriteProgress('正在申请写入权限…')
     setError('')
     setNotice('')
+    const completed: OriginalJob[] = []
     try {
-      const saved = new Set(previous?.indices)
-      const pending = batch.items.filter(item => item.status === 'done' && !saved.has(item.index)).map(item => item.index)
-      let info = previous
-      if (pending.length) {
-        const res = await saveStudioBatchToTemplates(batch.batch_id, {
-          indices: pending, namePrefix: (templatePrefixInput || namePrefix).trim() || undefined,
-        })
-        const failed = new Set(res.failed.map(item => item.index))
-        const added = pending.filter(i => !failed.has(i))
-        if (added.length !== res.saved_count || res.templates.length !== res.saved_count) {
-          throw new Error('模板库返回的数量不一致，请先核对模板库再重试')
-        }
-        info = {
-          indices: [...saved, ...added],
-          saved_count: saved.size + added.length,
-          template_ids: [...(previous?.template_ids ?? []), ...res.template_ids],
-          templates: [...(previous?.templates ?? []), ...res.templates],
-          failed: res.failed,
-        }
-        setSavedTemplatesInfo(info)
-      }
-      if (!info || !info.saved_count || info.failed.length) {
-        setError(`已入库 ${info?.saved_count ?? 0} / ${batch.succeeded} 张，未带入海报合成。请查看失败原因后补传。`)
-        return
-      }
-      if (onSavedToTemplates) {
-        const outcome = await onSavedToTemplates(info.templates, { jumpToCompose })
-        if (outcome && outcome.ok === false) {
-          setError(outcome.warning || '已存入共享模板库，但后续载入模板失败，请手动刷新模板库')
-          return
-        }
-        if (outcome && outcome.warning) {
-          setNotice(outcome.warning)
-          return
-        }
-      }
-      setNotice(`已存入共享模板库 ${info.saved_count} 张${jumpToCompose && onSavedToTemplates ? '，已带入海报批量合成' : ''}`)
+      await overwriteStudioOriginals(batchStatus, overwriteJobs, controller.signal, setWriteProgress,
+        job => completed.push(job))
+      setNotice(`已覆盖 ${completed.length} 张原图，保留原位置和文件名`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '存入共享模板库失败')
+      if (!(err instanceof Error && err.name === 'AbortError' && !completed.length)) {
+        setError(`${fileError(err)}。本次已写入 ${completed.length} / ${overwriteJobs.length} 张，其余文件未覆盖。`)
+      }
     } finally {
+      // Browser File snapshots become unreadable after replacement. Keep only untouched sources editable.
+      if (completed.length) {
+        const done = new Set(completed.map(job => job.source.uid))
+        const next = queue.filter(q => !done.has(q.uid))
+        queue.filter(q => done.has(q.uid)).forEach(q => URL.revokeObjectURL(q.url))
+        setQueue(next)
+        if (selectedUid && done.has(selectedUid)) setSelectedUid(next[0]?.uid ?? null)
+        if (!next.length) setPerImageMode(false)
+        setOverwritten(new Set([...overwritten, ...completed.map(job => job.item.index)]))
+      }
+      writeAbort.current = null
       setExportBusy('')
+      setWriteProgress('')
+      setOverwriteOpen(false)
     }
   }
 
   // ---- Derived UI metrics ----
   const enabledFeatureCount = useMemo(() => countEnabledFeatures(effectiveRecipe), [effectiveRecipe])
-  const recipeSummary = useMemo(() => summarizeRecipeFeatures(baseRecipe), [baseRecipe])
+  const recipeSummary = useMemo(() => summarizeRecipeFeatures(saveState.recipe), [saveState.recipe])
   const overrideCount = useMemo(
     () => queue.filter((q) => hasImageOverride(editState.overrides[q.uid])).length,
     [queue, editState.overrides],
@@ -1555,7 +1586,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       {/* ---------------- Topbar ---------------- */}
       <header className="studio-topbar">
         <div className="studio-topbar-left">
-          <button type="button" className="studio-back-btn" onClick={onClose}>
+          <button type="button" className="studio-back-btn" disabled={!!exportBusy} onClick={onClose}>
             <ArrowLeft size={16} />海报合成
           </button>
           <h2 className="studio-title">
@@ -1616,8 +1647,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
           <button
             type="button"
             className="studio-btn studio-btn-primary"
-            disabled={!queue.length || batchRunning || !!exportBusy}
-            onClick={() => { setError(''); setPreflight(undefined); setSaveAllOpen(true) }}
+            disabled={!queue.length || importLocked}
+            onClick={() => { setError(''); setPreflight(undefined); setExportIntent('zip'); setSaveAllOpen(true) }}
           >
             <Download size={16} />{batchRunning ? '批处理中…' : `保存全部${queue.length ? ` (${queue.length})` : ''}`}
           </button>
@@ -2123,7 +2154,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       <span className="studio-value-tag">#{String(item.index).padStart(2, '0')}</span>
                       <div style={{ minWidth: 0 }}>
                         <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ink)' }}>
-                          {item.output_name || item.original_name}
+                          {overwritten.has(item.index) ? item.original_name : item.output_name || item.original_name}
                         </div>
                         <small className="studio-muted">
                           {formatBytes(item.original_bytes)}
@@ -2160,15 +2191,8 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                             {linkedSource(item.index) && <button type="button" className="studio-btn" disabled={batchRunning || !!exportBusy || batchStatus.status === 'uploading'}
                               onClick={() => void handleRetryFailedItems([item.index], true)}>按当前设置重做</button>}
                           </div>
-                        ) : item.status === 'done' && item.output_url ? (
-                          <a
-                            className="studio-btn"
-                            href={`${item.output_url}?download=true`}
-                            download={item.output_name || undefined}
-                            style={{ textDecoration: 'none' }}
-                          >
-                            下载
-                          </a>
+                        ) : overwritten.has(item.index) ? (
+                          <span className="studio-success">已覆盖原图</span>
                         ) : null}
                       </div>
                     </div>
@@ -2183,55 +2207,29 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                     setResultPage(Math.floor(batchStatus.items.findIndex(i => i.index === retryable[0]) / pageSize))}>定位首张未完成图片</button>}
                 </div>}
 
-                {/* 3 Export landing controls once any image succeeded */}
-                {!batchRunning && batchStatus.succeeded > 0 && (
+                {!batchRunning && batchStatus.succeeded > 0 && batchStatus.status !== 'uploading' && (
                   <>
                     <div className="studio-batch-exports">
-                      <button
-                        type="button"
-                        className="studio-btn studio-btn-primary"
-                        onClick={() => triggerStudioZipDownload(batchStatus.batch_id)}
-                      >
-                        下载 ZIP ({batchStatus.succeeded} 张)
+                      <button type="button" className="studio-btn studio-btn-primary" disabled={!!exportBusy}
+                        onClick={() => triggerStudioZipDownload(batchStatus.batch_id)}>
+                        <FileArchive size={15}/>下载 ZIP 压缩包 ({batchStatus.succeeded} 张)
                       </button>
-                      <button
-                        type="button"
-                        className="studio-btn"
-                        disabled={!!exportBusy}
+                      <button type="button" className="studio-btn" disabled={!!exportBusy || !!overwriteProblem || !pendingOriginals.length}
+                        title={overwriteProblem || '保留原文件名，写入前再次确认'}
+                        onClick={() => setOverwriteOpen(true)}>
+                        <Replace size={15}/>{!pendingOriginals.length ? '已覆盖原图' : overwritten.size ? `覆盖剩余 ${pendingOriginals.length} 张` : '覆盖原图'}
+                      </button>
+                      <button type="button" className="studio-btn" disabled={!!exportBusy || !canExportToLocalFolder()}
                         onClick={() => void handleExportLocalFolder(batchStatus)}
-                        title={canExportToLocalFolder() ? '将在所选目录下自动创建新子目录写入，不覆盖原图' : '需 Chrome / Edge 桌面端'}
-                      >
-                        {exportBusy === 'folder' ? '正在写入文件夹…' : '写入本地新文件夹'}
-                      </button>
-                      <input
-                        type="text"
-                        className="studio-input"
-                        style={{ width: 150 }}
-                        placeholder="模板前缀（可选）"
-                        value={templatePrefixInput}
-                        onChange={(e) => setTemplatePrefixInput(e.target.value)}
-                      />
-                      <button
-                        type="button"
-                        className="studio-btn"
-                        disabled={!!exportBusy || savedTemplatesInfo?.saved_count === batchStatus.succeeded}
-                        onClick={() => void handleSaveTemplates(batchStatus, false)}
-                      >
-                        {savedTemplatesInfo?.saved_count === batchStatus.succeeded ? '已全部入库' :
-                          savedTemplatesInfo ? `仅补传未入库的 ${batchStatus.succeeded - savedTemplatesInfo.saved_count} 张` : '存入共享模板库'}
-                      </button>
-                      <button
-                        type="button"
-                        className="studio-btn studio-btn-primary"
-                        disabled={!!exportBusy}
-                        onClick={() => void handleSaveTemplates(batchStatus, true)}
-                      >
-                        {exportBusy === 'templates' ? '入库中…' : savedTemplatesInfo?.saved_count === batchStatus.succeeded ? '带入海报合成 →' : savedTemplatesInfo ? '补传后去海报合成 →' : '存入模板库并立即去海报合成 →'}
+                        title={canExportToLocalFolder() ? '直接保存到所选文件夹，同名自动编号' : '需桌面版 Chrome 或 Edge'}>
+                        <FolderOpen size={15}/>{exportBusy === 'folder' ? '正在写入文件夹…' : '导出到文件夹'}
                       </button>
                     </div>
+                    {!!overwriteProblem && <small>{overwriteProblem}</small>}
+                    {!!overwritten.size && <small className="studio-success">已在原位置覆盖 {overwritten.size} 张，文件名不变。</small>}
                     {folderExportResult && (
                       <small className={folderExportResult.failed.length ? 'studio-warning-box' : 'studio-success'}>
-                        已写入新目录「{folderExportResult.folderName}」：成功 {folderExportResult.succeeded} 张
+                        已写入文件夹「{folderExportResult.folderName}」：成功 {folderExportResult.succeeded} 张
                         {folderExportResult.failed.length > 0 ? `，失败 ${folderExportResult.failed.length} 张` : ''}（未覆盖任何原图）
                       </small>
                     )}
@@ -2239,19 +2237,9 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                       <div className="studio-check-list">
                         <button type="button" className="studio-btn" disabled={!!exportBusy}
                           onClick={() => void handleExportLocalFolder(batchStatus, undefined, folderExportResult.failed.map(i => i.index))}>
-                          仅补写失败的 {folderExportResult.failed.length} 张到新目录
+                          选择文件夹，仅补写失败的 {folderExportResult.failed.length} 张
                         </button>
                         {folderExportResult.failed.map(i => <div key={i.index}>{i.name} · {i.reason}</div>)}
-                      </div>
-                    )}
-                    {savedTemplatesInfo && (
-                      <div className={savedTemplatesInfo.failed.length ? 'studio-warning-box' : 'studio-success'}>
-                        共享模板库已入库 {savedTemplatesInfo.saved_count} / {batchStatus.succeeded} 张
-                        {!!savedTemplatesInfo.failed.length && <div className="studio-check-list">
-                          {savedTemplatesInfo.failed.map(i => <div key={i.index}>
-                            {batchStatus.items.find(it => it.index === i.index)?.output_name ?? '#' + i.index} · {i.error}
-                          </div>)}
-                        </div>}
                       </div>
                     )}
                   </>
@@ -2325,10 +2313,10 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                 <Images size={40} strokeWidth={1.5} />
                 <strong>拖入图片，开始批量编辑</strong>
                 <div className="studio-import-row">
-                  <button type="button" className="studio-btn studio-btn-primary" onClick={() => fileInputRef.current?.click()}>
+                  <button type="button" className="studio-btn studio-btn-primary" disabled={importLocked} onClick={() => void importImages(false)}>
                     <ImagePlus size={17} />打开图片
                   </button>
-                  <button type="button" className="studio-btn" onClick={() => folderInputRef.current?.click()}>
+                  <button type="button" className="studio-btn" disabled={importLocked} onClick={() => void importImages(true)}>
                     <FolderOpen size={17} />打开文件夹
                   </button>
                 </div>
@@ -2429,14 +2417,14 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
       {queue.length > 0 && <footer className="studio-bottom" aria-label="多图缩略图队列">
         <div className="studio-import-controls">
           <div className="studio-import-row">
-            <button type="button" className="studio-btn" onClick={() => fileInputRef.current?.click()}>
+            <button type="button" className="studio-btn" disabled={importLocked} onClick={() => void importImages(false)}>
               <ImagePlus size={15} />添加图片
             </button>
-            <button type="button" className="studio-btn" onClick={() => folderInputRef.current?.click()}>
+            <button type="button" className="studio-btn" disabled={importLocked} onClick={() => void importImages(true)}>
               <FolderOpen size={15} />添加文件夹
             </button>
             {queue.length > 0 && (
-              <button type="button" className="studio-btn studio-btn-ghost" onClick={clearQueue}>
+              <button type="button" className="studio-btn studio-btn-ghost" disabled={importLocked} onClick={clearQueue}>
                 清空 {queue.length} 张
               </button>
             )}
@@ -2474,7 +2462,7 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
                 {hasOv && <i className="studio-thumb-override" title="该图包含单图局部微调" />}
                 <button
                   type="button"
-                  className="studio-thumb-remove"
+                  className="studio-thumb-remove" disabled={importLocked}
                   aria-label={`移除 ${item.name}`}
                   onClick={(e) => {
                     e.stopPropagation()
@@ -2562,12 +2550,38 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
         </div>
       )}
 
-      {/* ---------------- Save All 3-Line Confirmation Modal ---------------- */}
+      {overwriteOpen && <dialog ref={confirmRef} className="studio-overwrite-dialog" aria-labelledby="studio-overwrite-heading"
+        onCancel={event => {
+          event.preventDefault()
+          if (!exportBusy) setOverwriteOpen(false)
+        }}>
+        <h3 id="studio-overwrite-heading">确认覆盖 {overwriteJobs.length} 张原图？</h3>
+        <p>将在原位置替换以下文件，保留原文件名。此操作无法撤销，重要原图请先备份。</p>
+        <div className="studio-original-list">
+          {overwriteJobs.map(({ item, source }) => <div key={item.index}>
+            <span>{source.path || source.file.name}</span>
+            <small>{formatBytes(item.original_bytes)} → {formatBytes(item.output_bytes ?? 0)}</small>
+          </div>)}
+        </div>
+        {overwriteProblem ? <div className="studio-warning-box">{overwriteProblem}</div> :
+          exportBusy ? <strong role="status">{writeProgress}</strong> :
+            <small>{needsSourceFolder(overwriteJobs.map(job => job.source)) &&
+              '确认后请选择包含这批原图的文件夹进行授权。'}已覆盖的图片会移出待处理队列，成品仍可下载。</small>}
+        <div className="studio-modal-actions">
+          {exportBusy ? <button type="button" className="studio-btn" onClick={() => writeAbort.current?.abort()}>停止后续写入</button> : <>
+            <button type="button" className="studio-btn" autoFocus onClick={() => setOverwriteOpen(false)}>取消</button>
+            <button type="button" className="studio-btn studio-confirm-overwrite"
+              disabled={!!overwriteProblem || !overwriteJobs.length} onClick={() => void confirmOverwrite()}>确认覆盖原图</button>
+          </>}
+        </div>
+      </dialog>}
+
+      {/* Save All */}
       {recentOpen && <StudioRecent close={() => setRecentOpen(false)} restore={id => void restoreBatch(id)}
         hours={limits?.retention_hours ?? 24} />}
       {saveAllOpen && (
         <div className="studio-modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setSaveAllOpen(false)}>
-          <div className="studio-modal" role="dialog" aria-modal="true" aria-label="批量保存确认">
+          <div className="studio-modal studio-export-modal" role="dialog" aria-modal="true" aria-label="批量保存确认">
             <h3>批量保存确认</h3>
             <div className="studio-summary-box">
               <div>
@@ -2624,48 +2638,38 @@ export default function TemplateStudio({ onClose, onSavedToTemplates }: Template
             </div>
             {error && <div className="studio-warning-box" role="alert">{error}</div>}
 
-            {namingControls}
-
             <div className="studio-field">
-              <label>完成后导出方式</label>
+              <label>导出方式</label>
               <div className="studio-export-choices">
-                {(
-                  [
-                    ['zip', '下载 ZIP 压缩包', '自动打包全部成品下载，兼容所有浏览器'],
-                    [
-                      'folder',
-                      '保存到本地新文件夹',
-                      canExportToLocalFolder()
-                        ? '在所选目录下自动创建带时间戳子目录逐张写入'
-                        : '当前浏览器不支持，推荐桌面端 Chrome / Edge',
-                    ],
-                    ['templates_and_compose', '存入模板库并去合成', '入库后自动勾选这批模板并跳转主工作台'],
-                    ['batch_only', '先渲染并检查成品', '在结果列表逐张预览、重试失败项后再导出'],
-                  ] as Array<[ExportIntent, string, string]>
-                ).map(([intent, title, desc]) => (
-                  <button
-                    key={intent}
-                    type="button"
+                {([
+                  ['zip', FileArchive, '下载 ZIP 压缩包', '打包全部成品，保留原图。', false],
+                  ['overwrite', Replace, '覆盖原图',
+                    queue.some(q => q.handle) ? '保留 JPG / PNG 原位置、原文件名和格式，写入前再次确认。'
+                      : '请用桌面版 Chrome 或 Edge 重新打开原图。', !queue.some(q => q.handle)],
+                  ['folder', FolderOpen, '导出到文件夹', canExportToLocalFolder()
+                    ? '直接写入所选文件夹，同名文件自动编号。'
+                    : '当前浏览器不支持，请使用桌面版 Chrome 或 Edge。', !canExportToLocalFolder()],
+                ] as const).map(([intent, Icon, title, desc, disabled]) => (
+                  <button key={intent} type="button" aria-pressed={exportIntent === intent}
                     className={`studio-export-choice ${exportIntent === intent ? 'is-active' : ''}`}
-                    disabled={intent === 'folder' && !canExportToLocalFolder()}
-                    onClick={() => setExportIntent(intent)}
-                  >
-                    <div>
-                      <strong>{title}</strong>
-                      <small>{desc}</small>
-                    </div>
-                    <span>{exportIntent === intent ? '●' : '○'}</span>
+                    disabled={disabled} onClick={() => { setError(''); setExportIntent(intent) }}>
+                    <Icon size={19}/>
+                    <span><strong>{title}</strong><small>{desc}</small></span>
+                    <i aria-hidden="true" />
                   </button>
                 ))}
               </div>
             </div>
+            {overwriteMode ? <div className="studio-warning-box">
+              这次按原格式处理，忽略输出命名。完成后可核对清单再确认覆盖，重要原图请先备份。
+            </div> : namingControls}
 
             <div className="studio-modal-actions">
               <button type="button" className="studio-btn" onClick={() => setSaveAllOpen(false)}>
                 取消
               </button>
-              <button type="button" className="studio-btn studio-btn-primary" disabled={!canSubmit || (exportIntent === 'folder' && !canExportToLocalFolder())} onClick={() => void handleStartBatch()}>
-                确认并开始批处理
+              <button type="button" className="studio-btn studio-btn-primary" disabled={!canSubmit || importLocked || (exportIntent === 'folder' && !canExportToLocalFolder())} onClick={() => void handleStartBatch()}>
+                {overwriteMode ? '开始处理，稍后确认覆盖' : exportIntent === 'folder' ? '选择文件夹并开始处理' : '处理并下载 ZIP'}
               </button>
             </div>
           </div>

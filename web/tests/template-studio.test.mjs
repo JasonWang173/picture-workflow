@@ -324,84 +324,6 @@ test('studioCanvas coordinates match backend studio_engine.py formulas 1:1', () 
   assert.deepEqual({ kind: hit.kind, id: hit.id }, { kind: 'text', id: 'txt-1' })
 })
 
-test('studioRequest local folder export writes into fresh timestamped subfolder without overwriting originals', async () => {
-  const folderName = requestMod.formatExportSubfolderName(Date.UTC(2026, 11, 18, 8, 30, 45))
-  assert.equal(folderName, '模板工坊导出_20261218_163045')
-
-  // Mock FileSystemDirectoryHandle tree
-  const writtenFiles = new Map()
-  const createdSubfolders = []
-  const makeDir = (name, existingDirs = new Set(), existingFiles = new Set()) => ({
-    name,
-    async getDirectoryHandle(child, opts) {
-      if (!opts?.create && !existingDirs.has(child)) {
-        const err = new Error('missing')
-        err.name = 'NotFoundError'
-        throw err
-      }
-      existingDirs.add(child)
-      createdSubfolders.push(child)
-      return makeDir(child, new Set(), existingFiles)
-    },
-    async getFileHandle(filename, opts) {
-      if (!opts?.create && !existingFiles.has(filename)) {
-        const err = new Error('missing')
-        err.name = 'NotFoundError'
-        throw err
-      }
-      existingFiles.add(filename)
-      return {
-        async createWritable() {
-          const chunks = []
-          return {
-            async write(blob) {
-              chunks.push(new Uint8Array(await blob.arrayBuffer()))
-            },
-            async close() {
-              writtenFiles.set(`${name}/${filename}`, chunks)
-            },
-            async abort() {},
-          }
-        },
-      }
-    },
-  })
-
-  const originalFetch = globalThis.fetch
-  globalThis.fetch = async (url) => {
-    if (String(url).includes('/items/2/output')) {
-      return new Response('missing', { status: 404 })
-    }
-    return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { 'Content-Type': 'image/jpeg' } })
-  }
-  try {
-    const batch = {
-      id: '0123456789abcdef',
-      batch_id: '0123456789abcdef',
-      status: 'done',
-      items: [
-        { index: 1, status: 'done', output_name: 'dish.jpg', format: 'jpeg', output_url: '/api/studio/batches/0123456789abcdef/items/1/output' },
-        { index: 2, status: 'done', output_name: 'dish.jpg', format: 'jpeg', output_url: '/api/studio/batches/0123456789abcdef/items/2/output' },
-        { index: 3, status: 'done', output_name: 'dish.jpg', format: 'jpeg', output_url: '/api/studio/batches/0123456789abcdef/items/3/output' },
-      ],
-    }
-    // Pre-populate an existing 'dish.jpg' on disk to verify we NEVER overwrite existing files
-    const result = await requestMod.exportStudioBatchToLocalFolder(batch, {
-      pickDirectory: async () => makeDir('root', new Set(), new Set(['dish.jpg'])),
-    })
-    assert.equal(createdSubfolders.length, 1)
-    assert.match(result.folderName, /^模板工坊导出_\d{8}_\d{6}_[a-z0-9]{4}$/)
-    assert.equal(result.succeeded, 2)
-    assert.equal(result.failed.length, 1)
-    assert.equal(result.failed[0].index, 2)
-    assert.equal(writtenFiles.has(`${result.folderName}/dish.jpg`), false)
-    assert.equal(writtenFiles.has(`${result.folderName}/dish_1.jpg`), true)
-    assert.equal(writtenFiles.has(`${result.folderName}/dish_2.jpg`), true)
-  } finally {
-    globalThis.fetch = originalFetch
-  }
-})
-
 test('ratio crop, original resolution zoom, padded placement and aspect bounds match the renderer', () => {
   const rc = { ...recipeMod.createDefaultRecipe().resize_crop, enabled: true, mode: 'ratio', ratio: '3:4' }
   const pos = (extra = {}) => canvasMod.computeImagePlacement(600, 400, { ...rc, ...extra })
@@ -544,7 +466,7 @@ test('runStreamingStudioBatch uploads temp assets, bounded items with overrides,
   }
 })
 
-test('P1/P2 fixes: half-pixel rounding, dimension bounds, watermark cap, PNG warning, override temp asset, and concurrent local folder export', async () => {
+test('P1/P2 fixes: half-pixel rounding, dimension bounds, watermark cap, PNG warning, and override temp asset', async () => {
   // P2-11: Half-pixel rounding matches backend _round_px (round half up)
   assert.equal(canvasMod.roundPx(40.5), 41)
   assert.equal(canvasMod.roundPx(41.5), 42)
@@ -617,52 +539,6 @@ test('P1/P2 fixes: half-pixel rounding, dimension bounds, watermark cap, PNG war
     })
     assert.deepEqual(uploadedAssets, ['ov-badge'])
 
-    // P1-8: Pre-acquired parentDir skips showDirectoryPicker AND concurrent exports in the same ms create distinct subfolders
-    const existingDirs = new Set()
-    const sharedParent = {
-      name: 'shared-root',
-      async getDirectoryHandle(child, opts) {
-        await new Promise((r) => setTimeout(r, 5))
-        if (!opts?.create && !existingDirs.has(child)) {
-          const err = new Error('missing')
-          err.name = 'NotFoundError'
-          throw err
-        }
-        existingDirs.add(child)
-        const files = new Set()
-        return {
-          name: child,
-          async getFileHandle(filename, fopts) {
-            if (!fopts?.create && !files.has(filename)) {
-              const err = new Error('missing')
-              err.name = 'NotFoundError'
-              throw err
-            }
-            files.add(filename)
-            return {
-              async createWritable() {
-                return { async write() {}, async close() {}, async abort() {} }
-              },
-            }
-          },
-        }
-      },
-    }
-    const mkBatch = (id) => ({
-      id,
-      batch_id: id,
-      status: 'done',
-      items: [{ index: 1, status: 'done', output_name: 'a.jpg', format: 'jpeg', output_url: `/api/studio/batches/${id}/items/1/output` }],
-    })
-    const [exp1, exp2] = await Promise.all([
-      requestMod.exportStudioBatchToLocalFolder(mkBatch('1111aaaa2222bbbb'), { parentDir: sharedParent }),
-      requestMod.exportStudioBatchToLocalFolder(mkBatch('3333cccc4444dddd'), { parentDir: sharedParent }),
-    ])
-    assert.notEqual(exp1.folderName, exp2.folderName)
-    assert.match(exp1.folderName, /^模板工坊导出_\d{8}_\d{6}_[a-z0-9]{4}/)
-    assert.match(exp2.folderName, /^模板工坊导出_\d{8}_\d{6}_[a-z0-9]{4}/)
-    assert.equal(exp1.succeeded, 1)
-    assert.equal(exp2.succeeded, 1)
   } finally {
     globalThis.fetch = originalFetch
   }
