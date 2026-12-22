@@ -153,10 +153,12 @@ def _result_thumbnail(data: bytes, dest: Path) -> bool:
     """Build once in the bounded worker from the final pixels, never on a GET."""
     tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        ensure_space(dest.parent, 192 * 1024)
+        # A two-column review shows up to 444 x 250 pixels for a landscape card.
+        bounds = (512, 320)
+        ensure_space(dest.parent, bounds[0] * bounds[1] * 4 + 65536)
         with Image.open(io.BytesIO(data)) as image:
-            image.draft("RGB", (224, 160))
-            image.thumbnail((224, 160), Image.Resampling.BILINEAR)
+            image.draft("RGB", bounds)
+            image.thumbnail(bounds, Image.Resampling.LANCZOS)
             image.save(tmp, "PNG", compress_level=2)
         tmp.replace(dest)
         return True

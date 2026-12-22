@@ -1084,7 +1084,8 @@ class StudioAPITest(unittest.TestCase):
         thumb = self.client.get(url)
         self.assertIn("private", thumb.headers["cache-control"])
         with Image.open(io.BytesIO(thumb.content)) as im:
-            self.assertLessEqual(max(im.size), 224)
+            self.assertLessEqual(im.width, 512)
+            self.assertLessEqual(im.height, 320)
             self.assertEqual(im.getchannel("A").getextrema(), (0, 255))
         with patch.object(server.studio_jobs, "get_username", lambda _req: "another"):
             self.assertEqual(self.client.get(url).status_code, 404)
@@ -1095,6 +1096,18 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(self.client.get(path + "/download?indices=2,3").status_code, 409)
         for invalid in ("", "0", "1,", "x", "1" * 5000):
             self.assertEqual(self.client.get(path + "/download?indices=" + invalid).status_code, 400)
+
+    def test_review_thumbnail_has_enough_pixels_for_a_wide_card_without_enlarging_small_images(self):
+        from food_compositor.studio_api import _result_thumbnail
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "card.png"
+            for size, expected in (((1280, 720), (512, 288)), ((96, 48), (96, 48))):
+                data = _encode_image(Image.new("RGBA", size, (230, 80, 30, 128)))
+                self.assertTrue(_result_thumbnail(data, path))
+                with Image.open(path) as im:
+                    self.assertEqual(im.size, expected)
+                    self.assertEqual(im.getchannel("A").getextrema(), (128, 128))
 
     def test_thumbnail_failure_does_not_discard_finished_result(self):
         from food_compositor.studio_api import _result_thumbnail
