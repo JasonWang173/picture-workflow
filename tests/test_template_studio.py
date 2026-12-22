@@ -239,6 +239,28 @@ class StudioStoreTest(unittest.TestCase):
 
 
 class StudioEngineTest(unittest.TestCase):
+    def test_stack_order_across_layer_types_and_legacy_recipe(self):
+        raw = _encode_image(Image.new("RGBA", (240, 240)))
+        logo = _encode_image(Image.new("RGB", (240, 240), "blue"))
+        font = str(BUILTIN_FONTS_DIR / "NotoSansSC-VF.ttf")
+        recipe = {
+            "compression": {"output_format": "png", "enabled": False},
+            "watermarks": [{"id": "mark", "source_type": "temp", "asset_key": "asset", "opacity": 1,
+                            "anchor": "center", "offset_x_pct": 0, "offset_y_pct": 0, "scale_pct": 100}],
+            "texts": [{"id": "title", "content": "中文", "color": "#FFFFFF", "font_size_pct": 15,
+                       "anchor": "center", "offset_y_pct": 0, "font_id": "test"}],
+        }
+        def render(override=None):
+            return render_studio_image(raw, recipe, override=override, temp_assets={"asset": logo},
+                                       font_specs={"test": (font, 400)})[0]
+        legacy = render()
+        self.assertEqual(render({"texts": {"title": {"locked": True, "z_index": 1000}}}), legacy)
+        self.assertEqual(Image.open(io.BytesIO(legacy)).getextrema()[0][1], 255)
+        covered = render({"watermarks": {"mark": {"z_index": 1001}}})
+        self.assertEqual(Image.open(io.BytesIO(covered)).getextrema()[0], (0, 0))
+        with self.assertRaises(ValueError):
+            render({"texts": {"title": {"z_index": "bad"}}})
+
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
@@ -1047,6 +1069,41 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(self.client.put(url, json=payload).status_code, 200)
         self.assertEqual(self.client.put(url, json={**payload, "name": "旧页面"}).status_code, 409)
         self.assertEqual(self.store.get_recipe(first["id"])["name"], "新版")
+
+    def test_result_thumbnails_selection_and_private_access(self):
+        recipe = {"compression": {"enabled": True, "mode": "target_kb", "target_kb": 50, "output_format": "png"}}
+        batch_id = self.client.post("/api/studio/batches", json={"recipe": recipe, "expected_count": 2}).json()["batch_id"]
+        path = f"/api/studio/batches/{batch_id}"
+        for i in (1, 2):
+            self.client.put(f"{path}/items/{i}", files={"file": ("中.png", _encode_image(_make_transparent_logo(480)), "image/png")}).raise_for_status()
+        self.client.post(path + "/start").raise_for_status()
+        item = self._wait_batch_done(batch_id)["items"][1]
+        self.assertTrue(item["has_thumbnail"])
+        self.assertEqual(item["target_kb"], 50)
+        url = item["output_url"] + "?thumbnail=true"
+        thumb = self.client.get(url)
+        self.assertIn("private", thumb.headers["cache-control"])
+        with Image.open(io.BytesIO(thumb.content)) as im:
+            self.assertLessEqual(max(im.size), 224)
+            self.assertEqual(im.getchannel("A").getextrema(), (0, 255))
+        with patch.object(server.studio_jobs, "get_username", lambda _req: "another"):
+            self.assertEqual(self.client.get(url).status_code, 404)
+        data = self.client.get(item["output_url"]).content
+        with zipfile.ZipFile(io.BytesIO(self.client.get(path + "/download?indices=2").content)) as z:
+            self.assertEqual(len(z.namelist()), 1)
+            self.assertEqual(z.read(z.namelist()[0]), data)
+        self.assertEqual(self.client.get(path + "/download?indices=2,3").status_code, 409)
+        for invalid in ("", "0", "1,", "x", "1" * 5000):
+            self.assertEqual(self.client.get(path + "/download?indices=" + invalid).status_code, 400)
+
+    def test_thumbnail_failure_does_not_discard_finished_result(self):
+        from food_compositor.studio_api import _result_thumbnail
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "small.png"
+            with patch.object(Path, "unlink", side_effect=OSError("busy")):
+                self.assertFalse(_result_thumbnail(b"bad image", path))
+            self.assertFalse(path.exists())
 
     def test_bulk_retry_updates_only_failed_rows_and_recent_tasks_respect_account(self):
         recipe = default_recipe()

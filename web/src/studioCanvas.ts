@@ -8,6 +8,7 @@
 
 import {
   ANCHOR_COORDS,
+  orderedLayers,
   clamp,
   round2,
   type AnchorPoint,
@@ -33,6 +34,7 @@ export interface StudioFontInfo {
 }
 
 export interface CanvasHitBox {
+  locked?: boolean
   kind: 'watermark' | 'text'
   id: string
   x: number
@@ -528,7 +530,7 @@ function drawWatermarkLayers(
       ctx.drawImage(img, -targetW / 2, -targetH / 2, targetW, targetH)
       ctx.restore()
       hitBoxes.push({
-        kind: 'watermark',
+        kind: 'watermark', locked: wm.locked,
         id: wm.id,
         x: x + (bounds.width - targetW) / 2,
         y: y + (bounds.height - targetH) / 2,
@@ -722,7 +724,7 @@ function drawTextLayers(
     }
     ctx.restore()
     hitBoxes.push({
-      kind: 'text', id: layer.id, x: boxX, y: boxY, w: boxW, h: boxH,
+      kind: 'text', locked: layer.locked, id: layer.id, x: boxX, y: boxY, w: boxW, h: boxH,
       anchor: layer.anchor, rotation: layer.rotation,
     })
   }
@@ -857,14 +859,13 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   // Stage 1: Geometry + Source photo
   drawTransformedSource(ctx, source, placement, recipe.resize_crop)
 
-  // Stage 2: Watermarks
-  drawWatermarkLayers(ctx, canvasW, canvasH, recipe.watermarks, logoImages, hitBoxes)
-
-  // Stage 3: Typography
   const fontById = new Map<string, StudioFontInfo>()
   for (const f of fonts) fontById.set(f.id, f)
   const fallbackFont = (defaultFontId ? fontById.get(defaultFontId) : undefined) || fonts[0]
-  drawTextLayers(ctx, canvasW, canvasH, recipe.texts, fontById, fallbackFont, hitBoxes)
+  for (const entry of orderedLayers(recipe)) {
+    if (entry.kind === 'texts') drawTextLayers(ctx, canvasW, canvasH, [entry.layer], fontById, fallbackFont, hitBoxes)
+    else drawWatermarkLayers(ctx, canvasW, canvasH, [entry.layer], logoImages, hitBoxes)
+  }
 
   // Selection handles are separate DOM elements and never become output pixels.
   if (showGuides) drawSafeGuides(ctx, canvasW, canvasH, renderScale)
@@ -872,10 +873,44 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   return { placement, hitBoxes, renderScale }
 }
 
+// Coordinates are in output pixels, tolerance is supplied by the zoomed viewport.
+export function snapLayer(moving: Pick<CanvasHitBox, 'kind' | 'id' | 'x' | 'y' | 'w' | 'h' | 'rotation'>,
+  others: CanvasHitBox[], canvasW: number, canvasH: number, tolerance: number) {
+  const edges = (box: typeof moving) => {
+    const { width, height } = computeRotatedBounds(box.w, box.h, box.rotation ?? 0)
+    const cx = box.x + box.w / 2, cy = box.y + box.h / 2
+    return { x: [cx - width / 2, cx, cx + width / 2], y: [cy - height / 2, cy, cy + height / 2] }
+  }
+  const refs = others.filter(b => b.id !== moving.id || b.kind !== moving.kind).map(edges)
+  const bounds = edges(moving)
+  const guides: { x?: number; y?: number } = {}
+  function align(axis: 'x' | 'y', size: number) {
+    let distance = tolerance, delta = 0
+    // Centre to centre, edge to edge. A thin rotated layer should not align
+    // its outside edge to the centre line while the user is centring it.
+    for (const target of [[0, size / 2, size], ...refs.map(r => r[axis])]) {
+      for (const i of [1, 0, 2]) {
+        const guide = target[i]
+        if (guide < 0 || guide > size) continue
+        for (const j of i === 1 ? [1] : [0, 2]) {
+          const displacement = guide - bounds[axis][j]
+          if (Math.abs(displacement) >= distance) continue
+          delta = displacement
+          distance = Math.abs(delta)
+          guides[axis] = guide
+        }
+      }
+    }
+    return moving[axis] + delta
+  }
+  return { x: align('x', canvasW), y: align('y', canvasH), guides }
+}
+
 /** Hit-test top-most draggable element at logical canvas point `(px, py)`. */
-export function hitTestCanvas(hitBoxes: CanvasHitBox[], px: number, py: number): CanvasHitBox | null {
+export function hitTestCanvas(hitBoxes: CanvasHitBox[], px: number, py: number, includeLocked = false): CanvasHitBox | null {
   for (let i = hitBoxes.length - 1; i >= 0; i -= 1) {
     const box = hitBoxes[i]
+    if (box.locked && !includeLocked) continue
     const angle = (box.rotation || 0) * Math.PI / 180
     const dx = px - (box.x + box.w / 2)
     const dy = py - (box.y + box.h / 2)

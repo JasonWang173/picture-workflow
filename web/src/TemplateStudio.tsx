@@ -7,6 +7,8 @@ import {
   droppedStudioInputs, fileError, needsSourceFolder, originalFormat, overwriteIssue, overwriteStudioOriginals,
   pickStudioInputs, type OriginalJob, type StudioInput,
 } from './studioFiles'
+import { CopySettings, StudioLayers } from './StudioLayers'
+import { StudioResults } from './StudioResults'
 import { StudioRecent } from './StudioRecent'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
@@ -28,6 +30,7 @@ import {
   applyCropDragDelta,
   ensureStudioFontLoaded,
   hitTestCanvas,
+  snapLayer,
   inverseAnchorOffset,
   renderStudioPreviewCanvas,
   resolveCanvasDimensions,
@@ -49,6 +52,8 @@ import {
   mergeRecipeOverride,
   normalizeRecipe,
   editStudio,
+  copyImageSettings,
+  moveStudioLayer,
   removeStudioLayer,
   type StudioEditState,
   pushHistory,
@@ -87,6 +92,9 @@ import {
   runStreamingStudioBatch,
   StudioApiError,
   triggerStudioZipDownload,
+  filterResults,
+  exportableResults,
+  type ResultFilter,
   updateStudioRecipe,
   uploadStudioLogo,
   type LocalFolderExportResult,
@@ -98,7 +106,7 @@ import {
 
 const tools = [
   ['all', '全部', LayoutGrid], ['recipes', '配方', Layers3], ['resize_crop', '裁剪', Crop],
-  ['texts', '文字', Type], ['watermarks', '水印', Stamp], ['compression', '输出', FileOutput],
+  ['texts', '文字', Type], ['watermarks', '水印', Stamp], ['layers', '图层', Grid2X2], ['compression', '输出', FileOutput],
 ] as const
 type CategoryTab = typeof tools[number][0]
 type TextHandle = 'nw' | 'ne' | 'sw' | 'se' | 'rotate'
@@ -178,6 +186,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const [activeWmId, setActiveWmId] = useState<string | null>(null)
   const [activeTxtId, setActiveTxtId] = useState<string | null>(null)
   const [selectedCanvasLayer, setSelectedCanvasLayer] = useState<{ kind: 'watermark' | 'text'; id: string } | null>(null)
+  const [copyOpen, setCopyOpen] = useState(false)
+  const [snapping, setSnapping] = useState(true)
+  const [guides, setGuides] = useState<{ x?: number; y?: number }>({})
   const [perImageMode, setPerImageMode] = useState(false)
   const [showGuides, setShowGuides] = useState(false)
   const [showOriginal, setShowOriginal] = useState(false)
@@ -212,7 +223,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const [sequenceStart, setSequenceStart] = useState(1)
   const [namingMode, setNamingMode] = useState<'original' | 'sequence'>('original')
   const [exportIntent, setExportIntent] = useState<ExportIntent>('zip')
-  const [resultPage, setResultPage] = useState(0)
+  const [reviewFirst, setReviewFirst] = useState(false)
+  const [resultFilter, setResultFilter] = useState<ResultFilter>('all')
+  const [selection, setSelection] = useState<Set<number> | null>(null)
   const [recentOpen, setRecentOpen] = useState(false)
   const batchAssets = useRef(new Set<string>())
   const [batchRunning, setBatchRunning] = useState(false)
@@ -535,8 +548,11 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const updateResizeCrop = (resize_crop: Partial<StudioRecipe['resize_crop']>) =>
     commitEdit(prev => edit(prev, { resize_crop }))
   const updateWatermarkLayer = (id: string, patch: Partial<WatermarkLayer>) =>
-    commitEdit(prev => edit(prev, { watermarks: { [id]: patch } }))
+    effectiveRecipe.watermarks.find(w => w.id === id)?.locked
+      ? setError('水印已锁定，请先在图层中解锁。')
+      : commitEdit(prev => edit(prev, { watermarks: { [id]: patch } }))
   const updateTextLayer = (id: string, patch: TextOverride) => {
+    if (effectiveRecipe.texts.find(t => t.id === id)?.locked) return
     setHandlesHidden(false)
     commitEdit(prev => edit(prev, { texts: { [id]: patch } }))
   }
@@ -619,7 +635,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
 
-      if (overwriteOpen) return
+      if (overwriteOpen || target?.closest('dialog')) return
       if (saveAllOpen || saveRecipeOpen || recentOpen) {
         if (event.key === 'Escape' && !event.isComposing) setRecentOpen(false)
         if (event.key === 'Escape' && !event.isComposing) {
@@ -628,6 +644,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         }
         return
       }
+      if (batchViewOpen) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !isEditable) {
         event.preventDefault()
         if (event.shiftKey) setHistory((h) => redoHistory(h))
@@ -652,7 +669,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen, overwriteOpen])
+  }, [queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen, overwriteOpen, batchViewOpen])
 
   // ---- Import / Queue management ----
   const appendFiles = (files: StudioInput[]) => {
@@ -777,6 +794,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       return
     }
 
+    if (hitTestCanvas(hitBoxesRef.current, pt.x, pt.y, true)?.locked) return
     // Background drag -> crop offset adjustment when cover/contain has slack
     if (effectiveRecipe.resize_crop.enabled && (placement.slackX > 0 || placement.slackY > 0)) {
       event.currentTarget.setPointerCapture(event.pointerId)
@@ -801,7 +819,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   const startLayerTransform = (event: ReactPointerEvent<HTMLButtonElement>, handle: TextHandle) => {
     const layer = layerBox?.kind === 'text' ? activeTxt : activeWm
-    if (!layerBox || !layer || !canvasRef.current || !event.isPrimary || event.button !== 0) return
+    if (!layerBox || !layer || layer.locked || !canvasRef.current || !event.isPrimary || event.button !== 0) return
     event.preventDefault()
     const pt = pointerToLogical(event)
     if (!pt) return
@@ -874,16 +892,23 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
 
     if (drag.id && drag.anchor) {
-      const targetX = drag.startElemX + dx
-      const targetY = drag.startElemY + dy
+      const moving = {
+        id: drag.id, kind: drag.kind, x: drag.startElemX + dx, y: drag.startElemY + dy,
+        w: drag.elemW, h: drag.elemH, rotation: drag.rotation,
+      }
+      const scale = placement.canvasW / Math.max(1, event.currentTarget.getBoundingClientRect().width)
+      const aligned = snapping && !event.altKey
+        ? snapLayer(moving, hitBoxesRef.current, placement.canvasW, placement.canvasH, 5 * scale)
+        : { ...moving, guides: {} }
+      setGuides(aligned.guides)
       const nextOffsets = inverseAnchorOffset(
         placement.canvasW,
         placement.canvasH,
         drag.elemW,
         drag.elemH,
         drag.anchor,
-        targetX,
-        targetY,
+        aligned.x,
+        aligned.y,
         drag.rotation,
       )
       const key = drag.kind === 'watermark' ? 'watermarks' : 'texts'
@@ -895,6 +920,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const handleCanvasPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     const drag = dragStateRef.current
     if (drag) {
+      setGuides({})
       dragStateRef.current = null
       if (!drag.handle && drag.id && event.type !== 'pointercancel') {
         if (drag.kind === 'text') selectText(drag.id)
@@ -1152,7 +1178,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     // click gesture BEFORE creating/running the async batch so Chrome/Edge never
     // rejects showDirectoryPicker() after user activation expires.
     let prePickedDir: FileSystemDirectoryHandle | undefined
-    if (exportIntent === 'folder') {
+    if (!reviewFirst && exportIntent === 'folder') {
       try {
         prePickedDir = await pickLocalExportDirectory()
       } catch (err) {
@@ -1169,7 +1195,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     setFolderExportResult(null)
     setOverwritten(new Set())
     setBatchStatus(null)
-    setResultPage(0)
+    setSelection(null)
+    setResultFilter('all')
     setBatchUploadProgress({ done: 0, total: selectedQueue.length })
 
     const controller = new AbortController()
@@ -1208,7 +1235,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       if (finished.failed || finished.cancelled) {
         setError(`成功 ${finished.succeeded} / ${finished.total} 张，已暂停自动导出。可重试失败项或只导出成功项。`)
       } else if (finished.status === 'done' && finished.succeeded > 0) {
-        if (exportIntent === 'zip') {
+        if (reviewFirst) {
+          setNotice('处理完成。点击缩略图查看成品，勾选图片可限定导出范围。')
+        } else if (exportIntent === 'zip') {
           triggerStudioZipDownload(finished.batch_id)
           setNotice(`已完成 ${finished.succeeded} 张处理，已触发 ZIP 下载`)
         } else if (exportIntent === 'folder') {
@@ -1288,7 +1317,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         setFolderExportResult(null)
       }
       batchIdRef.current = id
-      setResultPage(0)
+      setSelection(null)
+      setResultFilter('all')
       setBatchUploadProgress(null)
       setBatchViewOpen(true)
       setBatchStatus(status)
@@ -1305,8 +1335,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
   }
 
-  const pageSize = 50
-  const pageCount = Math.ceil((batchStatus?.items.length ?? 0) / pageSize)
+  const visibleResults = filterResults(batchStatus?.items ?? [], resultFilter)
+  const exportTargets = exportableResults(visibleResults, selection)
+  const exportIndices = exportTargets.map(i => i.index)
   const retryable = batchStatus?.items.filter(i => i.status === 'failed' || i.status === 'cancelled').map(i => i.index) ?? []
   const queueByUid = useMemo(() => new Map(queue.map(q => [q.uid, q])), [queue])
   const linkedSource = (index: number) => queueByUid.get(batchLaunchItemsRef.current.get(index) ?? '')
@@ -1390,12 +1421,12 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
   }
 
-  const pendingOriginals = batchStatus?.items.filter(item => item.status === 'done' && !overwritten.has(item.index)) ?? []
+  const pendingOriginals = exportTargets.filter(item => !overwritten.has(item.index))
   const overwriteJobs: OriginalJob[] = pendingOriginals.flatMap(item => {
     const source = linkedSource(item.index)
     return source ? [{ source, item }] : []
   })
-  const overwriteProblem = pendingOriginals.length !== overwriteJobs.length
+  const overwriteProblem = !pendingOriginals.length ? '' : pendingOriginals.length !== overwriteJobs.length
     ? '无法重新关联这批原图，请下载 ZIP 或导出到文件夹。'
     : overwriteIssue(overwriteJobs.map(job => job.source)) ||
       (overwriteJobs.some(({ item, source }) => originalFormat(source.file.name) !== item.format)
@@ -1623,6 +1654,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             disabled={batchRunning || !!exportBusy} aria-label="最近任务" title="最近任务">
             <History size={16} />最近任务
           </button>
+          {batchViewOpen && batchStatus ? <strong>成品检查</strong> : <>
           <button
             type="button"
             className="studio-btn"
@@ -1652,11 +1684,12 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           >
             <Download size={16} />{batchRunning ? '批处理中…' : `保存全部${queue.length ? ` (${queue.length})` : ''}`}
           </button>
+          </>}
         </div>
       </header>
 
       {/* ---------------- Main Body ---------------- */}
-      <div className={`studio-body ${drawerOpen ? '' : 'is-collapsed'} ${inspecting || inspectingWm ? 'has-inspector' : ''}`}>
+      <div className={`studio-body ${batchViewOpen && batchStatus ? 'is-review' : ''} ${drawerOpen ? '' : 'is-collapsed'} ${inspecting || inspectingWm ? 'has-inspector' : ''}`}>
         <nav className="studio-rail" aria-label="模板工坊功能分类">
           {tools.map(([tab, label, Icon]) => (
             <button key={tab} type="button"
@@ -1672,6 +1705,15 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           {perImageMode && (showSection('recipes') || showSection('compression')) && (
             <div className="studio-warning-box">套用配方和输出设置会应用到整批图片。</div>
           )}
+          {category === 'layers' && <StudioLayers recipe={effectiveRecipe} override={currentOverride} local={perImageMode}
+            snap={snapping} toggle={() => setSnapping(v => !v)}
+            select={(kind, id) => {
+              if (kind === 'texts') selectText(id)
+              else selectWatermark(id)
+              setCategory('layers')
+            }}
+            lock={(kind, id, locked) => commitEdit(prev => edit(prev, { [kind]: { [id]: { locked } } }))}
+            move={(kind, id, step) => commitEdit(prev => moveStudioLayer(prev, selectedUid, perImageMode, kind, id, step))}/>}
           {/* 1. 团队配方库 */}
           {showSection('recipes') && (
             <section className={`studio-section ${activeRecipeId ? 'is-enabled' : ''}`}>
@@ -1851,6 +1893,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                         >
                           <span>
                             水印 {idx + 1} · {w.mode === 'tile' ? '平铺' : '单点'}
+                            {currentOverride?.watermarks?.[w.id] && (currentOverride.watermarks[w.id].added ? ' · 仅本张' : ' · 本张微调')}
+                            {w.locked && ' · 已锁'}
                             {!w.enabled ? '（已隐藏）' : ''}
                             {w.source_type === 'logo' && w.logo_id && !logos.some((l) => l.id === w.logo_id)
                               ? ' · ⚠ Logo 已删除'
@@ -1860,7 +1904,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                             <button
                               type="button"
                               className="studio-icon"
-                              aria-label={`${w.enabled ? '隐藏' : '显示'}水印 ${idx + 1}`}
+                              disabled={w.locked} aria-label={`${w.enabled ? '隐藏' : '显示'}水印 ${idx + 1}`}
                               onClick={(e) => {
                                 e.stopPropagation()
                                 updateWatermarkLayer(w.id, { enabled: !w.enabled })
@@ -1871,7 +1915,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                             <button
                               type="button"
                               className="studio-icon"
-                              aria-label={`删除水印 ${idx + 1}`}
+                              disabled={w.locked} aria-label={`删除水印 ${idx + 1}`}
                               onClick={(e) => {
                                 e.stopPropagation()
                                 commitEdit(prev => removeStudioLayer(prev, selectedUid, perImageMode, 'watermarks', w.id))
@@ -1903,7 +1947,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                 <ChevronDown size={16} />
               </button>
               {openSections.texts && (
-                <TextTools layers={effectiveRecipe.texts} active={activeTxt} add={addText} select={selectText}
+                <TextTools changes={currentOverride?.texts} layers={effectiveRecipe.texts} active={activeTxt} add={addText} select={selectText}
                   update={updateTextLayer} remove={removeText} />
               )}
             </section>
@@ -2049,6 +2093,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                 onClick={() => setPerImageMode(false)}>批量编辑</button>
               <button type="button" className={`studio-toggle-chip ${perImageMode ? 'is-active' : ''}`}
                 disabled={!selectedItem} onClick={() => setPerImageMode(true)}>仅当前图</button>
+              {queue.length > 1 && <button className="studio-btn" type="button" disabled={!selectedItem || importLocked}
+                onClick={() => setCopyOpen(true)} title="复制当前图设置到指定图片">复制设置</button>}
               {hasImageOverride(currentOverride) && (
                 <button type="button" className="studio-btn studio-btn-ghost" onClick={resetCurrentImageOverride}>重置本张</button>
               )}
@@ -2148,79 +2194,26 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                       onClick={() => void handleRetryFailedItems(retryable, true)}>按当前设置重做未完成项</button>}
                   </div>
                 )}
-                <div className="studio-batch-items">
-                  {batchStatus.items.slice(resultPage * pageSize, (resultPage + 1) * pageSize).map((item) => (
-                    <div key={item.index} className="studio-batch-row">
-                      <span className="studio-value-tag">#{String(item.index).padStart(2, '0')}</span>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--ink)' }}>
-                          {overwritten.has(item.index) ? item.original_name : item.output_name || item.original_name}
-                        </div>
-                        <small className="studio-muted">
-                          {formatBytes(item.original_bytes)}
-                          {item.output_bytes != null ? ` → ${formatBytes(item.output_bytes)}` : ''}
-                          {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
-                          {item.format && ' · ' + qualityLabel(item.format, item.quality, item.has_alpha, item.subsampling)}
-                          {item.luma_priority ? ' · 亮度优先' : ''}
-                          {item.error ? ` · ${item.error}` : ''}
-                        </small>
-                        {item.warnings && item.warnings.length > 0 && (
-                          <div className="studio-warning-inline">⚠ {item.warnings.join('；')}</div>
-                        )}
-                      </div>
-                      <span
-                        className={`studio-status-pill ${
-                          item.status === 'done' ? 'is-done' : item.status === 'failed' ? 'is-failed' : 'is-working'
-                        }`}
-                      >
-                        {item.status === 'done'
-                          ? '完成'
-                          : item.status === 'failed'
-                            ? '失败'
-                            : item.status === 'cancelled'
-                              ? '已取消'
-                              : item.status === 'processing'
-                                ? '渲染中'
-                                : '排队中'}
-                      </span>
-                      <div>
-                        {(item.status === 'failed' || item.status === 'cancelled') && batchStatus.status !== 'cancelling' ? (
-                          <div className="studio-batch-retries">
-                            <button type="button" className="studio-btn" disabled={batchRunning || !!exportBusy || batchStatus.status === 'uploading'}
-                              onClick={() => void handleRetryFailedItems([item.index], false)}>原设置重试</button>
-                            {linkedSource(item.index) && <button type="button" className="studio-btn" disabled={batchRunning || !!exportBusy || batchStatus.status === 'uploading'}
-                              onClick={() => void handleRetryFailedItems([item.index], true)}>按当前设置重做</button>}
-                          </div>
-                        ) : overwritten.has(item.index) ? (
-                          <span className="studio-success">已覆盖原图</span>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {pageCount > 1 && <div className="studio-batch-retries">
-                  <button type="button" className="studio-btn" disabled={!resultPage} onClick={() => setResultPage(n => n - 1)}>上一页</button>
-                  第 {resultPage + 1} / {pageCount} 页
-                  <button type="button" className="studio-btn" disabled={resultPage >= pageCount - 1} onClick={() => setResultPage(n => n + 1)}>下一页</button>
-                  {retryable.length > 0 && <button type="button" className="studio-btn" onClick={() =>
-                    setResultPage(Math.floor(batchStatus.items.findIndex(i => i.index === retryable[0]) / pageSize))}>定位首张未完成图片</button>}
-                </div>}
+                <StudioResults key={batchStatus.batch_id} items={batchStatus.items} visible={visibleResults}
+                  filter={resultFilter} setFilter={setResultFilter} selection={selection} setSelection={setSelection}
+                  busy={batchRunning || !!exportBusy || batchStatus.status === 'uploading'} overwritten={overwritten}
+                  source={index => linkedSource(index)?.url} retry={(index, current) => void handleRetryFailedItems([index], current)}/>
 
                 {!batchRunning && batchStatus.succeeded > 0 && batchStatus.status !== 'uploading' && (
                   <>
                     <div className="studio-batch-exports">
-                      <button type="button" className="studio-btn studio-btn-primary" disabled={!!exportBusy}
-                        onClick={() => triggerStudioZipDownload(batchStatus.batch_id)}>
-                        <FileArchive size={15}/>下载 ZIP 压缩包 ({batchStatus.succeeded} 张)
+                      <strong>{selection === null ? '将导出当前范围内' : '已勾选'} {exportTargets.length} 张</strong>
+                      <button type="button" className="studio-btn studio-btn-primary" disabled={!!exportBusy || !exportIndices.length}
+                        onClick={() => triggerStudioZipDownload(batchStatus.batch_id, exportIndices)}>
+                        <FileArchive size={15}/>下载 ZIP 压缩包 ({exportTargets.length} 张)
                       </button>
                       <button type="button" className="studio-btn" disabled={!!exportBusy || !!overwriteProblem || !pendingOriginals.length}
                         title={overwriteProblem || '保留原文件名，写入前再次确认'}
                         onClick={() => setOverwriteOpen(true)}>
-                        <Replace size={15}/>{!pendingOriginals.length ? '已覆盖原图' : overwritten.size ? `覆盖剩余 ${pendingOriginals.length} 张` : '覆盖原图'}
+                        <Replace size={15}/>{!pendingOriginals.length && exportTargets.length ? '已覆盖原图' : overwritten.size && pendingOriginals.length ? `覆盖剩余 ${pendingOriginals.length} 张` : '覆盖原图'}
                       </button>
-                      <button type="button" className="studio-btn" disabled={!!exportBusy || !canExportToLocalFolder()}
-                        onClick={() => void handleExportLocalFolder(batchStatus)}
+                      <button type="button" className="studio-btn" disabled={!!exportBusy || !exportIndices.length || !canExportToLocalFolder()}
+                        onClick={() => void handleExportLocalFolder(batchStatus, undefined, exportIndices)}
                         title={canExportToLocalFolder() ? '直接保存到所选文件夹，同名自动编号' : '需桌面版 Chrome 或 Edge'}>
                         <FolderOpen size={15}/>{exportBusy === 'folder' ? '正在写入文件夹…' : '导出到文件夹'}
                       </button>
@@ -2255,6 +2248,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                 }} />
             ) : selectedItem ? (
               <div className="studio-canvas-frame" style={canvasStyle}>
+                {guides.x !== undefined && <i aria-hidden="true" className="studio-snap-x" style={{ left: (guides.x / canvasW * 100) + '%' }}/>}
+                {guides.y !== undefined && <i aria-hidden="true" className="studio-snap-y" style={{ top: (guides.y / canvasH * 100) + '%' }}/>}
                 {serverPreview ? (
                   <img className="studio-server-preview-img" src={serverPreview.url} alt="成品预览" />
                 ) : (
@@ -2276,7 +2271,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                     }}
                   />
                 )}
-                {(inspecting || inspectingWm) && !handlesHidden && !showOriginal && !serverPreview && layerBox && layerBox.id === selectedCanvasLayer?.id && (
+                {(inspecting || inspectingWm) && !handlesHidden && !showOriginal && !serverPreview && layerBox && !layerBox.locked && layerBox.id === selectedCanvasLayer?.id && (
                   <div className="studio-text-selection" style={{
                     left: `${100 * layerBox.x / canvasW}%`, top: `${100 * layerBox.y / canvasH}%`,
                     width: `${100 * layerBox.w / canvasW}%`, height: `${100 * layerBox.h / canvasH}%`,
@@ -2394,7 +2389,16 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             </div>
           )}
         </section>
-        {inspectingWm && (
+        {((inspecting && activeTxt.locked) || (inspectingWm && activeWm.locked)) &&
+          <aside className="studio-inspector studio-locked">
+            <strong>图层已锁定</strong>
+            <button type="button" className="studio-btn" onClick={() => {
+              if (inspecting) commitEdit(prev => edit(prev, { texts: { [activeTxt.id]: { locked: false } } }))
+              if (inspectingWm) commitEdit(prev => edit(prev, { watermarks: { [activeWm.id]: { locked: false } } }))
+            }}>解锁图层</button>
+            <button type="button" className="studio-btn" onClick={() => setSelectedCanvasLayer(null)}>关闭</button>
+          </aside>}
+        {inspectingWm && !activeWm.locked && (
           <StudioWatermarkPanel layer={activeWm} missing={activeWmMissingLogo}
             update={patch => updateWatermarkLayer(activeWm.id, patch)}
             replace={() => openImageWatermark(activeWm.id)}
@@ -2404,7 +2408,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             } : undefined}
             close={() => setSelectedCanvasLayer(null)} />
         )}
-        {inspecting && (
+        {inspecting && !activeTxt.locked && (
           <StudioTextPanel key={activeTxt.id} layer={activeTxt} fonts={fonts} defaultFontId={defaultFontId}
             fontState={fontStates[activeTxt.font_id || defaultFontId]} retryFont={loadFont}
             width={canvasW} height={canvasH} update={(patch) => updateTextLayer(activeTxt.id, patch)}
@@ -2550,6 +2554,12 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         </div>
       )}
 
+      {copyOpen && selectedItem && <CopySettings source={selectedItem} queue={queue} overrides={editState.overrides}
+        close={() => setCopyOpen(false)} apply={(targets, groups) => {
+          commitEdit(prev => copyImageSettings(prev, selectedItem.uid, targets, groups))
+          setCopyOpen(false)
+          setNotice('已复制设置到 ' + targets.length + ' 张图片，可撤销。')
+        }}/>}
       {overwriteOpen && <dialog ref={confirmRef} className="studio-overwrite-dialog" aria-labelledby="studio-overwrite-heading"
         onCancel={event => {
           event.preventDefault()
@@ -2663,13 +2673,15 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             {overwriteMode ? <div className="studio-warning-box">
               这次按原格式处理，忽略输出命名。完成后可核对清单再确认覆盖，重要原图请先备份。
             </div> : namingControls}
+            <label className="studio-review-first"><input type="checkbox" checked={reviewFirst}
+              onChange={e => setReviewFirst(e.target.checked)}/>导出前先检查成品，可勾选部分图片</label>
 
             <div className="studio-modal-actions">
               <button type="button" className="studio-btn" onClick={() => setSaveAllOpen(false)}>
                 取消
               </button>
               <button type="button" className="studio-btn studio-btn-primary" disabled={!canSubmit || importLocked || (exportIntent === 'folder' && !canExportToLocalFolder())} onClick={() => void handleStartBatch()}>
-                {overwriteMode ? '开始处理，稍后确认覆盖' : exportIntent === 'folder' ? '选择文件夹并开始处理' : '处理并下载 ZIP'}
+                {reviewFirst ? '开始处理并检查' : overwriteMode ? '开始处理，稍后确认覆盖' : exportIntent === 'folder' ? '选择文件夹并开始处理' : '处理并下载 ZIP'}
               </button>
             </div>
           </div>

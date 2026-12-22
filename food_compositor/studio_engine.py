@@ -403,6 +403,8 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
             raise ValueError("水印 scale_base 必须是 short_edge 或 width")
         watermarks.append({
             "id": layer_id,
+            "z_index": _as_int(item.get("z_index"), 0, -1000000, 1000000, "水印层级"),
+            "locked": _as_bool(item.get("locked"), False),
             "enabled": _as_bool(item.get("enabled"), True),
             "source_type": source_type,
             "logo_id": logo_id,
@@ -456,6 +458,8 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
             raise ValueError("文字 overflow_mode 必须是 wrap 或 shrink")
         texts.append({
             "id": layer_id,
+            "z_index": _as_int(item.get("z_index"), 1000, -1000000, 1000000, "文字层级"),
+            "locked": _as_bool(item.get("locked"), False),
             "enabled": _as_bool(item.get("enabled"), True),
             "content": content,
             "font_id": font_id,
@@ -1555,9 +1559,14 @@ def render_studio_image(
             rgba.close()
         del rgba
         check_cancelled()
-        enlarged_logo = _apply_watermarks(canvas, effective["watermarks"], logo_paths or {}, temp_assets or {})
-        check_cancelled()
-        _apply_texts(canvas, effective["texts"], font_specs or {}, fallback_font)
+        # Stable ties preserve the v1 stacking order, including local additions.
+        enlarged_logo = False
+        layers = [(layer, kind) for kind in ("watermarks", "texts") for layer in effective[kind]]
+        for layer, kind in sorted(layers, key=lambda entry: entry[0]["z_index"]):
+            if kind == "watermarks":
+                enlarged_logo |= _apply_watermarks(canvas, [layer], logo_paths or {}, temp_assets or {})
+            else:
+                _apply_texts(canvas, [layer], font_specs or {}, fallback_font)
         check_cancelled()
         output_bytes, meta = _encode_output(canvas, effective, source_format, source_had_alpha)
         if enlarged_logo:

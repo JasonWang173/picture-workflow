@@ -51,6 +51,8 @@ export interface StudioPreviewResult {
 }
 
 export interface StudioBatchItemStatus {
+  has_thumbnail?: boolean
+  target_kb?: number | null
   index: number
   status: 'queued' | 'processing' | 'done' | 'failed' | 'cancelled'
   original_name: string
@@ -70,6 +72,26 @@ export interface StudioBatchItemStatus {
   has_override: boolean
   error: string | null
   output_url: string | null
+}
+
+export type ResultFilter = 'all' | 'unfinished' | 'over' | 'warnings'
+
+export function overTarget(item: StudioBatchItemStatus) {
+  if (item.status !== 'done') return false
+  return item.target_kb != null && item.output_bytes != null
+    ? item.output_bytes >= item.target_kb * 1000
+    : !!item.warnings?.some(w => /超出\s*\d+KB/.test(w))
+}
+
+export function filterResults(items: StudioBatchItemStatus[], filter: ResultFilter) {
+  if (filter === 'unfinished') return items.filter(i => i.status === 'failed' || i.status === 'cancelled')
+  if (filter === 'over') return items.filter(overTarget)
+  if (filter === 'warnings') return items.filter(i => i.warnings?.length)
+  return items
+}
+
+export function exportableResults(visible: StudioBatchItemStatus[], selection: Set<number> | null) {
+  return visible.filter(i => i.status === 'done' && i.output_url && (selection === null || selection.has(i.index)))
 }
 
 export interface StudioBatchStatus {
@@ -631,6 +653,7 @@ export async function runStreamingStudioBatch(params: {
 // ---------------------------------------------------------------------------
 
 export function triggerStudioZipDownload(batchId: string, indices?: number[]): void {
+  if (indices && !indices.length) return
   const query = indices && indices.length ? `?indices=${indices.join(',')}` : ''
   const link = document.createElement('a')
   link.href = `/api/studio/batches/${encodeURIComponent(batchId)}/download${query}`

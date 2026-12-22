@@ -149,6 +149,26 @@ def _render_studio_preview_worker(
     )
 
 
+def _result_thumbnail(data: bytes, dest: Path) -> bool:
+    """Build once in the bounded worker from the final pixels, never on a GET."""
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        ensure_space(dest.parent, 192 * 1024)
+        with Image.open(io.BytesIO(data)) as image:
+            image.draft("RGB", (224, 160))
+            image.thumbnail((224, 160), Image.Resampling.BILINEAR)
+            image.save(tmp, "PNG", compress_level=2)
+        tmp.replace(dest)
+        return True
+    except (OSError, ValueError, MemoryError, Image.DecompressionBombError):
+        # A missing thumbnail must not invalidate a successfully written deliverable.
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # The batch cleanup also covers orphaned thumbnail files.
+        return False
+
+
 def _render_studio_item_worker(
     source_path: str,
     output_dir: str,
@@ -185,7 +205,10 @@ def _render_studio_item_worker(
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-        return {**meta, "output_file": final_name}
+        has_thumb = _result_thumbnail(data, dest.with_suffix(".thumb.png"))
+        comp = recipe.get("compression", {})
+        limit = comp.get("target_kb") if comp.get("enabled") and comp.get("mode") == "target_kb" else None
+        return {**meta, "output_file": final_name, "has_thumbnail": has_thumb, "target_kb": limit}
 
     if cancel_marker:
         with cancellation_scope(cancel_marker):
@@ -461,6 +484,8 @@ class StudioJobs:
                 "output_name": item.get("output_name"),
                 "original_bytes": int(item.get("original_bytes", 0)),
                 "output_bytes": item.get("output_bytes"),
+                "target_kb": item.get("target_kb"),
+                "has_thumbnail": bool(st == "done" and item.get("has_thumbnail")),
                 "width": item.get("width"),
                 "height": item.get("height"),
                 "original_width": item.get("original_width"),
@@ -631,6 +656,8 @@ class StudioJobs:
                                     state.get("sequence_start", 1),
                                 )
                                 item["output_bytes"] = int(meta["bytes"])
+                                item["target_kb"] = meta.get("target_kb")
+                                item["has_thumbnail"] = meta.get("has_thumbnail", False)
                                 item["width"] = int(meta["width"])
                                 item["height"] = int(meta["height"])
                                 item["original_width"] = int(meta.get("original_width", 0))
@@ -1678,7 +1705,8 @@ class StudioJobs:
                     )
 
         @router.get("/batches/{batch_id}/items/{index}/output")
-        def get_item_output(batch_id: str, index: int, request: Request, download: bool = False) -> FileResponse:
+        def get_item_output(batch_id: str, index: int, request: Request, download: bool = False,
+                            thumbnail: bool = False) -> FileResponse:
             batch_dir, state = self._owned_state(batch_id, request)
             item = state["items"].get(str(index))
             if item is None or item.get("status") != "done" or not item.get("output_file"):
@@ -1692,6 +1720,11 @@ class StudioJobs:
                 "Cache-Control": "private, no-store",
                 "X-Content-Type-Options": "nosniff",
             }
+            if thumbnail:
+                thumb = output_path.with_suffix(".thumb.png")
+                if not item.get("has_thumbnail") or thumb.is_symlink() or not thumb.is_file():
+                    raise HTTPException(status_code=404, detail="缩略图不可用，请查看完整成品")
+                return FileResponse(thumb, media_type="image/png", headers=headers)
             if download:
                 headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(out_name, safe='')}"
             return FileResponse(output_path, media_type=media_type, headers=headers)
@@ -1705,8 +1738,9 @@ class StudioJobs:
         ) -> FileResponse:
             batch_dir, state = self._owned_state(batch_id, request)
             selected_set: set[int] | None = None
-            if indices is not None and indices.strip():
-                if not re.fullmatch(r"[1-9][0-9]*(,[1-9][0-9]*)*", indices.strip()):
+            if indices is not None:
+                if (len(indices) > self.max_files * 10
+                        or not re.fullmatch(r"[1-9][0-9]{0,8}(,[1-9][0-9]{0,8})*", indices.strip())):
                     raise HTTPException(status_code=400, detail="indices 参数格式不正确")
                 selected_set = {int(part) for part in indices.strip().split(",")}
 
@@ -1718,6 +1752,8 @@ class StudioJobs:
             ]
             if not done_items:
                 raise HTTPException(status_code=409, detail="当前批次没有可下载的已完成图片")
+            if selected_set is not None and len(done_items) != len(selected_set):
+                raise HTTPException(status_code=409, detail="所选图片尚未全部完成，请刷新后重试")
 
             beijing = timezone(timedelta(hours=8))
             day_tag = datetime.now(beijing).strftime("%Y%m%d")
@@ -1731,7 +1767,7 @@ class StudioJobs:
                     for item in done_items:
                         src = (batch_dir / "outputs" / Path(item["output_file"]).name).resolve()
                         if src.parent != (batch_dir / "outputs").resolve() or not src.is_file():
-                            continue
+                            raise HTTPException(status_code=409, detail="部分成品已过期，请重新处理")
                         member_name = item.get("output_name") or src.name
                         if member_name in used_names:
                             p = Path(member_name)

@@ -19,6 +19,81 @@ const canvasMod = await load('studioCanvas')
 const requestMod = await load('studioRequest')
 const fontMod = await load('studioFonts')
 const checks = await load('studioPreflight')
+const styles = await load('studioStyles')
+
+test('layer stack respects legacy order, local additions, undo and locked layers', () => {
+  const recipe = recipeMod.normalizeRecipe({
+    watermarks: [{ id: 'a' }, { id: 'b' }], texts: [{ id: 'normal' }, { id: 'locked', locked: true }],
+  })
+  const order = r => recipeMod.orderedLayers(r).map(e => e.layer.id)
+  const state = { recipe, overrides: {} }
+  assert.deepEqual(order(recipe), ['a', 'b', 'normal', 'locked'])
+  assert.equal(recipeMod.moveStudioLayer(state, '1', false, 'texts', 'locked', -1), state)
+  const moved = recipeMod.moveStudioLayer(state, '1', false, 'watermarks', 'b', 1)
+  assert.deepEqual(order(moved.recipe), ['a', 'normal', 'b', 'locked'])
+  assert.deepEqual(order(recipeMod.normalizeRecipe(JSON.parse(JSON.stringify(moved.recipe)))), order(moved.recipe))
+  assert.deepEqual(moved.overrides, {})
+  const added = recipeMod.editStudio(state, '1', true, { texts: { special: { content: '仅本张', added: true } } })
+  const local = recipeMod.moveStudioLayer(added, '1', false, 'texts', 'special', -1)
+  assert.equal(local.recipe, recipe)
+  assert.deepEqual(order(recipeMod.mergeRecipeOverride(recipe, local.overrides['1'])), ['a', 'b', 'normal', 'special', 'locked'])
+  assert.equal(recipeMod.undoHistory(recipeMod.pushHistory(recipeMod.createHistory(added), local)).present, added)
+})
+
+test('copy settings replaces only chosen groups, copies local-only layers independently and can reset to shared', () => {
+  const recipe = recipeMod.createDefaultRecipe()
+  const original = { recipe, overrides: {
+    a: { texts: { tx: { added: true, content: '早安' } }, resize_crop: { percent: 125 } },
+    b: { texts: { other: { added: true, content: '晚安' } }, watermarks: { logo: { enabled: false } } },
+    c: { resize_crop: { percent: 80 } },
+  } }
+  const next = recipeMod.copyImageSettings(original, 'a', ['b', 'c'], ['texts'])
+  assert.deepEqual(next.overrides.b.texts, original.overrides.a.texts)
+  assert.notEqual(next.overrides.b.texts.tx, next.overrides.c.texts.tx)
+  assert.equal(next.overrides.b.watermarks.logo.enabled, false)
+  assert.equal(next.overrides.c.resize_crop.percent, 80)
+  assert.equal(next.recipe, original.recipe)
+  assert.equal(original.overrides.b.texts.other.content, '晚安')
+  const reset = recipeMod.copyImageSettings(next, 'd', ['b', 'c'], ['texts', 'resize_crop'])
+  assert.equal(reset.overrides.c, undefined)
+  assert.deepEqual(reset.overrides.b, { watermarks: original.overrides.b.watermarks })
+  assert.equal(recipeMod.undoHistory(recipeMod.pushHistory(recipeMod.createHistory(original), next)).present, original)
+})
+
+test('snap compares rotated bounds to neighbouring layers and canvas, excluding self and locked hit targets', () => {
+  const box = { id: 'm', kind: 'text', x: 43, y: 9, w: 20, h: 10, rotation: 90, anchor: 'center' }
+  const ref = { ...box, id: 'r', kind: 'watermark', x: 20, y: 22, rotation: 0, locked: true }
+  assert.deepEqual(canvasMod.snapLayer(box, [box, ref], 100, 100, 4), { x: 40, y: 7, guides: { x: 50, y: 22 } })
+  assert.deepEqual(canvasMod.snapLayer(box, [box, ref], 100, 100, 1).guides, {})
+  assert.equal(canvasMod.hitTestCanvas([ref], 27, 25), null)
+  assert.equal(canvasMod.hitTestCanvas([ref], 27, 25, true), ref)
+})
+
+test('style shelf preserves type effects but never copies text, lock state, position or unrelated stored fields', () => {
+  const tx = recipeMod.createDefaultText({ content: '私密文案', locked: true, shadow_enabled: true, stroke_size: 7, z_index: 88 })
+  const style = styles.readStyle({ ...tx, unknown: 'unexpected' })
+  assert.equal(style.stroke_size, 7)
+  assert.equal(style.shadow_enabled, true)
+  for (const key of ['id', 'content', 'anchor', 'offset_x_pct', 'rotation', 'locked', 'z_index', 'unknown']) assert.ok(!(key in style))
+  for (const invalid of [{ font_size_pct: 501 }, { color: 'url(file)' }, { shadow_opacity: -1 }, { bg_color: 3 }]) {
+    assert.equal(styles.readStyle({ ...tx, ...invalid }), null)
+  }
+})
+
+test('filtered exports never widen a selection, including a cleared selection and exact strict KB threshold', () => {
+  const row = { status: 'done', output_url: '/image', output_bytes: 49999, target_kb: 50 }
+  const items = [{ ...row, index: 1 }, { ...row, index: 2, output_bytes: 50000 },
+    { index: 3, status: 'failed' }, { index: 4, status: 'cancelled' },
+    { ...row, index: 5, target_kb: null, warnings: ['超出 30KB 上限'] }]
+  const over = requestMod.filterResults(items, 'over')
+  assert.deepEqual(over.map(i => i.index), [2, 5])
+  assert.deepEqual(requestMod.filterResults(items, 'unfinished').map(i => i.index), [3, 4])
+  assert.deepEqual(requestMod.exportableResults(over, null), over)
+  assert.deepEqual(requestMod.exportableResults(over, new Set([1, 5])), [items[4]])
+  assert.deepEqual(requestMod.exportableResults(items, new Set()), [])
+  assert.deepEqual(requestMod.exportableResults(items, new Set([3, 4])), [])
+  requestMod.triggerStudioZipDownload('id', []) // No document access and no fallback to a full ZIP.
+})
 
 test('preflight checks every image using its own edits, deduplicates glyphs and skips hidden watermark files', async () => {
   const recipe = recipeMod.createDefaultRecipe()

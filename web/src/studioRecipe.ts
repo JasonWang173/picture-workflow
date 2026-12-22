@@ -82,6 +82,8 @@ export interface ResizeCropConfig {
 }
 
 export interface WatermarkLayer {
+  locked?: boolean
+  z_index?: number
   id: string
   enabled: boolean
   source_type: 'logo' | 'temp'
@@ -101,6 +103,8 @@ export interface WatermarkLayer {
 }
 
 export interface TextLayer {
+  locked?: boolean
+  z_index?: number
   id: string
   enabled: boolean
   content: string
@@ -400,6 +404,54 @@ export function editStudio(
     }
   }
   return setOverride(next, uid, remaining)
+}
+
+export function orderedLayers(recipe: StudioRecipe) {
+  const layers = [
+    ...recipe.watermarks.map(layer => ({ kind: 'watermarks' as const, layer })),
+    ...recipe.texts.map(layer => ({ kind: 'texts' as const, layer })),
+  ]
+  const z = ({ layer, kind }: typeof layers[number]) => layer.z_index ?? (kind === 'texts' ? 1000 : 0)
+  return layers.sort((a, b) => z(a) - z(b))
+}
+
+export function hasLocalOrder(override?: ImageOverride) {
+  return (['texts', 'watermarks'] as const).some(kind =>
+    Object.values(override?.[kind] ?? {}).some(p => p.added || p.z_index !== undefined))
+}
+
+export function moveStudioLayer(state: StudioEditState, uid: string | null, local: boolean,
+  kind: 'texts' | 'watermarks', id: string, step: 1 | -1) {
+  const current = uid ? state.overrides[uid] : undefined
+  const layers = orderedLayers(mergeRecipeOverride(state.recipe, current))
+  const at = layers.findIndex(entry => entry.kind === kind && entry.layer.id === id)
+  if (at < 0 || layers[at].layer.locked || !layers[at + step]) return state
+  const [moving] = layers.splice(at, 1)
+  layers.splice(at + step, 0, moving)
+  const patch: ImageOverride = { texts: {}, watermarks: {} }
+  layers.forEach((entry, i) => {
+    patch[entry.kind]![entry.layer.id] = { z_index: (i + 1) * 10 }
+  })
+  return editStudio(state, uid, local || hasLocalOrder(current), patch)
+}
+
+// A missing group means "use the shared recipe". Other target groups are untouched.
+export function copyImageSettings(state: StudioEditState, source: string, targets: string[], groups: (keyof ImageOverride)[]) {
+  if (!groups.length || !targets.length) return state
+  const overrides = { ...state.overrides }
+  for (const uid of targets) {
+    if (uid === source) continue
+    const next = { ...overrides[uid] }
+    for (const group of groups) {
+      delete next[group]
+      const value = overrides[source]?.[group]
+      if (value) Object.assign(next, { [group]: structuredClone(value) })
+    }
+    const clean = pruneEmptyOverride(next)
+    if (clean) overrides[uid] = clean
+    else delete overrides[uid]
+  }
+  return { ...state, overrides }
 }
 
 export function removeStudioLayer(

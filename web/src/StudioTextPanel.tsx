@@ -8,6 +8,50 @@ import { STROKE_STEPS_PER_EM, textStrokeRadius, type StudioFontInfo } from './st
 import { FontStatus, StudioFontLibrary } from './StudioFontLibrary'
 import { fontName, type FontState } from './studioFonts'
 
+import { getStyles, readStyle, stylesKey, type SavedStyle } from './studioStyles'
+
+function StyleShelf({ layer, fonts, update }: {
+  layer: TextLayer; fonts: StudioFontInfo[]; update: (patch: TextOverride) => void
+}) {
+  const [saved, setSaved] = useState(getStyles)
+  const [name, setName] = useState('')
+  const [error, setError] = useState('')
+  const store = (next: SavedStyle[]) => {
+    try {
+      localStorage.setItem(stylesKey, JSON.stringify(next))
+      setSaved(next)
+      setName('')
+      setError('')
+    } catch { setError('浏览器未允许保存样式，请检查本地存储。') }
+  }
+  const save = () => {
+    const style = readStyle(layer)
+    if (!style) return setError('请检查字体和样式参数。')
+    if (saved.some(s => s.name === name.trim())) return setError('该名称已存在，请换个名称。')
+    if (saved.length >= 24) return setError('最多保存 24 个，请先删除不常用的样式。')
+    store([{ name: name.trim(), style }, ...saved])
+  }
+  return <details className="studio-style-shelf">
+    <summary>我的文字样式 · {saved.length}</summary>
+    <small>保存在本浏览器，套用时保留文案与位置。</small>
+    <div><input aria-label="样式名称" placeholder="例如 门店标题" maxLength={24} value={name}
+      onChange={e => { setName(e.target.value); setError('') }}/>
+      <button type="button" className="studio-btn" disabled={!name.trim()} onClick={save}>保存样式</button></div>
+    {error && <small role="alert">{error}</small>}
+    {saved.map(item => {
+      const font = fonts.find(f => f.id === item.style.font_id)
+      return <div key={item.name}>
+        <button className="studio-btn" type="button" title={font ? fontName(font) : '字体不可用'}
+          onClick={() => update(item.style)} disabled={!font}>
+          <b style={{ color: item.style.color, WebkitTextStroke: item.style.stroke_enabled ? '1px ' + item.style.stroke_color : '', paintOrder: 'stroke fill' }}>字</b>
+          <span>{item.name}{!font && ' · 字体不可用'}</span></button>
+        <button type="button" className="studio-icon" aria-label={'删除样式' + item.name}
+          onClick={() => store(saved.filter(value => value !== item))}><Trash2 size={14}/></button>
+      </div>
+    })}
+  </details>
+}
+
 const colors = ['#FFFFFF', '#000000', '#FFCD38', '#F66D32', '#E73749', '#4968ED', '#20A48D']
 const looks = [
   { name: '白字黑边', color: '#FFFFFF', stroke: '#000000' },
@@ -16,7 +60,8 @@ const looks = [
   { name: '红字白边', color: '#E73749', stroke: '#FFFFFF' },
 ]
 
-export function TextTools({ layers, active, select, add, update, remove }: {
+export function TextTools({ layers, active, select, add, update, remove, changes }: {
+  changes?: Record<string, TextOverride>
   layers: TextLayer[]
   active: TextLayer | null
   select: (id: string) => void
@@ -35,12 +80,14 @@ export function TextTools({ layers, active, select, add, update, remove }: {
             <div key={layer.id} className={`studio-layer-pill ${layer.id === active?.id ? 'is-active' : ''}`}>
               <button type="button" className="studio-layer-name" onClick={() => select(layer.id)}>
                 <Type size={15} /><span>{layer.content || '空文字'}</span>
+                {changes?.[layer.id] && <small>{changes[layer.id].added ? '仅本张' : '本张微调'}</small>}
+                {layer.locked && <small>已锁</small>}
               </button>
               <button type="button" className="studio-icon" aria-label={`${layer.enabled ? '隐藏' : '显示'}文字 ${index + 1}`}
-                onClick={() => update(layer.id, { enabled: !layer.enabled })}>
+                disabled={layer.locked} onClick={() => update(layer.id, { enabled: !layer.enabled })}>
                 {layer.enabled ? <Eye size={15} /> : <EyeOff size={15} />}
               </button>
-              <button type="button" className="studio-icon" aria-label={`删除文字 ${index + 1}`} onClick={() => remove(layer.id)}>
+              <button type="button" className="studio-icon" aria-label={`删除文字 ${index + 1}`} disabled={layer.locked} onClick={() => remove(layer.id)}>
                 <Trash2 size={15} />
               </button>
             </div>
@@ -50,7 +97,7 @@ export function TextTools({ layers, active, select, add, update, remove }: {
       <div className="studio-field-row"><strong>描边样式</strong><small>{active ? '应用到当前文字' : '点击添加文字'}</small></div>
       <div className="studio-looks">
         {looks.map(({ name, color, stroke }) => (
-          <button type="button" key={name} aria-label={name}
+          <button type="button" key={name} disabled={active?.locked} aria-label={name}
             aria-pressed={active?.stroke_enabled && active.color === color && active.stroke_color === stroke && !active.bg_enabled && !active.shadow_enabled}
             onClick={() => {
               const style = { color, stroke_enabled: true, stroke_size: active?.stroke_size || 5,
@@ -220,6 +267,7 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
           <Palette label="边色" value={layer.stroke_color} change={(stroke_color) => update({ stroke_color })} />
           <Slider label="粗细" value={strokeSize} change={(stroke_size) => update({ stroke_size })} />
         </Effect>
+        <StyleShelf layer={{ ...layer, font_id: layer.font_id || defaultFontId, stroke_size: strokeSize }} fonts={fonts} update={update} />
         <Effect label="背景" enabled={layer.bg_enabled} change={(bg_enabled) => update({ bg_enabled })}>
           <Palette label="底色" value={layer.bg_color} change={(bg_color) => update({ bg_color })} />
           <Slider label="背景浓度" value={Math.round(layer.bg_opacity * 100)} unit="%" change={(n) => update({ bg_opacity: n / 100 })} />
