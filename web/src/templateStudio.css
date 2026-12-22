@@ -24,6 +24,10 @@
   outline: 2px solid #8c8af3;
   outline-offset: 2px;
 }
+/* The workbench sets a dark option background independently of color-scheme. */
+.studio-shell select :is(option, optgroup) { color: var(--ink); background-color: white; }
+.studio-shell select :disabled { color: GrayText; }
+.studio-shell select:enabled:focus-visible { outline-color: var(--accent); }
 .studio-shell svg { flex-shrink: 0; }
 .studio-shell small, .studio-muted, .studio-bottom-hint { color: var(--muted); font-size: 12px; }
 .studio-success { color: #067655; }
