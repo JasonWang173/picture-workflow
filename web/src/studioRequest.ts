@@ -134,6 +134,114 @@ export interface StudioBatchStatus {
   download_url: string
 }
 
+export type WorkbenchTarget = 'products' | 'templates'
+export type WorkbenchMergeStrategy = 'append' | 'replace'
+
+export interface StudioWorkbenchImportResult {
+  target: WorkbenchTarget
+  strategy: WorkbenchMergeStrategy
+  requested: number
+  added: number
+  duplicates: number
+  failed: number
+  total: number
+  modeSwitched: boolean
+}
+
+export interface StudioHandoffSkipped {
+  index: number
+  name: string
+  reason: string
+}
+
+export interface StudioHandoffFilesResult {
+  files: File[]
+  skipped: StudioHandoffSkipped[]
+}
+
+interface HandoffOptions {
+  signal?: AbortSignal
+  concurrency?: number
+  onProgress?: (completed: number, eligibleTotal: number) => void
+  plannedName?: (item: StudioBatchItemStatus) => string | undefined
+  fetch?: typeof fetch
+}
+
+// Retain the encoded bytes, including PNG transparency, and the user's selection order.
+export async function fetchStudioResultsAsFiles(
+  batch: StudioBatchStatus, indices: readonly number[], options: HandoffOptions = {},
+): Promise<StudioHandoffFilesResult> {
+  const { signal, plannedName, onProgress, concurrency = 4, fetch: request = fetch } = options
+  const abortError = () => new DOMException('已取消导入', 'AbortError')
+  const check = () => { if (signal?.aborted) throw abortError() }
+  check()
+  const rows = new Map(batch.items.map(item => [item.index, item]))
+  const unique = [...new Set(indices)]
+  const slots: (File | StudioHandoffSkipped)[] = new Array(unique.length)
+  const eligible: Array<{ position: number; item: StudioBatchItemStatus; url: string; name: string; type: string }> = []
+  unique.forEach((index, position) => {
+    const item = rows.get(index)
+    const name = item?.output_name || (item && plannedName?.(item)) || item?.original_name || `图片 ${index}`
+    const skip = (reason: string) => { slots[position] = { index, name, reason } }
+    if (item?.status !== 'done' || !item.output_url) return skip('未完成')
+    if (overTarget(item)) return skip('体积超限')
+    const raw = item.format?.toLowerCase() || name.match(/\.(jpe?g|png|webp)$/i)?.[1].toLowerCase()
+    const format = raw === 'jpg' ? 'jpeg' : raw
+    if (format !== 'jpeg' && format !== 'png' && format !== 'webp') return skip('格式不支持主页面合成')
+    const stem = name.split(/[\\/]/).pop()?.replace(/\.[^.]*$/, '').trim() || `image_${index}`
+    eligible.push({ item, position, url: item.output_url, name: stem + '.' + (format === 'jpeg' ? 'jpg' : format), type: 'image/' + format })
+  })
+
+  let cursor = 0
+  let completed = 0
+  const worker = async () => {
+    while (cursor < eligible.length) {
+      check()
+      const { item, url, name, type, position } = eligible[cursor++]
+      try {
+        const response = await request(url, { signal, credentials: 'same-origin', mode: 'same-origin', cache: 'no-store' })
+        check()
+        if (!response.ok) throw new Error(response.status === 404 ? '成品已过期或不存在' : `读取失败（HTTP ${response.status}）`)
+        const blob = await response.blob()
+        check()
+        if (!blob.size) throw new Error('成品为空')
+        if (item.output_bytes != null && blob.size !== item.output_bytes) throw new Error('成品大小与记录不符')
+        const mime = blob.type.split(';')[0].replace(/^image\/jpg$/, 'image/jpeg')
+        if (mime && mime !== type && mime !== 'application/octet-stream') throw new Error('成品格式与记录不符')
+        slots[position] = new File([blob], name, { type })
+      } catch (error) {
+        check()
+        if (error instanceof Error && error.name === 'AbortError') throw error
+        slots[position] = { index: item.index, name, reason: error instanceof Error && !(error instanceof TypeError)
+          ? error.message : '网络异常，成品读取失败' }
+      }
+      onProgress?.(++completed, eligible.length)
+    }
+  }
+  const limit = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : 4
+  const workers = Promise.all(Array.from({ length: Math.min(eligible.length, limit) }, worker))
+  // Some transports do not interrupt blob reads on abort. Do not wait for them to commit a partial selection.
+  let onAbort: (() => void) | undefined
+  try {
+    if (signal) {
+      await Promise.race([workers, new Promise<never>((_, reject) => {
+        onAbort = () => reject(abortError())
+        signal.addEventListener('abort', onAbort, { once: true })
+        if (signal.aborted) onAbort()
+      })])
+    } else await workers
+  } finally {
+    if (onAbort) signal?.removeEventListener('abort', onAbort)
+  }
+  check()
+  const result: StudioHandoffFilesResult = { files: [], skipped: [] }
+  for (const value of slots) {
+    if (value instanceof File) result.files.push(value)
+    else result.skipped.push(value)
+  }
+  return result
+}
+
 export class StudioApiError extends Error {
   constructor(
     public status: number,

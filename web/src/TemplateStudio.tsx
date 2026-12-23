@@ -17,7 +17,7 @@ import { useStudioPreview } from './useStudioPreview'
 import { StudioCompression, StudioFormat } from './StudioCompression'
 import { NumberBox, StudioTextPanel } from './StudioTextPanel'
 import { StudioFolderPicker } from './StudioFolderPicker'
-import { StudioExport, type ExportIntent } from './StudioExport'
+import { StudioExport, workbenchTarget, type ExportIntent } from './StudioExport'
 import { fontName, type FontState } from './studioFonts'
 import { importIssue, preflightBatch, usedAssetKeys, type StudioLimits, type PreflightResult } from './studioPreflight'
 import {
@@ -86,6 +86,11 @@ import {
   deleteStudioRecipe,
   exportStudioBatchToLocalFolder,
   fetchStudioBatchStatus,
+  fetchStudioResultsAsFiles,
+  type StudioHandoffSkipped,
+  type StudioWorkbenchImportResult,
+  type WorkbenchTarget,
+  type WorkbenchMergeStrategy,
   fetchStudioFonts,
   fetchStudioLogos,
   fetchStudioRecipes,
@@ -127,7 +132,12 @@ interface StudioQueueImage extends StudioInput {
 }
 
 export interface TemplateStudioProps {
+  open: boolean
   onClose: () => void
+  workbenchBusy?: boolean
+  workbenchProductCount?: number
+  workbenchTemplateCount?: number
+  onImportFromStudio?: (target: WorkbenchTarget, files: File[], strategy: WorkbenchMergeStrategy) => Promise<StudioWorkbenchImportResult>
 }
 
 function loadHtmlImage(src: string): Promise<HTMLImageElement> {
@@ -146,7 +156,9 @@ function editorRecipe(recipe: StudioRecipe) {
   return { ...recipe, compression: { ...compression, preserve_format: compression.output_format === 'original' } }
 }
 
-export default function TemplateStudio({ onClose }: TemplateStudioProps) {
+export default function TemplateStudio({
+  open = true, onClose, workbenchBusy = false, workbenchProductCount = 0, workbenchTemplateCount = 0, onImportFromStudio,
+}: TemplateStudioProps) {
   // ---- Catalogs from backend ----
   const [fonts, setFonts] = useState<StudioFontInfo[]>([])
   const [defaultFontId, setDefaultFontId] = useState('')
@@ -245,6 +257,20 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const [sequenceStart, setSequenceStart] = useState(1)
   const [namingMode, setNamingMode] = useState<'original' | 'sequence'>('original')
   const [exportIntent, setExportIntent] = useState<ExportIntent>('zip')
+  const [handoffStrategy, setHandoffStrategy] = useState<WorkbenchMergeStrategy>('append')
+  const [handoffCounts, setHandoffCounts] = useState<{ completed: number; total: number } | null>(null)
+  const handoffProgress = handoffCounts && `正在导入到主页面 ${handoffCounts.completed} / ${handoffCounts.total} 张…`
+  const [handoffNotice, setHandoffNotice] = useState<{
+    target: WorkbenchTarget; summary: string; skipped: StudioHandoffSkipped[]; failed: number
+  } | null>(null)
+  const handoffAbortRef = useRef<AbortController | null>(null)
+  const bridge = useRef({ open, workbenchBusy, onImportFromStudio })
+  useLayoutEffect(() => {
+    bridge.current = { open, workbenchBusy, onImportFromStudio }
+  }, [open, workbenchBusy, onImportFromStudio])
+  const handoffTarget = workbenchTarget(exportIntent)
+  const effectiveStrategy = (handoffTarget === 'products' ? workbenchProductCount : workbenchTemplateCount)
+    ? handoffStrategy : 'append'
   const [reviewFirst, setReviewFirst] = useState(false)
   const [resultFilter, setResultFilter] = useState<ResultFilter>('all')
   const [selection, setSelection] = useState<Set<number> | null>(null)
@@ -276,13 +302,13 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const canvasArea = useRef<HTMLDivElement | null>(null)
   const [areaSize, setAreaSize] = useState({ width: 1, height: 1 })
   useLayoutEffect(() => {
-    if (!canvasArea.current) return
+    if (!open || !canvasArea.current) return
     const observer = new ResizeObserver(([entry]) => {
       setAreaSize({ width: entry.contentRect.width, height: entry.contentRect.height })
     })
     observer.observe(canvasArea.current)
     return () => observer.disconnect()
-  }, [])
+  }, [open])
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const hitBoxesRef = useRef<CanvasHitBox[]>([])
   const placementRef = useRef<ImagePlacement | null>(null)
@@ -311,9 +337,33 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const replaceWatermarkId = useRef<string | null>(null)
   const tempWmUploadRef = useRef<HTMLInputElement | null>(null)
 
+  const shellRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (open) {
+      shellRef.current?.focus({ preventScroll: true })
+      return
+    }
+    handoffAbortRef.current?.abort()
+    setSaveAllOpen(false)
+    setResultExportOpen(false)
+    setRecentOpen(false)
+    setSaveRecipeOpen(false)
+    setCopyOpen(false)
+    setFolderInputs(undefined)
+    setOverwriteOpen(false)
+    setStageDragging(false)
+    dragStateRef.current = null
+    sliderDrag.current = null
+    setGuides({})
+  }, [open])
+
+  useLayoutEffect(() => {
+    if (saveAllOpen || resultExportOpen) setHandoffStrategy('append')
+  }, [saveAllOpen, resultExportOpen])
+
   useEffect(() => {
-    activeThumb.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [selectedUid])
+    if (open) activeThumb.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [open, selectedUid])
 
   useEffect(() => {
     queueRef.current = queue
@@ -323,6 +373,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   useEffect(() => {
     return () => {
       batchAbortRef.current?.abort()
+      handoffAbortRef.current?.abort()
       writeAbort.current?.abort()
       queueRef.current.forEach((item) => URL.revokeObjectURL(item.url))
       for (const url of tempWatermarkUrlsRef.current.values()) URL.revokeObjectURL(url)
@@ -330,11 +381,11 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   }, [])
 
   useEffect(() => {
-    if (!overwriteOpen) { setRiskAccepted(false); return }
+    if (!open || !overwriteOpen) { setRiskAccepted(false); return }
     const dialog = confirmRef.current!
     dialog.showModal()
     return () => dialog.close()
-  }, [overwriteOpen])
+  }, [open, overwriteOpen])
 
   useEffect(() => {
     if (!exportBusy) return
@@ -469,8 +520,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   )
 
   const preview = useStudioPreview(
-    compressionInvalid ? null : selectedItem, queue, baseRecipe, currentOverride, effectiveRecipe,
-    logos, tempWatermarksRef.current, !batchViewOpen && !batchRunning && !saveAllOpen && !saveRecipeOpen,
+    !open || compressionInvalid ? null : selectedItem, queue, baseRecipe, currentOverride, effectiveRecipe,
+    logos, tempWatermarksRef.current, open && !batchViewOpen && !batchRunning && !saveAllOpen && !saveRecipeOpen,
   )
   const { measured, busy: previewBusy, preview: serverPreview } = preview
   const error = generalError || preview.error
@@ -521,7 +572,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const showCropFrame = cropEditing && category === 'resize_crop' && crop.enabled && crop.fit === 'cover'
     && !showOriginal && !serverPreview && !batchViewOpen && !!loadedImage && !['original', 'percent'].includes(crop.mode)
   useLayoutEffect(() => {
-    if (!canvasRef.current || !loadedImage || loadedImage.src !== selectedItem?.url || serverPreview || batchViewOpen || showCropFrame) return
+    if (!open || !canvasRef.current || !loadedImage || loadedImage.src !== selectedItem?.url || serverPreview || batchViewOpen || showCropFrame) return
     const result = renderStudioPreviewCanvas({
       canvas: canvasRef.current,
       source: loadedImage,
@@ -542,6 +593,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     hitBoxesRef.current = result.hitBoxes
     placementRef.current = result.placement
   }, [
+    open,
     loadedImage,
     selectedItem,
     showCropFrame,
@@ -657,6 +709,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   // ---- Keyboard shortcuts: Undo/Redo & Prev/Next image ----
   useEffect(() => {
+    if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       const isEditable =
@@ -697,7 +750,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen, overwriteOpen, folderInputs, resultExportOpen, batchViewOpen])
+  }, [open, queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen, overwriteOpen, folderInputs, resultExportOpen, batchViewOpen])
 
   // ---- Import / Queue management ----
   const appendFiles = (files: StudioInput[]) => {
@@ -780,6 +833,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   const clearQueue = () => {
     queue.forEach((item) => URL.revokeObjectURL(item.url))
+    setHandoffNotice(null)
     setQueue([])
     setPerImageMode(false)
     setSelectedUid(null)
@@ -1199,7 +1253,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     preview.open()
   }
 
-  // ---- Streaming Batch Execution & 3 Export Modes ----
+  // ---- Streaming Batch Execution & Export ----
   const exportZip = async (batch: StudioBatchStatus, indices?: number[]) => {
     if (writeAbort.current) return
     const controller = new AbortController()
@@ -1217,18 +1271,74 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
   }
 
+  // Only commit a complete, non-cancelled fetch to the current workbench.
+  const exportToWorkbench = async (
+    batch: StudioBatchStatus, target: WorkbenchTarget, strategy: WorkbenchMergeStrategy, indices?: number[],
+  ) => {
+    if (handoffAbortRef.current || writeAbort.current) return
+    if (!bridge.current.open) {
+      setNotice('处理已完成，请检查成品后重新选择导入。')
+      return
+    }
+    const controller = new AbortController()
+    handoffAbortRef.current = controller
+    const { signal } = controller
+    const order = indices ?? batch.items.map(item => item.index)
+    setExportBusy('workbench')
+    setHandoffNotice(null)
+    setError('')
+    setNotice('')
+    setHandoffCounts({ completed: 0, total: order.length })
+    try {
+      if (bridge.current.workbenchBusy) throw new Error('主页面正在执行合成任务，暂不可导入')
+      const { files, skipped } = await fetchStudioResultsAsFiles(batch, order, {
+        signal,
+        plannedName: item => batchStatus?.batch_id === batch.batch_id ? batchNames.get(item.index) : undefined,
+        onProgress: (completed, total) => setHandoffCounts({ completed, total }),
+      })
+      signal.throwIfAborted()
+      if (!files.length) {
+        const reasons = [...new Set(skipped.map(item => item.reason))]
+        throw new Error('没有可导入的成品。' + reasons.join('、'))
+      }
+      const current = bridge.current
+      if (!current.open) return
+      if (current.workbenchBusy) throw new Error('主页面正在执行合成任务，暂不可导入')
+      if (!current.onImportFromStudio) throw new Error('主页面暂不可用，请重新打开模板工坊')
+      setHandoffCounts(null)
+      const result = await current.onImportFromStudio(target, files, strategy)
+      const destination = result.target === 'products' ? '商品图' : '模板图'
+      const summary = [
+        `${destination}已${strategy === 'replace' ? '替换' : '追加'}，新增 ${result.added} 张`,
+        `去重 ${result.duplicates} 张`, `跳过 ${skipped.length + result.failed} 张`, `主页面共 ${result.total} 张`,
+      ].join(' · ') + (result.modeSwitched ? '。已自动将主页面合成方式切回智能判断' : '')
+      setHandoffNotice({ target, summary, skipped, failed: result.failed })
+    } catch (err) {
+      if (!signal.aborted && !(err instanceof Error && err.name === 'AbortError')) {
+        setError(err instanceof Error ? err.message : '导入主页面失败，请重试')
+      }
+    } finally {
+      handoffAbortRef.current = null
+      setHandoffCounts(null)
+      setExportBusy('')
+    }
+  }
+
   const handleStartBatch = async (bindings?: RootBindings) => {
     if (!queue.length || importLocked || compressionInvalid) return
     if (!preflight || preflight.error || !preflight.usable || (preflight.issues.length && !skipIssues)) return
     const excluded = new Set(preflight.issues.map(item => item.uid))
     const selectedQueue = queue.filter(item => !excluded.has(item.uid))
+    const intent = exportIntent
+    const target = workbenchTarget(intent)
+    const strategy = effectiveStrategy
     setError('')
 
     // Acquire File System Access directory handle synchronously inside the user
     // click gesture BEFORE creating/running the async batch so Chrome/Edge never
     // rejects showDirectoryPicker() after user activation expires.
     let prePickedDir: FileSystemDirectoryHandle | undefined
-    if (!reviewFirst && exportIntent === 'folder') {
+    if (!reviewFirst && intent === 'folder') {
       try {
         prePickedDir = await pickLocalExportDirectory()
       } catch (err) {
@@ -1239,6 +1349,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
 
     setSaveAllOpen(false)
+    setHandoffNotice(null)
     setBatchViewOpen(true)
     setBatchRunning(true)
     setNotice('')
@@ -1290,13 +1401,15 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       if (finished.failed || finished.cancelled || finished.status !== 'done' || finished.uploaded < finished.expected_count) {
         setError(`成功 ${finished.succeeded} / ${finished.total} 张，已暂停自动导出。可重试失败项或只导出成功项。`)
       } else if (finished.status === 'done' && finished.succeeded > 0) {
-        if (reviewFirst) {
+        if (reviewFirst || !bridge.current.open) {
           setNotice('处理完成。点击缩略图查看成品，勾选图片可限定导出范围。')
-        } else if (exportIntent !== 'overwrite' && finished.items.some(item => qualityRisks(item).length)) {
+        } else if (intent !== 'overwrite' && finished.items.some(item => qualityRisks(item).length)) {
           setError('部分成品有画质或透明背景提示，已暂停自动导出。请查看「有提示」的图片，检查后选择导出范围。')
-        } else if (exportIntent === 'zip') {
+        } else if (target) {
+          await exportToWorkbench(finished, target, strategy)
+        } else if (intent === 'zip') {
           await exportZip(finished)
-        } else if (exportIntent === 'folder') {
+        } else if (intent === 'folder') {
           await handleExportLocalFolder(finished, prePickedDir)
         } else {
           setOverwriteOpen(true)
@@ -1356,6 +1469,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const restoreBatch = async (id: string, finishUpload = false) => {
     if (batchRunning || exportBusy) return
     setRecentOpen(false)
+    setHandoffNotice(null)
     setError('')
     setNotice('')
     setBatchRunning(true)
@@ -1527,9 +1641,10 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const riskyCount = overwriteJobs.filter(({ item }) => qualityRisks(item, true).length).length
   const receiptsByStage = (stage: WriteStage) => [...receipts.values()].filter(r => r.stage === stage)
   const exportResults = async (bindings?: RootBindings) => {
-    if (!batchStatus || !exportIndices.length) return
+    if (!batchStatus || exportBusy || !exportIndices.length) return
     setResultExportOpen(false)
     setResumeAccess(false)
+    if (handoffTarget) return exportToWorkbench(batchStatus, handoffTarget, effectiveStrategy, exportIndices)
     if (exportIntent === 'zip') return exportZip(batchStatus, exportIndices)
     if (exportIntent === 'folder') return handleExportLocalFolder(batchStatus, undefined, exportIndices)
     if (!bindings || overwriteProblem) return
@@ -1630,13 +1745,13 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     setSelectedCanvasLayer(null)
   }
   useLayoutEffect(() => {
-    if (selectedCanvasLayer || !restoreDrawer.current || !drawer.current) return
+    if (!open || selectedCanvasLayer || !restoreDrawer.current || !drawer.current) return
     restoreDrawer.current = false
     drawer.current.scrollTop = drawerScroll.current
     const previous = drawerFocus.current
     const target = previous && drawer.current.contains(previous) ? previous : drawer.current
     target.focus({ preventScroll: true })
-  }, [selectedCanvasLayer])
+  }, [open, selectedCanvasLayer])
   const { canvasW, canvasH } = resolveCanvasDimensions(
     loadedImage?.naturalWidth || 1280, loadedImage?.naturalHeight || 720, effectiveRecipe.resize_crop,
   )
@@ -1716,7 +1831,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     changeCompression({ output_format, preserve_format: output_format === 'original' })
   const formatControls = <StudioFormat config={compression} mixed={!perImageMode && varies('output_format')} change={changeFormat} />
   return (
-    <div className="studio-shell" role="region" aria-label="模板工坊工作台"
+    <div ref={shellRef} className="studio-shell studio-overlay" hidden={!open} aria-hidden={!open} tabIndex={-1} role="region" aria-label="模板工坊工作台"
       onPointerDownCapture={e => {
         sliderDrag.current = e.target instanceof HTMLInputElement && e.target.type === 'range' ? 'start' : null
       }}
@@ -1811,6 +1926,32 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           </>}
         </div>
       </header>
+
+      {exportBusy === 'workbench' && <div className="studio-handoff-bar" role="status">
+        <div>
+          {handoffProgress || '正在检查图片并更新主页面队列…'}
+          {handoffCounts && <progress aria-label="成品导入进度" value={handoffCounts.completed} max={handoffCounts.total} />}
+        </div>
+        {handoffProgress && <button type="button" className="studio-btn" onClick={() => handoffAbortRef.current?.abort()}>
+          取消导入
+        </button>}
+      </div>}
+      {handoffNotice && <div className="studio-handoff-bar">
+        <div role="status">
+          <strong>{handoffNotice.summary}</strong>
+          {(handoffNotice.skipped.length > 0 || handoffNotice.failed > 0) && <details>
+            <summary>查看跳过原因</summary>
+            <div className="studio-check-list">
+              {handoffNotice.skipped.map(row => <div key={row.index}>{row.name} · {row.reason}</div>)}
+              {handoffNotice.failed > 0 && <div>{handoffNotice.failed} 张商品图读取失败或超过像素限制</div>}
+            </div>
+          </details>}
+        </div>
+        <button className="studio-btn studio-btn-primary" type="button" disabled={!!exportBusy} onClick={onClose}>
+          返回主页面合成
+        </button>
+        <button type="button" className="studio-icon" aria-label="收起导入提示" onClick={() => setHandoffNotice(null)}>×</button>
+      </div>}
 
       {/* ---------------- Main Body ---------------- */}
       <div className={`studio-body ${batchViewOpen && batchStatus ? 'is-review' : ''} ${drawerOpen ? '' : 'is-collapsed'} ${inspecting || inspectingWm ? 'has-inspector' : ''}`}>
@@ -2053,13 +2194,13 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                       onClick={() => void handleRetryFailedItems(retryable, true)}>按当前设置重做未完成项</button>}
                   </div>
                 )}
-                <StudioResults key={batchStatus.batch_id} items={batchStatus.items} visible={visibleResults}
+                {open && <StudioResults key={batchStatus.batch_id} items={batchStatus.items} visible={visibleResults}
                   filter={resultFilter} setFilter={setResultFilter} selection={selection} setSelection={setSelection}
                   busy={batchRunning || !!exportBusy || batchStatus.status === 'uploading'} overwritten={overwritten}
                   receipts={receipts} attempted={attempted}
                   plannedName={index => exportIntent === 'overwrite' && renderedStates.current.get(index) === editState
                     ? batchNames.get(index) : undefined}
-                  source={index => linkedSource(index)?.url} retry={(index, current) => void handleRetryFailedItems([index], current)}/>
+                  source={index => linkedSource(index)?.url} retry={(index, current) => void handleRetryFailedItems([index], current)}/>}
 
                 {!batchRunning && batchStatus.succeeded > 0 && batchStatus.status !== 'uploading' && (
                   <>
@@ -2436,7 +2577,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           setCopyOpen(false)
           setNotice('已复制设置到 ' + targets.length + ' 张图片，可撤销。')
         }}/>}
-      {overwriteOpen && <dialog ref={confirmRef} className="studio-overwrite-dialog" aria-labelledby="studio-overwrite-heading"
+      {open && overwriteOpen && <dialog ref={confirmRef} className="studio-overwrite-dialog" aria-labelledby="studio-overwrite-heading"
         onCancel={event => {
           event.preventDefault()
           if (!exportBusy) setOverwriteOpen(false)
@@ -2476,8 +2617,14 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       {/* Save All */}
       {recentOpen && <StudioRecent close={() => setRecentOpen(false)} restore={id => void restoreBatch(id)}
         hours={limits?.retention_hours ?? 24} />}
-      {(saveAllOpen || resultExportOpen) && (
+      {open && (saveAllOpen || resultExportOpen) && (
         <StudioExport intent={exportIntent} select={intent => { setError(''); setExportIntent(intent) }}
+          workbench={onImportFromStudio ? {
+            busy: workbenchBusy, productCount: workbenchProductCount, templateCount: workbenchTemplateCount,
+            strategy: effectiveStrategy, setStrategy: setHandoffStrategy,
+          } : undefined}
+          count={resultExportOpen ? exportIndices.length : preflight?.usable ?? namingQueue.length}
+          reviewFirst={reviewFirst}
           targets={accessTargets} previous={resultExportOpen ? writeRoots.current : undefined}
           results={resultExportOpen} resume={resultExportOpen && resumeAccess}
           problem={resultExportOpen ? overwriteProblem : ''} disabled={importLocked || (saveAllOpen ? !canSubmit : !exportIndices.length)}

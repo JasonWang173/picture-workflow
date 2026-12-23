@@ -1,20 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { build } from 'rolldown'
-
-const chrome = process.env.CHROME_BIN || [
-  '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser',
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  `${process.env.ProgramFiles}/Google/Chrome/Application/chrome.exe`,
-  `${process.env.LOCALAPPDATA}/Google/Chrome/Application/chrome.exe`,
-  `${process.env['ProgramFiles(x86)']}/Microsoft/Edge/Application/msedge.exe`,
-].find(existsSync)
+import { pathToFileURL } from 'node:url'
+import { chrome, runStudioBrowser } from './studio-browser.mjs'
 
 test('Studio option rows override the workbench palette, including in a modal dialog', {
   skip: !chrome && 'Set CHROME_BIN to run the browser style test',
@@ -56,42 +47,6 @@ test('Studio option rows override the workbench palette, including in a modal di
 
 // Exercise the real React editor and workbench CSS in a fixed viewport. Only the
 // picker handles and HTTP responses are simulated. No native permissions are used.
-function browserControls(flushSync) {
-  const $ = selector => document.querySelector(selector)
-  const all = selector => [...document.querySelectorAll(selector)]
-  const wait = () => new Promise(resolve => setTimeout(resolve, 30))
-  const click = button => {
-    if (!button || button.disabled) throw Error('Unavailable button ' + button?.textContent)
-    button.focus()
-    flushSync(() => button.click())
-  }
-  const button = (text, selector = 'button') => all(selector).find(el => el.textContent.trim() === text)
-  const check = (ok, description) => { if (!ok) throw Error(description) }
-  const rect = selector => $(selector).getBoundingClientRect()
-  check(innerHeight === 900 && innerWidth === Number(location.search.slice(1)), 'unexpected frame dimensions')
-  const until = (predicate, timeoutMs = 10000) => new Promise((resolve, reject) => {
-    if (predicate()) return resolve()
-    let settled = false
-    const finish = ok => {
-      if (settled) return
-      settled = true
-      observer.disconnect()
-      clearInterval(poller)
-      clearTimeout(timer)
-      if (ok) resolve()
-      else reject(Error('timed out: ' + ($('[role=alert]')?.textContent
-        || $('.studio-overwrite-dialog [role=status]')?.textContent
-        || $('.studio-export-modal [role=status]')?.textContent || predicate)))
-    }
-    const probe = () => { if (predicate()) finish(true) }
-    const observer = new MutationObserver(probe)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true })
-    const poller = setInterval(probe, 25)
-    const timer = setTimeout(() => finish(predicate()), timeoutMs)
-  })
-  return { $, all, wait, click, button, check, rect, until }
-}
-
 async function exerciseStudio({ createElement, createRoot, flushSync, TemplateStudio, $, all, wait, click, button, check, rect, until }) {
   const canvas = document.createElement('canvas')
   canvas.width = 128
@@ -151,7 +106,7 @@ async function exerciseStudio({ createElement, createRoot, flushSync, TemplateSt
     return Response.json({ fonts: [], default_font_id: '', logos: [], recipes: [] })
   }
   const root = createRoot($('#root'))
-  flushSync(() => root.render(createElement(TemplateStudio, { onClose() {} })))
+  flushSync(() => root.render(createElement(TemplateStudio, { open: true, onClose() {} })))
   await wait()
   click(button('添加图片'))
   for (let i = 0; i < 30 && !$('.studio-canvas-frame'); i++) await wait()
@@ -333,7 +288,7 @@ async function exerciseBatch({ createElement, createRoot, flushSync, TemplateStu
     return Response.json({ logos: [logo], fonts: [], default_font_id: '', recipes: [team] })
   }
   const root = createRoot($('#root'))
-  flushSync(() => root.render(createElement(TemplateStudio, { onClose() {} })))
+  flushSync(() => root.render(createElement(TemplateStudio, { open: true, onClose() {} })))
   await wait()
   click(button('添加图片'))
   await until(() => all('.studio-thumb').length === 4)
@@ -542,101 +497,4 @@ async function exerciseBatch({ createElement, createRoot, flushSync, TemplateStu
     JSON.stringify(row.override) === JSON.stringify(uploaded[i].override) && row.name === uploaded[i].name, 'batch differs ' + i))
   root.unmount()
   URL.revokeObjectURL(logo.file_url)
-}
-
-async function runStudioBrowser(t, exercise, widths) {
-  const entry = fileURLToPath(new URL('../src/studio-browser-test.ts', import.meta.url))
-  const result = await build({
-    input: entry, platform: 'browser', write: false, output: { format: 'iife' },
-    transform: { define: { 'process.env.NODE_ENV': '"production"' } },
-    onLog(level, log, fallback) { if (log.code !== 'MODULE_LEVEL_DIRECTIVE') fallback(level, log) },
-    plugins: [{
-      name: 'studio-browser-test',
-      resolveId(id) { if (id === entry) return id },
-      load(id) {
-        if (id !== entry) return
-        return `import { createElement } from 'react'
-          import { createRoot } from 'react-dom/client'
-          import { flushSync } from 'react-dom'
-          import TemplateStudio from './TemplateStudio'
-          function finish(status) { parent.postMessage({ width: innerWidth, status }, '*') }
-          (${exercise})({ createElement, createRoot, flushSync, TemplateStudio, ...(${browserControls})(flushSync) })
-            .then(() => finish('pass'), err => finish(err.stack || String(err)))`
-      },
-    }],
-  })
-  const editorCode = result.output[0].code
-  const cssFiles = Object.fromEntries(
-    ['styles', 'idleHistoryWall', 'naming', 'templateStudio'].map(name => [
-      `/css/${name}.css`,
-      readFileSync(fileURLToPath(new URL(`../src/${name}.css`, import.meta.url)), 'utf8'),
-    ]),
-  )
-  const styles = Object.keys(cssFiles).map(href => `<link rel="stylesheet" href="${href}">`).join('')
-  const editorHtml = `<!doctype html><meta charset="utf-8">${styles}<body><div id="root"></div>
-    <script>window.onerror = status => parent.postMessage({ width: innerWidth, status }, '*')</script><script src="/editor.js"></script>`
-  const runnerHtml = `<!doctype html><meta charset="utf-8"><body><script>
-    const widths = ${JSON.stringify(widths)}
-    const report = status => fetch('/done', { method: 'POST', body: status }).catch(() => {})
-    const run = () => {
-      const frame = document.createElement('iframe')
-      frame.width = widths.shift()
-      frame.height = 900
-      frame.src = '/editor.html?' + frame.width
-      document.body.replaceChildren(frame)
-    }
-    window.onmessage = ({ data }) => {
-      if (data.status === 'pass' && widths.length) run()
-      else report(data.status === 'pass' ? 'pass' : data.width + 'px ' + data.status)
-    }
-    run()
-  </script>`
-
-  let resolveDone
-  const done = new Promise(resolve => { resolveDone = resolve })
-  const server = createServer((req, res) => {
-    const path = new URL(req.url, 'http://127.0.0.1').pathname
-    if (req.method === 'POST' && path === '/done') {
-      let body = ''
-      req.setEncoding('utf8')
-      req.on('data', chunk => { body += chunk })
-      req.on('end', () => { res.end('ok'); resolveDone(body) })
-      return
-    }
-    if (path === '/viewports.html') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(runnerHtml)
-    if (path === '/editor.html') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(editorHtml)
-    if (path === '/editor.js') return res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(editorCode)
-    if (cssFiles[path]) return res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }).end(cssFiles[path])
-    res.writeHead(404).end()
-  })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  const { port } = server.address()
-  // Run in real wall-clock time on localhost so off-thread Blob/WebCrypto calls
-  // are never starved by Chrome's --virtual-time-budget timer fast-forwarding.
-  const dir = mkdtempSync(join(tmpdir(), 'studio-editor-'))
-  const child = spawn(chrome, [
-    '--headless', '--force-dark-mode', '--disable-background-networking', '--disable-extensions', '--no-first-run',
-    '--force-device-scale-factor=1', '--window-size=1536,1000',
-    `--user-data-dir=${join(dir, 'profile')}`, `http://127.0.0.1:${port}/viewports.html`,
-  ], { windowsHide: true, stdio: 'ignore' })
-  t.after(async () => {
-    if (child.exitCode === null) {
-      child.kill()
-      await new Promise(resolve => {
-        const timer = setTimeout(resolve, 2000)
-        child.once('exit', () => { clearTimeout(timer); resolve() })
-      })
-    }
-    server.closeAllConnections?.()
-    await new Promise(resolve => server.close(resolve))
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
-  })
-  const outcome = await Promise.race([
-    done,
-    new Promise((_, reject) => child.once('exit', code => reject(Error('Chrome exited early: ' + code)))),
-    new Promise((_, reject) => setTimeout(() => reject(Error('Browser editor test timed out after 30s')), 30000).unref()),
-  ])
-  const line = outcome.match(/at exercise\w+ .*editor\.js:(\d+):/)
-  const failedStep = line ? editorCode.split('\n')[Number(line[1]) - 1]?.trim() : ''
-  assert.equal(outcome, 'pass', [outcome, failedStep].filter(Boolean).join('\n'))
 }

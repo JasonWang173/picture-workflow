@@ -5,6 +5,7 @@ import { TemplatePreviewCarousel, type TemplatePreview } from './TemplatePreview
 import { TemplateStop } from './TemplateStop'
 import { IdleHistoryWall } from './IdleHistoryWall'
 import { ProductSelection } from './productSelection'
+import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
 import { CompositionArchive } from './CompositionArchive'
 import { PhotoConverter } from './PhotoConverter'
 import { AccountControls, type Account } from './AccountControls'
@@ -576,8 +577,15 @@ function App() {
   const [account, setAccount] = useState<Account | null>()
   const [accountOpen, setAccountOpen] = useState(false)
   const [converterOpen, setConverterOpen] = useState(false)
-  const [studioOpen, setStudioOpen] = useState(() =>
-    typeof window !== 'undefined' && window.location.hash === '#template-studio')
+  const [studioOpen, setStudioOpen] = useState<boolean | null>(() =>
+    typeof window !== 'undefined' && window.location.hash === '#template-studio' ? true : null)
+  const studioEntry = useRef<HTMLButtonElement>(null)
+  const pendingStudioNotice = useRef('')
+  useEffect(() => {
+    const syncStudio = () => setStudioOpen(current => window.location.hash === '#template-studio' ? true : current === null ? null : false)
+    window.addEventListener('hashchange', syncStudio)
+    return () => window.removeEventListener('hashchange', syncStudio)
+  }, [])
   const closeStudio = () => {
     setStudioOpen(false)
     if (window.location.hash === '#template-studio') {
@@ -640,6 +648,14 @@ function App() {
     if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current)
     noticeTimerRef.current = window.setTimeout(() => setLibraryNotice(''), 3600)
   }
+  useEffect(() => {
+    if (studioOpen !== false) return
+    studioEntry.current?.focus({ preventScroll: true })
+    if (pendingStudioNotice.current) {
+      flashNotice(pendingStudioNotice.current)
+      pendingStudioNotice.current = ''
+    }
+  }, [studioOpen])
   const templateRetryRef = useRef<number | undefined>(undefined)
   const loadTemplates = async (force = false, attempt = 0): Promise<boolean> => {
     window.clearTimeout(templateRetryRef.current)
@@ -699,7 +715,7 @@ function App() {
       taskPollRef.current?.abort()
       exportPollRef.current?.abort()
       activeTaskRef.current?.dispose()
-      productSelection.clear()
+      productSelectionRef.current?.clear()
       productsRef.current.forEach(releaseAsset)
       templateRef.current.forEach(releaseAsset)
       if (resultRef.current) URL.revokeObjectURL(resultRef.current)
@@ -726,51 +742,80 @@ function App() {
     setExportState(null)
     setExportConnection('')
   }
-  const appendProducts = async (files: File[]) => {
+  const appendProducts = async (files: File[], replace = false) => {
     if (loading || !files.length) return
+    // Check a replacement independently so a failed decode cannot destroy a usable queue.
+    const selection = replace ? new ProductSelection() : productSelection
     const version = productSelection.version
-    const active = () => mountedRef.current && productSelection.version === version
+    const active = () => mountedRef.current && productSelectionRef.current === productSelection && productSelection.version === version
     setError('')
     setProductChecking(true)
     try {
-      const result = await productSelection.append(files, (checked, total) => {
+      const result = await selection.append(files, (checked, total) => {
         if (active()) setProductNotice(`正在检查重复图片 ${checked} / ${total}…`)
       })
       if (!active() || result.cancelled) return
       if (result.added.length) {
-        const next = [...productsRef.current, ...result.added.map(makeAsset)]
+        const added = result.added.map(makeAsset)
+        if (replace) {
+          productSelection.clear()
+          productSelectionRef.current = selection
+          productsRef.current.forEach(releaseAsset)
+        }
+        const next = replace ? added : [...productsRef.current, ...added]
         productsRef.current = next
         setProducts(next)
         resetResult()
       }
       setProductNotice(`本次新增 ${result.added.length} 张${result.duplicates ? `，已自动去除 ${result.duplicates} 张重复图片` : ''}；现有 ${productsRef.current.length} 张商品图${result.failed.length ? `。${result.failed.length} 张图片读取失败或超过像素限制，未添加` : ''}`)
+      return result
     } catch {
       if (active()) setError('商品图检查失败，请重新选择图片')
     } finally {
-      if (active()) setProductChecking(productSelection.pending > 0)
+      if (mountedRef.current && productSelectionRef.current === selection) setProductChecking(selection.pending > 0)
+      else if (active()) setProductChecking(productSelection.pending > 0)
     }
   }
-  const replaceProducts = async (files: File[]) => {
-    productSelection.clear()
-    productsRef.current.forEach(releaseAsset)
-    productsRef.current = []
-    setProducts([])
-    resetResult()
-    await appendProducts(files)
-  }
-  const replaceTemplate = (file: File) => {
+  const replaceTemplates = (files: File[]) => {
+    const next = files.map(makeAsset)
     templateAssets.forEach(releaseAsset)
-    setTemplateAssets([makeAsset(file)])
+    setTemplateAssets(next)
     setManualSlot(null)
     setError('')
     resetResult()
   }
   const appendTemplates = (files: File[]) => {
     if (loading) return
-    setTemplateAssets((current) => [...current, ...files.map(makeAsset)])
+    const added = files.map(makeAsset)
+    setTemplateAssets(current => [...current, ...added])
     setManualSlot(null)
     setError('')
     resetResult()
+  }
+  const handleImportFromStudio = async (
+    target: WorkbenchTarget, files: File[], strategy: WorkbenchMergeStrategy,
+  ): Promise<StudioWorkbenchImportResult> => {
+    if (loading || productChecking || productSelection.pending) throw new Error('主页面正在执行合成任务，暂不可导入')
+    if (!files.length) throw new Error('没有可导入的成品')
+    const replace = strategy === 'replace'
+    const current = target === 'products' ? productsRef.current.length : templateAssets.length
+    const total = (replace ? 0 : current) + files.length
+    if (total > 1000) throw new Error('主页面该队列最多 1000 张，请减少勾选或选择替换')
+    const result = { target, strategy, requested: files.length, added: files.length, duplicates: 0, failed: 0,
+      total, modeSwitched: false }
+    if (target === 'products') {
+      const checked = await appendProducts(files, replace)
+      if (!checked) throw new Error('商品图检查中断，请重新导入')
+      if (!checked.added.length && checked.failed.length === files.length) throw new Error('商品图全部读取失败或超过像素限制，已保留原队列')
+      if (mode === 'template_replace') chooseMode('auto')
+      return { ...result, added: checked.added.length, duplicates: checked.duplicates, failed: checked.failed.length,
+        total: productsRef.current.length, modeSwitched: mode === 'template_replace' }
+    }
+    if (replace) replaceTemplates(files)
+    else appendTemplates(files)
+    pendingStudioNotice.current = `已从模板工坊导入 ${files.length} 张模板图，本次待合成共 ${total} 张`
+    flashNotice(pendingStudioNotice.current)
+    return result
   }
   const removeTemplate = (index: number) => {
     releaseAsset(templateAssets[index])
@@ -896,8 +941,8 @@ function App() {
       ])
       if (!productResponse.ok || !templateResponse.ok) throw new Error('示例素材不可用')
       const [productBlob, templateBlob] = await Promise.all([productResponse.blob(), templateResponse.blob()])
-      await replaceProducts([new File([productBlob], '商品示例.png', { type: productBlob.type })])
-      replaceTemplate(new File([templateBlob], '模板示例.jpg', { type: templateBlob.type }))
+      await appendProducts([new File([productBlob], '商品示例.png', { type: productBlob.type })], true)
+      replaceTemplates([new File([templateBlob], '模板示例.jpg', { type: templateBlob.type })])
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '加载示例失败')
     }
@@ -1204,14 +1249,18 @@ function App() {
   }
 
   return (
-    <main className="app-shell">
+    <>
+    <main className="app-shell" inert={!!studioOpen}>
       <header className="topbar">
         <a className="brand" href="/" aria-label="Frame Food 首页">
           <span className="brand-mark"><Icon name="spark" size={16} /></span>
           <span>FRAME<span>/</span>FOOD</span>
         </a>
         <div className="topbar-right">
-          <button className="toolbar-button studio-entry" type="button" onClick={() => setStudioOpen(true)}>模板工坊</button>
+          <button ref={studioEntry} className="toolbar-button studio-entry" type="button" onClick={() => {
+            setStudioOpen(true)
+            window.location.hash = 'template-studio'
+          }}>模板工坊</button>
           <button className="toolbar-button" type="button" onClick={() => setNamingOpen(true)}>命名器</button>
           <button className="toolbar-button" type="button" onClick={() => setConverterOpen(true)}>照片格式转换</button>
           <button className="toolbar-button archive-entry" type="button" onClick={() => setArchiveOpen(true)}>合成空间站</button>
@@ -1369,7 +1418,7 @@ function App() {
                 </div>}
               </div>
             ) : (
-              <IdleHistoryWall paused={!!lightbox || accountOpen || archiveOpen || converterOpen || studioOpen || !!namingOpen || pickerOpen || slotEditorOpen} onPreview={setLightbox} />
+              <IdleHistoryWall paused={!!lightbox || accountOpen || archiveOpen || converterOpen || !!studioOpen || !!namingOpen || pickerOpen || slotEditorOpen} onPreview={setLightbox} />
             )}
           </div>
           {resultUrl ? (
@@ -1426,9 +1475,6 @@ function App() {
       {namingOpen !== null && <Suspense fallback={null}>
         <NamingTool open={namingOpen} onClose={() => setNamingOpen(false)} />
       </Suspense>}
-      {studioOpen && <Suspense fallback={null}>
-        <TemplateStudio onClose={closeStudio} />
-      </Suspense>}
       {converterOpen && <PhotoConverter onClose={() => setConverterOpen(false)} />}
       {archiveOpen && <CompositionArchive onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}
       {lightbox && (
@@ -1445,6 +1491,12 @@ function App() {
         </div>
       )}
     </main>
+    {studioOpen !== null && <Suspense fallback={null}>
+      <TemplateStudio open={studioOpen} onClose={closeStudio} workbenchBusy={loading || productChecking}
+        workbenchProductCount={products.length} workbenchTemplateCount={templateAssets.length}
+        onImportFromStudio={handleImportFromStudio} />
+    </Suspense>}
+    </>
   )
 }
 

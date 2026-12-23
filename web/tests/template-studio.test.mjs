@@ -374,7 +374,7 @@ test('precision preview, legacy ZIP and failed results reject exact byte limits'
   await assert.rejects(requestMod.downloadStudioZip({ batch_id: 'x', items }, [1]), /体积超限/)
 })
 
-test('filtered exports never widen a selection, including a cleared selection and exact strict KB threshold', () => {
+test('filtered exports never widen a selection, including a cleared selection and exact strict KB threshold', async () => {
   const row = { status: 'done', output_url: '/image', output_bytes: 49999, target_kb: 50 }
   const items = [{ ...row, index: 1 }, { ...row, index: 2, output_bytes: 50000 },
     { index: 3, status: 'failed' }, { index: 4, status: 'cancelled' },
@@ -387,6 +387,11 @@ test('filtered exports never widen a selection, including a cleared selection an
   assert.deepEqual(requestMod.exportableResults(items, null), [items[0]])
   assert.deepEqual(requestMod.exportableResults(items, new Set()), [])
   assert.deepEqual(requestMod.exportableResults(items, new Set([3, 4])), [])
+  const result = await requestMod.fetchStudioResultsAsFiles({ items }, [2, 3, 4, 5], {
+    fetch: () => { throw new Error('ineligible images must never be fetched') },
+  })
+  assert.deepEqual(result.files, [])
+  assert.deepEqual(result.skipped.map(item => item.reason), ['体积超限', '未完成', '未完成', '体积超限'])
   requestMod.triggerStudioZipDownload('id', []) // No document access and no fallback to a full ZIP.
 })
 
