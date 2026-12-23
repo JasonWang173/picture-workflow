@@ -161,10 +161,12 @@ export async function preflightBatch(
 ): Promise<PreflightResult> {
   const problems = new Map<string, string>()
   const groups = new Map<string, Set<string>>()
+  const outputs = new Map<string, StudioRecipe['compression']>()
   const recipeFor = (uid: string) => state.overrides[uid] ? mergeRecipeOverride(state.recipe, state.overrides[uid]) : state.recipe
   const labels = (recipe: StudioRecipe) => recipe.texts.filter(t => t.enabled && t.content.trim() && t.opacity > 0)
   for (const source of queue) {
     const recipe = recipeFor(source.uid)
+    outputs.set(JSON.stringify(recipe.compression), recipe.compression)
     for (const layer of labels(recipe)) {
       const fontId = layer.font_id || defaultFontId
       if (!fontId) continue
@@ -173,7 +175,13 @@ export async function preflightBatch(
       groups.set(fontId, chars)
     }
   }
-  const { missing, unavailable } = await checkSettings(groups, state.recipe.compression, signal)
+  // Validate every distinct effective output once, with only one glyph scan.
+  const [first = state.recipe.compression, ...others] = outputs.values()
+  const { missing, unavailable } = await checkSettings(groups, first, signal)
+  for (const output of others) {
+    signal.throwIfAborted()
+    await checkSettings(new Map(), output, signal)
+  }
   const used = new Set<string>()
   let bytes = 0
   let flattenCount = 0
@@ -185,6 +193,7 @@ export async function preflightBatch(
       const source = queue[cursor++]
       const recipe = recipeFor(source.uid)
       let reason = importIssue(source.file, limits)
+      if (recipe.texts.length > 24 || recipe.watermarks.length > 16) reason ||= '请精简图层，每张最多 24 个文字和 16 个水印'
       if (checkOriginal) reason ||= checkOriginal([source])
       for (const layer of labels(recipe)) {
         const fontId = layer.font_id || defaultFontId

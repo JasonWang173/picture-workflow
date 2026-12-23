@@ -1,13 +1,13 @@
 import { ChevronDown, ChevronUp, LockKeyhole, LockKeyholeOpen, Eye, EyeOff, Stamp, Trash2, Type, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import {
-  hasLocalOrder, orderedLayers, type ImageOverride, type StudioRecipe,
+  orderedLayers, type ImageOverride, type StudioRecipe,
 } from './studioRecipe'
 
 type Group = keyof ImageOverride
-type Stack = Exclude<Group, 'resize_crop'>
+type Stack = 'texts' | 'watermarks'
 type ImageRef = { uid: string; url: string; name: string }
-const categories = [['resize_crop', '裁剪与尺寸'], ['texts', '文字'], ['watermarks', '图片水印']] as const
+const categories = [['resize_crop', '裁剪与尺寸'], ['texts', '文字'], ['watermarks', '图片水印'], ['compression', '压缩与格式']] as const
 
 export function StudioLayers({ recipe, override, local, snap, toggle, select, lock, move, toggleVisible, remove }: {
   recipe: StudioRecipe; override?: ImageOverride; local: boolean; snap: boolean; toggle: () => void
@@ -22,7 +22,7 @@ export function StudioLayers({ recipe, override, local, snap, toggle, select, lo
     <div className="studio-field-row"><strong>图层 · {layers.length}</strong>
       <label><input type="checkbox" checked={snap} onChange={toggle} />自动吸附</label></div>
     <small>上方图层在前。拖动时按住 Alt 可暂停对齐。</small>
-    <small>{local || hasLocalOrder(override) ? '当前图有独立顺序，排序只对本张生效。' : '排序应用于整批，已单独排序的图片保留原顺序。'}</small>
+    <small>{local ? '排序只对本张生效。' : '排序应用到全部图片。编辑仅本张的图层会将该层应用到整批。'}</small>
     {layers.length === 0 && <p>添加文字或水印后，可以在这里调整顺序和锁定图层。</p>}
     {layers.map((entry, i) => {
       const { kind, layer } = entry
@@ -67,7 +67,7 @@ export function CopySettings({ source, queue, overrides, apply, close }: {
   return <dialog className="studio-copy-dialog" aria-label="复制当前图设置" ref={dialog} onCancel={close}>
     <div className="studio-field-row"><strong>复制当前图设置</strong>
       <button className="studio-icon" aria-label="关闭" type="button" onClick={close}><X size={17}/></button></div>
-    <p>从「{source.name}」复制到其他图片，输出格式和命名仍按整批设置。</p>
+    <p>从「{source.name}」复制到其他图片，命名仍按整批设置。</p>
     <div className="studio-copy-fields">{categories.map(([key, label]) =>
       <label key={key}><input type="checkbox" checked={groups.includes(key)} onChange={e =>
         setGroups(e.target.checked ? [...groups, key] : groups.filter(g => g !== key))}/>{label}</label>)}</div>

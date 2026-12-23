@@ -161,6 +161,7 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
   const pairedFont = currentFont && fonts.find((font) =>
     font.id === family + (currentFont.weight >= 600 ? '-regular' : '-bold'))
   const anchorPosition = (value: TextLayer['anchor']) => ({
+    tile_enabled: false,
     anchor: value,
     offset_x_pct: value.includes('left') ? 4 : value.includes('right') ? -4 : 0,
     offset_y_pct: value.includes('top') ? 5 : value.includes('bottom') ? -5 : 0,
@@ -185,7 +186,7 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
             </button>
             <NumberBox label="字号" value={fontPx} min={Math.max(10, Math.round(base * 0.008))}
               max={Math.max(10, Math.round(base * 0.3))} unit="px"
-              change={(n) => update({ font_size_pct: clamp(n * 100 / base, 0.8, 30) })} />
+              change={(n) => update({ font_size_base: layer.font_size_base, font_size_pct: clamp(n * 100 / base, 0.8, 30) })} />
           </div>
           <FontStatus font={currentFont} state={fontState} retry={retryFont} />
           <Palette label="字色" value={layer.color} change={(color) => update({ color })} />
@@ -217,18 +218,18 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
             </div>
             <Effect label="描边" enabled={layer.stroke_enabled}
               change={(on) => update({ stroke_enabled: on, ...(on && !strokeSize ? { stroke_size: 5 } : {}) })}>
-              <Palette label="边色" value={layer.stroke_color} change={(stroke_color) => update({ stroke_color })} />
-              <Slider label="粗细" value={strokeSize} change={(stroke_size) => update({ stroke_size })} />
+              <Palette label="边色" value={layer.stroke_color} change={(stroke_color) => update({ stroke_enabled: true, stroke_color })} />
+              <Slider label="粗细" value={strokeSize} change={(stroke_size) => update({ stroke_enabled: true, stroke_size })} />
             </Effect>
           </>}
           {effect === 'background' && <Effect label="背景" enabled={layer.bg_enabled} change={(bg_enabled) => update({ bg_enabled })}>
-            <Palette label="底色" value={layer.bg_color} change={(bg_color) => update({ bg_color })} />
-            <Slider label="背景浓度" value={Math.round(layer.bg_opacity * 100)} unit="%" change={(n) => update({ bg_opacity: n / 100 })} />
-            <Slider label="圆角" max={15} value={layer.bg_radius_pct} unit="%" change={(bg_radius_pct) => update({ bg_radius_pct })} />
+            <Palette label="底色" value={layer.bg_color} change={(bg_color) => update({ bg_enabled: true, bg_color })} />
+            <Slider label="背景浓度" value={Math.round(layer.bg_opacity * 100)} unit="%" change={(n) => update({ bg_enabled: true, bg_opacity: n / 100 })} />
+            <Slider label="圆角" max={15} value={layer.bg_radius_pct} unit="%" change={(bg_radius_pct) => update({ bg_enabled: true, bg_radius_pct })} />
           </Effect>}
           {effect === 'shadow' && <Effect label="投影" enabled={layer.shadow_enabled} change={(shadow_enabled) => update({ shadow_enabled })}>
-            <Palette label="影色" value={layer.shadow_color} change={(shadow_color) => update({ shadow_color })} />
-            <Slider label="投影浓度" value={Math.round(layer.shadow_opacity * 100)} unit="%" change={(n) => update({ shadow_opacity: n / 100 })} />
+            <Palette label="影色" value={layer.shadow_color} change={(shadow_color) => update({ shadow_enabled: true, shadow_color })} />
+            <Slider label="投影浓度" value={Math.round(layer.shadow_opacity * 100)} unit="%" change={(n) => update({ shadow_enabled: true, shadow_opacity: n / 100 })} />
           </Effect>}
         </div>
         <details className="studio-advanced">
@@ -250,14 +251,14 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
                   onClick={() => update(anchorPosition(value))} />)}
               </div>
               <button type="button" className="studio-btn studio-btn-ghost" onClick={() =>
-                update({ anchor: 'center', offset_x_pct: 0, offset_y_pct: 0, rotation: 0 })}>
+                update({ ...anchorPosition('center'), rotation: 0 })}>
                 <RotateCcw size={13} />复位
               </button>
             </div>}
           </section>
           <StyleShelf layer={{ ...layer, font_id: layer.font_id || defaultFontId, stroke_size: strokeSize }} fonts={fonts} update={update} />
           <Effect label="全屏水印" enabled={layer.tile_enabled} change={tile_enabled => update({ tile_enabled })}>
-            <TileSettings layer={layer} update={update} />
+            <TileSettings layer={layer} update={patch => update({ tile_enabled: true, ...patch })} />
           </Effect>
         </details>
       </div>

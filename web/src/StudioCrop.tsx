@@ -19,6 +19,7 @@ export function CropPanel({ rc, srcW, srcH, update, editing, toggle }: Source & 
   const active = rc.enabled && rc.mode !== 'original'
   const mode = active ? rc.mode : 'preset'
   const apply = (patch: Patch) => update({ enabled: true, mode, ...patch })
+  const adjust = (patch: Patch) => apply({ fit: rc.fit, ...patch })
   const preset = (p: typeof PRESET_OPTIONS[number]) => <button type="button" key={p.value}
     className={'studio-preset-btn ' + (active && rc.preset === p.value ? 'is-active' : '')}
     onClick={() => apply({ preset: p.value, width: p.width, height: p.height, ...centered })}>
@@ -100,9 +101,9 @@ export function CropPanel({ rc, srcW, srcH, update, editing, toggle }: Source & 
           )}</div>
         </div>
         {rc.fit === 'cover' && active && <>
-          <Slider label="放大" min={100} max={400} unit="%" value={rc.zoom_pct} change={zoom_pct => apply({ zoom_pct })} />
+          <Slider label="放大" min={100} max={400} unit="%" value={rc.zoom_pct} change={zoom_pct => adjust({ zoom_pct })} />
           <div className="studio-field-row">
-            <button type="button" className="studio-btn studio-btn-ghost" onClick={() => apply(centered)}>重置取景</button>
+            <button type="button" className="studio-btn studio-btn-ghost" onClick={() => adjust(centered)}>重置取景</button>
             <button type="button" className="studio-btn studio-finish-crop" disabled={!srcW} onClick={toggle}>
               {editing ? '完成裁剪' : '调整裁剪框'}
             </button>
@@ -110,20 +111,20 @@ export function CropPanel({ rc, srcW, srcH, update, editing, toggle }: Source & 
         </>}
         {rc.fit === 'contain' && <>
           <Palette label="底色" value={rc.background_color}
-            change={background_color => apply({ background_color })} />
+            change={background_color => adjust({ background_color })} />
           <label className="studio-field-row">透明背景
             <input type="checkbox" checked={rc.background_color === 'transparent'}
-              onChange={e => apply({ background_color: e.target.checked ? 'transparent' : '#FFFFFF' })} />
+              onChange={e => adjust({ background_color: e.target.checked ? 'transparent' : '#FFFFFF' })} />
           </label>
           {rc.background_color === 'transparent' && <small className="studio-muted">导出为 PNG 可保留透明区域。</small>}
-          <Slider label="图像大小" min={10} unit="%" value={rc.image_pct} change={image_pct => apply({ image_pct })} />
+          <Slider label="图像大小" min={10} unit="%" value={rc.image_pct} change={image_pct => adjust({ image_pct })} />
         </>}
         {active && srcW > 0 && (slackX > 0 || slackY > 0) && <details className="studio-crop-fine">
           <summary className="studio-label">精确调整位置</summary>
           {slackX > 0 && <Slider label="水平" min={-100} value={Math.round(rc.offset_x_pct)} unit="%"
-            change={offset_x_pct => apply({ offset_x_pct })} />}
+            change={offset_x_pct => adjust({ offset_x_pct })} />}
           {slackY > 0 && <Slider label="垂直" min={-100} value={Math.round(rc.offset_y_pct)} unit="%"
-            change={offset_y_pct => apply({ offset_y_pct })} />}
+            change={offset_y_pct => adjust({ offset_y_pct })} />}
         </details>}
         {rc.fit === 'stretch' && <small className="studio-warning-box">拉伸会改变原图比例，人物或商品可能变形。</small>}
       </>}
@@ -158,7 +159,8 @@ export function CropFrame({ rc, srcW, srcH, url, area, move }: Source & {
     const top = p.cropTop / p.scaledH + (handle ? (1 - sy) / 2 * (h - canvasH / next.scaledH) : dy)
     const offset = (origin: number, dim: number, slack: number) =>
       slack ? clamp(200 * origin * dim / slack - 100, -100, 100) : 0
-    move({ zoom_pct, offset_x_pct: offset(left, next.scaledW, next.slackX),
+    move({ enabled: true, mode: start.mode, fit: 'cover', ...(handle && { zoom_pct }),
+      offset_x_pct: offset(left, next.scaledW, next.slackX),
       offset_y_pct: offset(top, next.scaledH, next.slackY) }, !state.moved)
     state.moved = true
   }

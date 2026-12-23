@@ -172,7 +172,7 @@ export function compressionDraft(config: CompressionConfig, unit: SizeUnit = con
   return { unit, value: String(config.target_kb / (unit === 'MB' ? 1000 : 1)), strategy: config.strategy }
 }
 
-/** Null blocks confirmation. An unchanged draft keeps the v1 quality ceiling and history entry. */
+/** Invalid input stays in the editor. Never discard a v1 quality ceiling. */
 export function resolveCompression(config: CompressionConfig, draft: CompressionDraft): CompressionConfig | null {
   if (!config.enabled) return config
   const kb = parseCompressionTarget(draft.value, draft.unit)
@@ -195,6 +195,7 @@ export type TextOverride = Partial<Omit<TextLayer, 'id'>> & { added?: true }
 
 export interface ImageOverride {
   resize_crop?: ResizeCropOverride
+  compression?: Partial<CompressionConfig>
   watermarks?: Record<string, WatermarkOverride>
   texts?: Record<string, TextOverride>
 }
@@ -356,6 +357,9 @@ export function cloneRecipe(recipe: StudioRecipe): StudioRecipe {
 export function pruneEmptyOverride(override?: ImageOverride | null): ImageOverride | undefined {
   if (!override) return undefined
   const out: ImageOverride = {}
+  if (override.compression && Object.keys(override.compression).length) {
+    out.compression = { ...override.compression }
+  }
   if (override.resize_crop && Object.keys(override.resize_crop).length > 0) {
     out.resize_crop = { ...override.resize_crop }
   }
@@ -384,6 +388,7 @@ export function mergeRecipeOverride(recipe: StudioRecipe, override?: ImageOverri
   const merged = cloneRecipe(recipe)
   const clean = pruneEmptyOverride(override)
   if (!clean) return merged
+  if (clean.compression) merged.compression = { ...merged.compression, ...clean.compression }
   if (clean.resize_crop) {
     merged.resize_crop = { ...merged.resize_crop, ...clean.resize_crop }
   }
@@ -421,33 +426,88 @@ function setOverride(state: StudioEditState, uid: string, value?: ImageOverride)
   return { ...state, overrides }
 }
 
-// Batch edits keep other images' local changes. On the canvas being edited,
-// remove only conflicting fields so the edit is visible immediately.
+// Store only differences from the shared recipe. The keys in an explicit batch
+// edit take precedence even when the value was already the shared value.
+function differences<T extends object>(base: T, values?: Partial<T>, touched?: object): Partial<T> {
+  const result: Partial<T> = {}
+  if (values) for (const key of Object.keys(values) as (keyof T)[]) {
+    if ((!touched || !(key in touched)) && values[key] !== base[key]) result[key] = values[key]
+  }
+  return result
+}
+
+function relativeOverride(recipe: StudioRecipe, value?: ImageOverride, touched?: ImageOverride) {
+  if (!value) return
+  const next: ImageOverride = {
+    resize_crop: differences(recipe.resize_crop, value.resize_crop, touched?.resize_crop),
+    compression: differences(recipe.compression, value.compression, touched?.compression),
+  }
+  for (const kind of ['texts', 'watermarks'] as const) {
+    if (!value[kind]) continue
+    const layers: Record<string, TextOverride | WatermarkOverride> = {}
+    for (const [id, patch] of Object.entries(value[kind])) {
+      const shared = recipe[kind].find(layer => layer.id === id)
+      if (!shared) {
+        if (patch.added) layers[id] = patch
+        continue
+      }
+      // A previously local layer can become shared. Its copies are now
+      // sparse overrides of that identity, never a second layer with the same ID.
+      const { added, ...fields } = patch
+      layers[id] = differences({ locked: false, z_index: kind === 'texts' ? 1000 : 0, ...shared },
+        fields, touched?.[kind]?.[id])
+    }
+    next[kind] = layers
+  }
+  return pruneEmptyOverride(next)
+}
+
 export function editStudio(
   state: StudioEditState, uid: string | null, local: boolean, patch: ImageOverride,
 ): StudioEditState {
   const current = uid ? state.overrides[uid] : undefined
-  const localLayer = (['texts', 'watermarks'] as const).some(kind =>
-    Object.keys(patch[kind] || {}).some(id => current?.[kind]?.[id]?.added))
-  if (uid && (local || localLayer)) {
-    return setOverride(state, uid, patchImageOverride(current, patch))
+  if (local && uid) {
+    return setOverride(state, uid, relativeOverride(state.recipe, patchImageOverride(current, patch)))
   }
-  const next = { ...state, recipe: mergeRecipeOverride(state.recipe, patch) }
-  if (!uid || !current) return next
-  const remaining = { ...current }
-  if (patch.resize_crop && remaining.resize_crop) {
-    remaining.resize_crop = { ...remaining.resize_crop }
-    for (const field of Object.keys(patch.resize_crop) as (keyof ResizeCropConfig)[]) delete remaining.resize_crop[field]
-  }
+  const shared = { ...patch }
   for (const kind of ['texts', 'watermarks'] as const) {
     for (const [id, changes] of Object.entries(patch[kind] || {})) {
-      const original = remaining[kind]?.[id]
-      if (!original) continue
-      const rest = Object.fromEntries(Object.entries(original).filter(([key]) => !(key in changes)))
-      remaining[kind] = { ...remaining[kind], [id]: rest }
+      const source = current?.[kind]?.[id]
+      if (source?.added) shared[kind] = { ...shared[kind], [id]: { ...source, ...changes } }
     }
   }
-  return setOverride(next, uid, remaining)
+  const recipe = mergeRecipeOverride(state.recipe, shared)
+  const overrides: StudioEditState['overrides'] = {}
+  for (const [key, value] of Object.entries(state.overrides)) {
+    const remaining = relativeOverride(recipe, value, patch)
+    if (remaining) overrides[key] = remaining
+  }
+  return { ...state, recipe, overrides }
+}
+
+// A team recipe replaces the entire chosen scope, in one undoable step.
+export function applyStudioRecipe(state: StudioEditState, uid: string | null, recipe: StudioRecipe,
+  recipeId: string, recipeVersion: string): StudioEditState {
+  if (!uid) return { recipe, recipeId, recipeVersion, overrides: {} }
+  const override: ImageOverride = { resize_crop: recipe.resize_crop, compression: recipe.compression }
+  for (const kind of ['texts', 'watermarks'] as const) {
+    const layers: Record<string, TextOverride | WatermarkOverride> = {}
+    for (const layer of state.recipe[kind]) layers[layer.id] = { enabled: false }
+    for (const { id, ...fields } of recipe[kind]) {
+      const exists = state.recipe[kind].some(layer => layer.id === id)
+      layers[id] = { locked: false, z_index: kind === 'texts' ? 1000 : 0, ...fields, ...(!exists && { added: true }) }
+    }
+    override[kind] = layers
+  }
+  // Shared arrays keep their original insertion order. Break ties explicitly
+  // only if that order differs from the chosen recipe's stacking order.
+  const desired = orderedLayers(recipe)
+  const merged = orderedLayers(mergeRecipeOverride(state.recipe, override))
+    .filter(({ kind, layer }) => recipe[kind].some(item => item.id === layer.id))
+  if (desired.some(({ kind, layer }, i) => merged[i]?.kind !== kind || merged[i].layer.id !== layer.id)) {
+    desired.forEach(({ kind, layer }, i) => { override[kind]![layer.id].z_index = (i + 1) * 10 })
+  }
+  return setOverride(state, uid, relativeOverride(state.recipe, override))
 }
 
 export function orderedLayers(recipe: StudioRecipe) {
@@ -459,11 +519,6 @@ export function orderedLayers(recipe: StudioRecipe) {
   return layers.sort((a, b) => z(a) - z(b))
 }
 
-export function hasLocalOrder(override?: ImageOverride) {
-  return (['texts', 'watermarks'] as const).some(kind =>
-    Object.values(override?.[kind] ?? {}).some(p => p.added || p.z_index !== undefined))
-}
-
 export function moveStudioLayer(state: StudioEditState, uid: string | null, local: boolean,
   kind: 'texts' | 'watermarks', id: string, step: 1 | -1) {
   const current = uid ? state.overrides[uid] : undefined
@@ -473,10 +528,15 @@ export function moveStudioLayer(state: StudioEditState, uid: string | null, loca
   const [moving] = layers.splice(at, 1)
   layers.splice(at + step, 0, moving)
   const patch: ImageOverride = { texts: {}, watermarks: {} }
+  const extras: ImageOverride = { texts: {}, watermarks: {} }
   layers.forEach((entry, i) => {
-    patch[entry.kind]![entry.layer.id] = { z_index: (i + 1) * 10 }
+    // Sorting a shared layer must not promote unrelated local-only layers.
+    const extra = !local && entry !== moving && current?.[entry.kind]?.[entry.layer.id]?.added
+    const changes = extra ? extras : patch
+    changes[entry.kind]![entry.layer.id] = { z_index: (i + 1) * 10 }
   })
-  return editStudio(state, uid, local || hasLocalOrder(current), patch)
+  const next = editStudio(state, uid, local, patch)
+  return hasImageOverride(extras) ? editStudio(next, uid, true, extras) : next
 }
 
 // A missing group means "use the shared recipe". Other target groups are untouched.
@@ -502,7 +562,7 @@ export function removeStudioLayer(
   state: StudioEditState, uid: string | null, local: boolean, kind: 'texts' | 'watermarks', id: string,
 ): StudioEditState {
   const current = uid ? state.overrides[uid] : undefined
-  const single = current?.[kind]?.[id]?.added
+  const single = local && current?.[kind]?.[id]?.added
   if (uid && local && !single) {
     // A shared layer can be hidden on this image and restored from the layer list.
     return editStudio(state, uid, true, { [kind]: { [id]: { enabled: false } } })
@@ -526,10 +586,12 @@ export function patchImageOverride(
   patch: ImageOverride,
 ): ImageOverride | undefined {
   const next: ImageOverride = {
+    compression: current?.compression,
     resize_crop: current?.resize_crop ? { ...current.resize_crop } : undefined,
     watermarks: current?.watermarks ? { ...current.watermarks } : undefined,
     texts: current?.texts ? { ...current.texts } : undefined,
   }
+  if (patch.compression) next.compression = { ...current?.compression, ...patch.compression }
   if (patch.resize_crop) {
     next.resize_crop = { ...(next.resize_crop || {}), ...patch.resize_crop }
   }

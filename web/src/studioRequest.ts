@@ -277,7 +277,8 @@ export async function requestStudioPreview(params: {
   if (cleanOverride) {
     body.append('override', JSON.stringify(cleanOverride))
   }
-  const keys = [...new Set(usedAssetKeys(mergeRecipeOverride(params.recipe, cleanOverride)))]
+  const effective = mergeRecipeOverride(params.recipe, cleanOverride)
+  const keys = [...new Set(usedAssetKeys(effective))]
   if (keys.length) {
     for (const key of keys) {
       const file = params.tempWatermarks?.get(key)
@@ -317,11 +318,11 @@ export async function requestStudioPreview(params: {
   const width = Number(meta.width ?? response.headers.get('X-Studio-Width') ?? 0)
   const height = Number(meta.height ?? response.headers.get('X-Studio-Height') ?? 0)
   const bytes = Number(meta.bytes ?? response.headers.get('X-Studio-Bytes') ?? blob.size)
-  if (!blob.size || bytes !== blob.size || (params.recipe.compression.enabled && blob.size >= params.recipe.compression.target_kb * 1000)) {
+  const config = effective.compression
+  if (!blob.size || bytes !== blob.size || (config.enabled && blob.size >= config.target_kb * 1000)) {
     throw new Error('预览文件大小异常或体积超限，请重新处理')
   }
   const originalBytes = Number(meta.original_bytes ?? response.headers.get('X-Studio-Original-Bytes') ?? params.file.size)
-  const config = params.recipe.compression
   const format = String(meta.format ?? response.headers.get('X-Studio-Format') ?? '')
   const expectedFormat = config.output_format === 'original'
     ? config.preserve_format && outputFileFormat(params.file.name) : config.output_format

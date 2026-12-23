@@ -1371,6 +1371,81 @@ class StudioAPITest(unittest.TestCase):
         loaded["enabled"] = False
         self.assertIsNone(self.client.post(path, json={"glyphs": {}, "compression": loaded}).json()["target_bytes"])
 
+    def test_four_images_share_preview_and_export_pixels_after_batch_edits(self):
+        logo = self.client.post("/api/studio/logos", data={"name": "Red"},
+                                files={"file": ("red.png", _encode_image(Image.new("RGB", (160, 120), "red")),
+                                                "image/png")}).json()
+        recipe = {
+            "resize_crop": {"enabled": True, "mode": "preset", "preset": "800x800"},
+            "compression": {"target_kb": 150, "strategy": "clarity", "output_format": "jpeg"},
+            "watermarks": [{"id": "brand", "logo_id": logo["id"], "anchor": "top_left",
+                            "offset_x_pct": 3, "offset_y_pct": 3, "opacity": 1, "scale_pct": 20}],
+            "texts": [{"id": "label", "content": "BATCH 4", "font_id": "noto-sans-sc-regular",
+                       "font_size_pct": 11, "anchor": "center", "offset_y_pct": 0, "color": "#FFFFFF"}],
+        }
+        path = "/api/studio/batches"
+        batch_id = self.client.post(path, json={"recipe": recipe, "expected_count": 4,
+                                                 "auto_process": False}).json()["batch_id"]
+        path += "/" + batch_id
+        previews = []
+        for index, (w, h) in enumerate(((1200, 900), (1340, 1010), (1030, 1260), (980, 1080)), 1):
+            # The dark originals contain neither saturated red nor white.
+            base = np.random.default_rng(index).integers(25, 110, (h, w), dtype=np.uint8)
+            pixels = np.stack([base // 2, base, base // 2 + 40], axis=-1)
+            src = _encode_image(Image.fromarray(pixels), "JPEG", quality=96)
+            self.assertGreater(len(src), 150_000)
+            file = (f"{index}.jpg", src, "image/jpeg")
+            override = {"resize_crop": {"flip_horizontal": True}} if index == 2 else {}
+            form = {"override": json.dumps(override)}
+            response = self.client.post("/api/studio/preview", files={"image": file},
+                                        data={**form, "recipe": json.dumps(recipe)})
+            response.raise_for_status()
+            previews.append(response.content)
+            self.client.put(f"{path}/items/{index}", files={"file": file}, data=form).raise_for_status()
+        self.client.post(path + "/start").raise_for_status()
+        done = self._wait_batch_done(batch_id)
+        self.assertEqual(done["succeeded"], 4, done["items"])
+        self.assertEqual(len(set(previews)), 4)
+        for item in done["items"]:
+            data = self.client.get(item["output_url"]).content
+            self.assertEqual(data, previews[item["index"] - 1])
+            self.assertLess(len(data), 150_000)
+            with Image.open(io.BytesIO(data)) as image:
+                self.assertEqual((image.format, image.size), ("JPEG", (800, 800)))
+                rgb = np.asarray(image)
+                r, g, b = rgb[:240, :240].transpose(2, 0, 1)
+                self.assertGreater(np.count_nonzero((r > 170) & (g < 80) & (b < 80)), 5000)
+                self.assertGreater(np.count_nonzero((rgb[250:550, 100:700] > 210).all(axis=2)), 1000)
+
+    def test_local_compression_limit_and_format_survive_preview_disk_check_and_reload(self):
+        recipe = {"compression": {"target_kb": 10, "output_format": "jpeg"}}
+        file = ("noise.jpg", _make_noisy_food_canvas(440, 320), "image/jpeg")
+        for bad in ({"target_kb": 9}, {"strategy": "other"}, {"output_format": "gif"}, []):
+            with self.assertRaises(ValueError):
+                merge_recipe_override(recipe, {"compression": bad})
+        path = "/api/studio/batches"
+        batch_id = self.client.post(path, json={"recipe": recipe, "expected_count": 3,
+                                                 "auto_process": False}).json()["batch_id"]
+        path += "/" + batch_id
+        previews = []
+        for i, settings in enumerate(({}, {"target_kb": 150}, {"enabled": False, "output_format": "png"}), 1):
+            form = {"override": json.dumps({"compression": settings})}
+            response = self.client.post("/api/studio/preview", files={"image": file},
+                                        data={**form, "recipe": json.dumps(recipe)})
+            response.raise_for_status()
+            previews.append(response.content)
+            self.client.put(f"{path}/items/{i}", files={"file": file}, data=form).raise_for_status()
+        self.client.post(path + "/start").raise_for_status()
+        self.assertEqual(self._wait_batch_done(batch_id)["succeeded"], 3)
+        items = self.client.get(path).json()["items"]
+        self.assertEqual([i["target_kb"] for i in items], [10, 150, None])
+        self.assertEqual([i["format"] for i in items], ["jpeg", "jpeg", "png"])
+        self.assertLess(len(previews[0]), 10_000)
+        self.assertGreater(len(previews[1]), 10_000)
+        self.assertGreater(len(previews[2]), 150_000)
+        for item, preview in zip(items, previews):
+            self.assertEqual(self.client.get(item["output_url"]).content, preview)
+
     def test_webp_preview_batch_partial_failure_and_export_guards(self):
         recipe = {"resize_crop": {"enabled": True, "mode": "custom", "width": 720, "height": 480},
                   "compression": {"enabled": True, "mode": "quality", "quality": 96,

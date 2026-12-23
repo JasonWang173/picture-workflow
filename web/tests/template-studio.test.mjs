@@ -102,10 +102,126 @@ test('layer stack respects legacy order, local additions, undo and locked layers
   assert.deepEqual(order(recipeMod.normalizeRecipe(JSON.parse(JSON.stringify(moved.recipe)))), order(moved.recipe))
   assert.deepEqual(moved.overrides, {})
   const added = recipeMod.editStudio(state, '1', true, { texts: { special: { content: '仅本张', added: true } } })
-  const local = recipeMod.moveStudioLayer(added, '1', false, 'texts', 'special', -1)
+  const local = recipeMod.moveStudioLayer(added, '1', true, 'texts', 'special', -1)
   assert.equal(local.recipe, recipe)
   assert.deepEqual(order(recipeMod.mergeRecipeOverride(recipe, local.overrides['1'])), ['a', 'b', 'normal', 'special', 'locked'])
   assert.equal(recipeMod.undoHistory(recipeMod.pushHistory(recipeMod.createHistory(added), local)).present, added)
+  const batch = recipeMod.moveStudioLayer(added, '1', false, 'texts', 'special', -1)
+  assert.deepEqual(order(batch.recipe), ['a', 'b', 'normal', 'special', 'locked'])
+  assert.deepEqual(batch.overrides, {})
+})
+
+test('batch edits remove only touched fields on all four images, even on reapplying a shared value', () => {
+  const { editStudio, mergeRecipeOverride, createDefaultText, createDefaultWatermark, createDefaultRecipe } = recipeMod
+  const recipe = createDefaultRecipe()
+  recipe.compression.preserve_format = true
+  recipe.texts = [createDefaultText({ id: 'same', locked: false })]
+  recipe.watermarks = [createDefaultWatermark({ id: 'same', logo_id: 'first', locked: false })]
+  const uids = ['a', 'b', 'c', 'd']
+  const settings = {
+    compression: { enabled: false, target_kb: 190, strategy: 'compact', output_format: 'png', preserve_format: false },
+    resize_crop: { enabled: true, mode: 'custom', width: 900, height: 700, preset: '800x800', ratio: '4:3',
+      rotate: 90, flip_horizontal: true, flip_vertical: true, fit: 'contain', zoom_pct: 120, image_pct: 75,
+      percent: 55, background_color: '#112233', offset_x_pct: 12, offset_y_pct: -21 },
+    texts: { same: { enabled: false, locked: true, content: '早安', color: '#123456', font_id: 'title-bold',
+      font_size_pct: 4, align: 'right', stroke_enabled: false, stroke_size: 7, stroke_color: '#321123',
+      bg_enabled: true, bg_color: '#123456', bg_opacity: .8, bg_radius_pct: 3, shadow_enabled: true,
+      shadow_color: '#112233', shadow_opacity: .7, opacity: .4, anchor: 'top_right', rotation: 20,
+      offset_x_pct: -7, offset_y_pct: 4, max_width_pct: 33, overflow_mode: 'shrink',
+      tile_enabled: true, tile_spacing_pct: 40, tile_stagger_pct: 22 } },
+    watermarks: { same: { enabled: false, locked: true, logo_id: 'second', opacity: .6, anchor: 'center',
+      offset_x_pct: 11, offset_y_pct: -12, scale_pct: 24, rotation: 45, mode: 'tile', tile_angle: 9,
+      tile_spacing_pct: 31, tile_stagger_pct: 77 } },
+  }
+  let state = { recipe, overrides: {} }
+  for (const uid of uids.slice(1)) state = editStudio(state, uid, true, settings)
+  const before = structuredClone(state)
+  const effective = uid => mergeRecipeOverride(state.recipe, state.overrides[uid])
+  assert.deepEqual(effective('a'), recipe)
+  const get = (r, group) => Array.isArray(r[group]) ? r[group][0] : r[group]
+  for (const group of Object.keys(settings)) {
+    const layer = !!settings[group].same
+    for (const field of Object.keys(settings[group].same ?? settings[group])) {
+      const changed = { [field]: get(recipe, group)[field] }
+      const next = editStudio(state, 'a', false, { [group]: layer ? { same: changed } : changed })
+      for (const uid of uids) {
+        const expected = effective(uid)
+        Object.assign(get(expected, group), changed)
+        assert.deepEqual(mergeRecipeOverride(next.recipe, next.overrides[uid]), expected, uid + group + field)
+      }
+    }
+  }
+  assert.deepEqual(state, before)
+  const restored = JSON.parse(JSON.stringify(state))
+  const clean = editStudio(restored, 'a', false, {
+    compression: { ...recipe.compression, target_kb: 150 },
+    resize_crop: recipe.resize_crop,
+    texts: { same: recipe.texts[0] }, watermarks: { same: recipe.watermarks[0] },
+  })
+  assert.deepEqual(clean.overrides, {})
+  assert.equal(clean.recipe.compression.target_kb, 150)
+  const h = recipeMod.pushHistory(recipeMod.createHistory(restored), clean)
+  assert.deepEqual(recipeMod.undoHistory(h).present, before)
+  assert.deepEqual(recipeMod.redoHistory(recipeMod.undoHistory(h)).present, clean)
+})
+
+test('batch layer edits promote only the selected local identity and clear stale order on every image', () => {
+  const { normalizeRecipe, editStudio, moveStudioLayer, mergeRecipeOverride, orderedLayers, removeStudioLayer } = recipeMod
+  const recipe = normalizeRecipe({ watermarks: [{ id: 'a' }], texts: [{ id: 'b' }, { id: 'c' }] })
+  const order = r => orderedLayers(r).map(e => e.layer.id)
+  let state = { recipe, overrides: {} }
+  state = editStudio(state, '1', true, { texts: { local: { added: true, content: '共用', color: '#112233' } } })
+  state = recipeMod.copyImageSettings(state, '1', ['2'], ['texts'])
+  state = editStudio(state, '2', true, { texts: { local: { content: '独立', opacity: .45 } } })
+  state = editStudio(state, '1', true, { watermarks: { sign: { added: true, logo_id: 'sign' } } })
+  state = moveStudioLayer(state, '3', true, 'texts', 'b', -1)
+  state = moveStudioLayer(state, '1', true, 'texts', 'c', -1)
+  state = editStudio(state, '1', false, { texts: { local: { content: '全部' } } })
+  state = moveStudioLayer(state, '1', false, 'texts', 'c', 1)
+  const effective = uid => mergeRecipeOverride(state.recipe, state.overrides[uid])
+  for (const uid of ['1', '2', '3', '4']) {
+    const r = effective(uid)
+    assert.deepEqual(order(r).filter(id => id !== 'sign'), order(state.recipe))
+    assert.equal(r.texts.filter(t => t.id === 'local').length, 1)
+    assert.equal(r.texts.find(t => t.id === 'local').content, '全部')
+    assert.equal(r.watermarks.some(w => w.id === 'sign'), uid === '1')
+  }
+  assert.deepEqual(state.overrides['2'], { texts: { local: { opacity: .45 } } })
+  assert.equal(state.overrides['3'], undefined)
+  state = removeStudioLayer(state, '4', false, 'texts', 'local')
+  assert.equal(state.overrides['2'], undefined)
+  assert.deepEqual(order(state.recipe), ['a', 'b', 'c'])
+  state = recipeMod.copyImageSettings(state, '1', ['3'], ['watermarks'])
+  state = removeStudioLayer(state, '1', false, 'watermarks', 'sign')
+  assert.deepEqual(state.overrides, {})
+})
+
+test('team recipes replace only the chosen scope and stale per-image snapshots cannot block later batch edits', () => {
+  const { normalizeRecipe, applyStudioRecipe, editStudio, mergeRecipeOverride } = recipeMod
+  const recipe = normalizeRecipe({ texts: [{ id: 'title', content: '旧' }], watermarks: [{ id: 'old' }] })
+  const team = normalizeRecipe({ texts: [{ id: 'title', content: '新' }, { id: 'extra', content: '补充' }],
+    compression: { target_kb: 150, output_format: 'jpeg' }, resize_crop: { rotate: 180 } })
+  const initial = { recipe, overrides: { '1': { resize_crop: { flip_vertical: true } } } }
+  const local = applyStudioRecipe(initial, '2', team, 'team', '2')
+  assert.equal(local.recipe, recipe)
+  assert.equal(local.overrides['1'], initial.overrides['1'])
+  const effective = mergeRecipeOverride(recipe, local.overrides['2'])
+  assert.equal(effective.watermarks[0].enabled, false)
+  assert.deepEqual(effective.texts.map(t => t.content), ['新', '补充'])
+  assert.equal(effective.compression.target_kb, 150)
+  const changed = editStudio(local, '4', false, { texts: { title: { content: '批量' } }, compression: { target_kb: 120 } })
+  for (const uid of ['1', '2', '3', '4']) {
+    const r = mergeRecipeOverride(changed.recipe, changed.overrides[uid])
+    assert.equal(r.texts[0].content, '批量')
+    assert.equal(r.compression.target_kb, 120)
+    assert.equal(r.resize_crop.flip_vertical, uid === '1')
+  }
+  const batch = applyStudioRecipe(changed, null, team, 'team', '3')
+  assert.deepEqual(batch, { recipe: team, recipeId: 'team', recipeVersion: '3', overrides: {} })
+  const reversed = applyStudioRecipe(batch, '1', { ...team, texts: [...team.texts].reverse() }, 'reverse', '4')
+  assert.deepEqual(recipeMod.orderedLayers(mergeRecipeOverride(team, reversed.overrides['1'])).map(x => x.layer.id),
+    ['extra', 'title'])
+  assert.equal(reversed.recipe, team)
 })
 
 test('copy settings replaces only chosen groups, copies local-only layers independently and can reset to shared', () => {
@@ -174,7 +290,7 @@ test('decimal compression units, v1 strategies, undo and disabled settings', () 
   assert.equal(requestMod.previewStudioFilename('x.jpg', 1, 2, '', 'sequence', 1, 'webp'), '001.webp')
 })
 
-test('one shared draft keeps units, v1 ceilings and history independent until confirmation', () => {
+test('compression input keeps decimal units and v1 ceilings while rejecting incomplete values', () => {
   const { compressionDraft, resolveCompression, normalizeRecipe } = recipeMod
   const cfg = normalizeRecipe({ compression: { output_format: ' JPG ', mode: 'QUALITY', quality: 56, target_mb: 0.15 } }).compression
   assert.equal(cfg.output_format, 'jpeg')

@@ -84,7 +84,7 @@ export function StudioFontLibrary({ fonts, current, state, retry, select, close,
             <div className={`studio-font-tile${active ? ' is-active' : ''}`} key={font.id}>
               <button type="button" className="studio-font-option" aria-pressed={active}
                 disabled={disabled} title={disabled ? '此字体不支持中文' : name}
-                onClick={() => { if (!active) select(font.id) }}>
+                onClick={() => select(font.id)}>
                 <FontSample font={font} />
                 <span>{name}</span>
                 {active && <i><Check size={11} strokeWidth={3} /></i>}

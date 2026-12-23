@@ -13,6 +13,7 @@ import { StudioResults } from './StudioResults'
 import { StudioRecent } from './StudioRecent'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
+import { useStudioPreview } from './useStudioPreview'
 import { StudioCompression, StudioFormat } from './StudioCompression'
 import { NumberBox, StudioTextPanel } from './StudioTextPanel'
 import { StudioFolderPicker } from './StudioFolderPicker'
@@ -49,6 +50,7 @@ import {
   countEnabledFeatures,
   compressionDraft,
   resolveCompression,
+  type CompressionConfig,
   type CompressionDraft,
   type SizeUnit,
   createDefaultRecipe,
@@ -59,6 +61,7 @@ import {
   mergeRecipeOverride,
   normalizeRecipe,
   editStudio,
+  applyStudioRecipe,
   copyImageSettings,
   moveStudioLayer,
   removeStudioLayer,
@@ -90,7 +93,6 @@ import {
   pickLocalExportDirectory,
   pollStudioBatchUntilFinished,
   qualityLabel,
-  requestStudioPreview,
   rememberBatch,
   retryStudioItems,
   uploadStudioBatchAsset,
@@ -107,7 +109,6 @@ import {
   type LocalFolderExportResult,
   type StudioBatchStatus,
   type StudioLogoRecord,
-  type StudioPreviewResult,
   type StudioRecipeRecord,
 } from './studioRequest'
 
@@ -139,6 +140,12 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   })
 }
 
+// In the editor “保持原格式” is strict for both batch and individual exports.
+function editorRecipe(recipe: StudioRecipe) {
+  const { compression } = recipe
+  return { ...recipe, compression: { ...compression, preserve_format: compression.output_format === 'original' } }
+}
+
 export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   // ---- Catalogs from backend ----
   const [fonts, setFonts] = useState<StudioFontInfo[]>([])
@@ -161,24 +168,12 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   // ---- Editable recipe + per-image overrides inside Undo/Redo history ----
   const [history, setHistory] = useState<StudioHistory<StudioEditState>>(() =>
-    createHistory<StudioEditState>({ recipe: createDefaultRecipe(), overrides: {} }),
+    createHistory<StudioEditState>({ recipe: editorRecipe(createDefaultRecipe()), overrides: {} }),
   )
   const editState = history.present
   const activeRecord = recipes.find(r => r.id === editState.recipeId)
   const activeRecipeId = activeRecord?.id
   const baseRecipe = editState.recipe
-  // Keep unconfirmed edits across tool and image switches, outside recipe history.
-  const compression = baseRecipe.compression
-  const [unit, setUnit] = useState<SizeUnit>()
-  const [draft, setDraft] = useState<CompressionDraft | null>(null)
-  const input = draft ?? compressionDraft(compression, unit)
-  const nextCompression = resolveCompression(compression, input)
-  const compressionPending = nextCompression !== compression
-  const previewAfterConfirm = useRef(false)
-  useLayoutEffect(() => {
-    setDraft(null)
-  }, [compression.target_kb, compression.strategy, compression.enabled, compression.mode, compression.quality])
-
   const currentOverride = selectedUid ? editState.overrides[selectedUid] : undefined
   const effectiveRecipe = useMemo(
     () => mergeRecipeOverride(baseRecipe, currentOverride),
@@ -197,7 +192,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const [drawerOpen, setDrawerOpen] = useState(true)
   const [handlesHidden, setHandlesHidden] = useState(false)
   const [layerBox, setLayerBox] = useState<CanvasHitBox | null>(null)
-  const [inlineEdit, setInlineEdit] = useState<{ id: string; value: string } | null>(null)
+  const [inlineEdit, setInlineEdit] = useState<{ id: string; value: string; start: typeof history } | null>(null)
   const [activeWmId, setActiveWmId] = useState<string | null>(null)
   const [activeTxtId, setActiveTxtId] = useState<string | null>(null)
   const [selectedCanvasLayer, setSelectedCanvasLayer] = useState<{ kind: 'watermark' | 'text'; id: string } | null>(null)
@@ -205,22 +200,23 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const [snapping, setSnapping] = useState(true)
   const [guides, setGuides] = useState<{ x?: number; y?: number }>({})
   const [perImageMode, setPerImageMode] = useState(false)
+  const compression = effectiveRecipe.compression
+  const [unit, setUnit] = useState<SizeUnit>()
+  // Preserve partial decimals while typing, never reuse them on another image or history step.
+  const [draft, setDraft] = useState<{ value: string; target: number } | null>(null)
+  const input = compressionDraft(compression, unit)
+  if (draft?.target === compression.target_kb) input.value = draft.value
+  const compressionInvalid = !resolveCompression(compression, input)
+  useLayoutEffect(() => setDraft(null), [selectedUid, perImageMode, compression.enabled])
+  useLayoutEffect(() => {
+    if (draft && draft.target !== compression.target_kb) setDraft(null)
+  }, [draft, compression.target_kb])
   const [showGuides, setShowGuides] = useState(false)
   const [showOriginal, setShowOriginal] = useState(false)
   const [zoomPct, setZoomPct] = useState<'fit' | 50 | 100 | 150>('fit')
   const [stageDragging, setStageDragging] = useState(false)
   const [generalError, setError] = useState('')
-  const [previewError, setPreviewError] = useState('')
-  const error = generalError || previewError
   const [notice, setNotice] = useState('')
-
-  // ---- Server precision preview ----
-  const [previewBusy, setPreviewBusy] = useState(false)
-  const [measured, setMeasured] = useState<StudioPreviewResult | null>(null)
-  const [viewingPreview, setViewingPreview] = useState(false)
-  const serverPreview = viewingPreview ? measured : null
-  const previewRequest = useRef<AbortController | null>(null)
-  const serverPreviewRef = useRef<StudioPreviewResult | null>(null)
 
   // ---- Save Recipe modal ----
   const [saveRecipeOpen, setSaveRecipeOpen] = useState(false)
@@ -272,11 +268,6 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const confirmRef = useRef<HTMLDialogElement>(null)
   const [importBusy, setImportBusy] = useState(false)
   const overwriteMode = (saveAllOpen || resultExportOpen || overwriteOpen) && exportIntent === 'overwrite'
-  const saveState = useMemo<StudioEditState>(() => ({
-    ...editState, recipe: {
-      ...baseRecipe, compression: { ...compression, preserve_format: compression.output_format === 'original' },
-    },
-  }), [editState, baseRecipe, compression])
   const batchAbortRef = useRef<AbortController | null>(null)
   const batchIdRef = useRef<string | null>(null)
   const batchLaunchItemsRef = useRef(new Map<number, string>())
@@ -331,12 +322,10 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   // Clean up object URLs & active abort controller on unmount
   useEffect(() => {
     return () => {
-      previewRequest.current?.abort()
       batchAbortRef.current?.abort()
       writeAbort.current?.abort()
       queueRef.current.forEach((item) => URL.revokeObjectURL(item.url))
       for (const url of tempWatermarkUrlsRef.current.values()) URL.revokeObjectURL(url)
-      if (serverPreviewRef.current) URL.revokeObjectURL(serverPreviewRef.current.url)
     }
   }, [])
 
@@ -394,14 +383,14 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       setPreflight({ issues: [], usable: 0, error: '无法读取服务器限制，请重新检查' })
       return
     }
-    void preflightBatch(queue, saveState, limits, tempWatermarksRef.current, new Set(logos.map(l => l.id)),
+    void preflightBatch(queue, editState, limits, tempWatermarksRef.current, new Set(logos.map(l => l.id)),
       controller.signal, n => { if (!controller.signal.aborted) setChecked(n) }, defaultFontId, overwriteMode ? overwriteIssue : undefined)
       .then(result => { if (!controller.signal.aborted) setPreflight(result) })
       .catch(err => {
         if (!controller.signal.aborted) setPreflight({ issues: [], usable: 0, error: err.message || '预检失败' })
       })
     return () => controller.abort()
-  }, [saveAllOpen, queue, saveState, limits, logos, checkAttempt, defaultFontId, overwriteMode])
+  }, [saveAllOpen, queue, editState, limits, logos, checkAttempt, defaultFontId, overwriteMode])
 
   // ---- Initial backend data fetch (fonts, logos, recipes) ----
   useEffect(() => {
@@ -479,8 +468,19 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     [queue, selectedUid],
   )
 
-  useEffect(() => {
+  const preview = useStudioPreview(
+    compressionInvalid ? null : selectedItem, queue, baseRecipe, currentOverride, effectiveRecipe,
+    logos, tempWatermarksRef.current, !batchViewOpen && !batchRunning && !saveAllOpen && !saveRecipeOpen,
+  )
+  const { measured, busy: previewBusy, preview: serverPreview } = preview
+  const error = generalError || preview.error
+  const previewStatus = compressionInvalid ? '上限无效' : previewBusy ? '试算中…'
+    : preview.failure ? '试算失败' : '待试算'
+
+  useLayoutEffect(() => {
     setLoadedImage(null)
+    placementRef.current = null
+    hitBoxesRef.current = []
     setDecodeFailed(false)
     setLayerBox(null)
     setCanvasWarning('')
@@ -501,18 +501,14 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
   }, [selectedItem])
 
-  // An older precision render must never cover a newer edit.
   useLayoutEffect(() => {
-    previewRequest.current?.abort()
-    previewRequest.current = null
-    setPreviewError('')
-    setMeasured(null)
-    setPreviewBusy(false)
     setShowOriginal(false)
-    if (serverPreviewRef.current) URL.revokeObjectURL(serverPreviewRef.current.url)
-    serverPreviewRef.current = null
-    setViewingPreview(false)
-  }, [effectiveRecipe, selectedItem, logos, compressionPending])
+  }, [effectiveRecipe, selectedItem])
+
+  useLayoutEffect(() => {
+    dragStateRef.current = null
+    setGuides({})
+  }, [selectedItem, perImageMode])
 
   useEffect(() => {
     if (!notice) return
@@ -525,7 +521,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const showCropFrame = cropEditing && category === 'resize_crop' && crop.enabled && crop.fit === 'cover'
     && !showOriginal && !serverPreview && !batchViewOpen && !!loadedImage && !['original', 'percent'].includes(crop.mode)
   useLayoutEffect(() => {
-    if (!canvasRef.current || !loadedImage || serverPreview || batchViewOpen || showCropFrame) return
+    if (!canvasRef.current || !loadedImage || loadedImage.src !== selectedItem?.url || serverPreview || batchViewOpen || showCropFrame) return
     const result = renderStudioPreviewCanvas({
       canvas: canvasRef.current,
       source: loadedImage,
@@ -563,34 +559,35 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   ])
 
   // ---- State Mutation Helpers (Respecting Per-Image Mode & Undo/Redo) ----
-  const commitEdit = useCallback((updater: (prev: StudioEditState) => StudioEditState) => {
-    // One undo step for a whole slider drag, even if it fires many input events.
-    const combine = sliderDrag.current === 'moving'
+  const commitEdit = useCallback((updater: (prev: StudioEditState) => StudioEditState, typing = false) => {
+    // One undo step per continuous gesture, including intermediate valid numbers.
+    const combine = typing || sliderDrag.current === 'moving'
     if (sliderDrag.current) sliderDrag.current = 'moving'
     setHistory(h => combine ? replaceHistoryPresent(h, updater(h.present)) : pushHistory(h, updater(h.present)))
   }, [])
 
-  const mutateBaseRecipe = useCallback(
-    (updater: (recipe: StudioRecipe) => StudioRecipe) => {
-      commitEdit((prev) => ({
-        ...prev,
-        recipe: updater(prev.recipe),
-      }))
-    },
-    [commitEdit],
-  )
-
   const edit = (prev: StudioEditState, patch: ImageOverride) => editStudio(prev, selectedUid, perImageMode, patch)
+  const changeCompression = (patch: Partial<CompressionConfig>, combine = false) =>
+    commitEdit(prev => edit(prev, { compression: patch }), combine)
+  const editCompressionDraft = (next: CompressionDraft | null, combine = false) => {
+    if (!next) return setDraft(null)
+    const result = resolveCompression(compression, next)
+    setUnit(next.unit)
+    setDraft({ value: next.value, target: result?.target_kb ?? compression.target_kb })
+    if (result && (next.unit === input.unit || compressionInvalid)) {
+      changeCompression({ enabled: true, target_kb: result.target_kb }, combine)
+    }
+  }
   const updateResizeCrop = (resize_crop: Partial<StudioRecipe['resize_crop']>) =>
     commitEdit(prev => edit(prev, { resize_crop }))
   const updateWatermarkLayer = (id: string, patch: Partial<WatermarkLayer>) =>
     effectiveRecipe.watermarks.find(w => w.id === id)?.locked
       ? setError('水印已锁定，请先在图层中解锁。')
       : commitEdit(prev => edit(prev, { watermarks: { [id]: patch } }))
-  const updateTextLayer = (id: string, patch: TextOverride) => {
+  const updateTextLayer = (id: string, patch: TextOverride, combine = false) => {
     if (effectiveRecipe.texts.find(t => t.id === id)?.locked) return
     setHandlesHidden(false)
-    commitEdit(prev => edit(prev, { texts: { [id]: patch } }))
+    commitEdit(prev => edit(prev, { texts: { [id]: patch } }), combine)
   }
 
   const canAdd = (kind: 'texts' | 'watermarks') => {
@@ -911,6 +908,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         const newW = drag.elemW * scale
         const newH = drag.elemH * scale
         patch = {
+          anchor: drag.anchor,
           font_size_pct: fontPct,
           ...inverseAnchorOffset(placement.canvasW, placement.canvasH, newW, newH, drag.anchor,
             cx + vx * (scale - 1) / 2 - newW / 2, cy + vy * (scale - 1) / 2 - newH / 2, angle),
@@ -918,16 +916,18 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       }
       const id = drag.id
       const { font_size_pct, ...common } = patch
-      const changes = drag.kind === 'watermark'
-        ? { watermarks: { [id]: font_size_pct ? { ...common, scale_pct: font_size_pct } : common } }
-        : { texts: { [id]: patch } }
+      const changes: ImageOverride = drag.kind === 'watermark'
+        ? { watermarks: { [id]: { mode: 'single', ...common,
+          ...(font_size_pct && { scale_pct: font_size_pct, scale_base: activeWm?.scale_base }) } } }
+        : { texts: { [id]: { ...patch, ...(font_size_pct && { font_size_base: activeTxt?.font_size_base }) } } }
       setHistory(h => replaceHistoryPresent(h, edit(h.present, changes)))
       return
     }
 
     if (drag.kind === 'crop') {
       const nextOffsets = applyCropDragDelta(placement, drag.startOffsetX, drag.startOffsetY, dx, dy)
-      setHistory(h => replaceHistoryPresent(h, edit(h.present, { resize_crop: nextOffsets })))
+      const resize_crop = { enabled: true, mode: crop.mode, fit: crop.fit, ...nextOffsets }
+      setHistory(h => replaceHistoryPresent(h, edit(h.present, { resize_crop })))
       return
     }
 
@@ -952,7 +952,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         drag.rotation,
       )
       const key = drag.kind === 'watermark' ? 'watermarks' : 'texts'
-      const patch = { [key]: { [drag.id]: nextOffsets } }
+      const patch = { [key]: { [drag.id]: {
+        ...(key === 'watermarks' && { mode: 'single' }), anchor: drag.anchor, ...nextOffsets,
+      } } }
       setHistory(h => replaceHistoryPresent(h, edit(h.present, patch)))
     }
   }
@@ -1068,12 +1070,21 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   // ---- Recipe Library Actions ----
   const applyRecipeRecord = (rec: StudioRecipeRecord) => {
-    const normalized = normalizeRecipe(rec.recipe)
-    if (overrideCount && !window.confirm('套用配方会重置这批图片的单图微调，可以撤销。继续套用吗？')) return
+    const normalized = editorRecipe(normalizeRecipe(rec.recipe))
+    const target = perImageMode ? selectedUid : null
+    if (!target && overrideCount && !window.confirm('套用配方会重置这批图片的单图微调，可以撤销。继续套用吗？')) return
+    if (target) {
+      for (const kind of ['texts', 'watermarks'] as const) {
+        const ids = new Set([...baseRecipe[kind], ...normalized[kind]].map(layer => layer.id))
+        if (ids.size > (kind === 'texts' ? 24 : 16)) {
+          setError('本图与配方的图层总数超过限制，请先精简图层。')
+          return
+        }
+      }
+    }
     setDraft(null)
     setUnit(undefined)
-    commitEdit(() => ({ recipe: normalized, overrides: {}, recipeId: rec.id, recipeVersion: rec.updated_at }))
-    setPerImageMode(false)
+    commitEdit(prev => applyStudioRecipe(prev, target, normalized, rec.id, rec.updated_at))
     const missingLogoWm = normalized.watermarks.find(
       (w) => w.source_type === 'logo' && w.logo_id && !logos.some((l) => l.id === w.logo_id),
     )
@@ -1091,15 +1102,16 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
   }
 
-  const requireConfirmed = () => {
-    if (!compressionPending) return true
+  const requireValidCompression = () => {
+    if (!compressionInvalid) return true
     chooseTool('compression')
-    setNotice('请先确认图片压缩设置。')
+    setCompressionOpen(true)
+    setNotice('请修正图片压缩上限，或按 Esc 恢复已应用的值。')
     return false
   }
 
   const openSaveRecipeModal = (create = false) => {
-    if (!requireConfirmed()) return
+    if (!requireValidCompression()) return
     setError('')
     setNewRecipeOnly(create)
     const current = create ? undefined : activeRecord
@@ -1180,66 +1192,12 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     }
   }
 
-  // ---- Server Precision Preview Verification ----
-  const handleServerPrecisionPreview = async () => {
-    if (!selectedItem || previewRequest.current || !requireConfirmed()) return
-    if (serverPreviewRef.current) {
-      setShowOriginal(false)
-      setError('')
-      setViewingPreview(true)
-      return
-    }
-    const controller = new AbortController()
-    previewRequest.current = controller
-    setPreviewBusy(true)
-    setPreviewError('')
+  const handleServerPrecisionPreview = () => {
+    if (!selectedItem || !requireValidCompression()) return
+    setShowOriginal(false)
     setError('')
-    try {
-      const result = await requestStudioPreview({
-        signal: controller.signal,
-        file: selectedItem.file,
-        recipe: saveState.recipe,
-        override: currentOverride,
-        tempWatermarks: tempWatermarksRef.current,
-      })
-      if (controller.signal.aborted || previewRequest.current !== controller) {
-        URL.revokeObjectURL(result.url)
-        return
-      }
-      serverPreviewRef.current = result
-      setMeasured(result)
-      setViewingPreview(true)
-      setShowOriginal(false)
-    } catch (err) {
-      if (!controller.signal.aborted) setPreviewError(err instanceof Error ? err.message : '服务端精准校验失败')
-    } finally {
-      if (previewRequest.current === controller) {
-        previewRequest.current = null
-        setPreviewBusy(false)
-      }
-    }
+    preview.open()
   }
-
-  const confirmCompression = () => {
-    if (!nextCompression || !compression.enabled || previewRequest.current) return
-    setUnit(input.unit)
-    setDraft(null)
-    setNotice(selectedItem ? '' : '已应用压缩设置，打开图片后可预览。')
-    if (!compressionPending) {
-      void handleServerPrecisionPreview()
-      return
-    }
-    previewAfterConfirm.current = !!selectedItem
-    mutateBaseRecipe(r => ({ ...r, compression: nextCompression }))
-  }
-
-  // The new recipe and the preview invalidation must commit before dispatch.
-  useEffect(() => {
-    if (previewAfterConfirm.current) {
-      previewAfterConfirm.current = false
-      void handleServerPrecisionPreview()
-    }
-  }, [compression])
 
   // ---- Streaming Batch Execution & 3 Export Modes ----
   const exportZip = async (batch: StudioBatchStatus, indices?: number[]) => {
@@ -1260,7 +1218,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   }
 
   const handleStartBatch = async (bindings?: RootBindings) => {
-    if (!queue.length || importLocked || compressionPending) return
+    if (!queue.length || importLocked || compressionInvalid) return
     if (!preflight || preflight.error || !preflight.usable || (preflight.issues.length && !skipIssues)) return
     const excluded = new Set(preflight.issues.map(item => item.uid))
     const selectedQueue = queue.filter(item => !excluded.has(item.uid))
@@ -1313,7 +1271,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         items: selectedQueue.map(q => ({
           file: q.file, override: editState.overrides[q.uid], trackOriginal: !!q.handle && !!originalFormat(q.name),
         })),
-        recipe: saveState.recipe,
+        recipe: baseRecipe,
         tempWatermarks: new Map(tempWatermarksRef.current),
         namePrefix: overwriteMode && !customNames ? '' : namePrefix.trim(),
         namingMode: overwriteMode && !customNames ? 'original' : namingMode,
@@ -1445,7 +1403,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const queueByUid = useMemo(() => new Map(queue.map(q => [q.uid, q])), [queue])
   const linkedSource = (index: number) => queueByUid.get(batchLaunchItemsRef.current.get(index) ?? '')
   const handleRetryFailedItems = async (indices: number[], current: boolean) => {
-    if (!batchStatus || batchRunning || exportBusy || !indices.length || (current && !requireConfirmed())) return
+    if (!batchStatus || batchRunning || exportBusy || !indices.length || (current && !requireValidCompression())) return
     const id = batchStatus.batch_id
     setError('')
     setNotice('')
@@ -1462,7 +1420,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           overrides[index] = editState.overrides[source.uid] ?? {}
           return source
         })
-        const check = await preflightBatch(sources, saveState, limits, tempWatermarksRef.current,
+        const check = await preflightBatch(sources, editState, limits, tempWatermarksRef.current,
           new Set(logos.map(l => l.id)), controller.signal, () => {}, defaultFontId)
         if (check.error) throw new Error(check.error)
         if (check.issues.length) throw new Error(check.issues[0].name + ' · ' + check.issues[0].reason)
@@ -1478,7 +1436,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       }
       // If the response is lost, the server may already have replaced these outputs.
       if (current) for (const index of indices) renderedStates.current.delete(index)
-      await retryStudioItems(id, indices, controller.signal, current ? { recipe: saveState.recipe, overrides } : undefined)
+      await retryStudioItems(id, indices, controller.signal, current ? { recipe: baseRecipe, overrides } : undefined)
       if (current) for (const index of indices) renderedStates.current.set(index, editState)
       const updated = await pollStudioBatchUntilFinished(id, setBatchStatus, controller.signal)
       const selected = new Set(indices)
@@ -1533,31 +1491,35 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
     return queue.filter(item => !excluded.has(item.uid))
   }, [queue, saveAllOpen, skipIssues, preflight])
   const namingRule = useMemo<NamingRule>(() => ({
-    format: compression.output_format,
+    format: baseRecipe.compression.output_format,
     custom: customNames ? { prefix: namePrefix, mode: namingMode, start: sequenceStart,
       total: saveAllOpen ? namingQueue.length : batchStatus?.expected_count ?? 0 } : undefined,
-  }), [compression.output_format, customNames, namePrefix, namingMode, sequenceStart,
+  }), [baseRecipe.compression.output_format, customNames, namePrefix, namingMode, sequenceStart,
     saveAllOpen, namingQueue.length, batchStatus?.expected_count])
+  const targetFor = useCallback((source: StudioQueueImage, index: number) =>
+    targetName(source.file.name, index, {
+      ...namingRule, format: editState.overrides[source.uid]?.compression?.output_format ?? namingRule.format,
+    }), [namingRule, editState.overrides])
   const batchNames = useMemo(() => {
     const names = new Map<number, string>()
     for (const item of batchStatus?.items ?? []) {
       const source = queueByUid.get(batchLaunchItemsRef.current.get(item.index) ?? '')
-      if (source) names.set(item.index, targetName(source.file.name, item.index, namingRule))
+      if (source) names.set(item.index, targetFor(source, item.index))
     }
     return names
-  }, [batchStatus, queueByUid, namingRule])
+  }, [batchStatus, queueByUid, targetFor])
   const overwriteJobs = useMemo(() => exportTargets.flatMap<OriginalJob>(item => {
     const source = queueByUid.get(batchLaunchItemsRef.current.get(item.index) ?? '')
     return source ? [{ source, item, targetName: batchNames.get(item.index)! }] : []
   }), [exportTargets, queueByUid, batchNames])
   const accessTargets = useMemo(() => saveAllOpen
-    ? namingQueue.map((source, i) => ({ source, targetName: targetName(source.file.name, i + 1, namingRule) }))
+    ? namingQueue.map((source, i) => ({ source, targetName: targetFor(source, i + 1) }))
     : overwriteJobs.map(job => ({ source: job.source, targetName: job.targetName! })),
-  [saveAllOpen, namingQueue, namingRule, overwriteJobs])
+  [saveAllOpen, namingQueue, targetFor, overwriteJobs])
   const overwriteProblem = exportTargets.length !== overwriteJobs.length
     ? `未关联原文件 ${exportTargets.length - overwriteJobs.length} 张，请重新导入或下载 ZIP。`
     : overwriteIssue(overwriteJobs.map(job => job.source)) ||
-      (compressionPending || overwriteJobs.some(job => renderedStates.current.get(job.item.index) !== editState)
+      (compressionInvalid || overwriteJobs.some(job => renderedStates.current.get(job.item.index) !== editState)
         ? '编辑设置已改变，请返回画布重新处理，避免覆盖旧成品。'
         : overwriteJobs.some(job => outputFileFormat(job.targetName!) !== job.item.format)
           ? '成品编码与目标不一致，请返回画布重新处理。' : '')
@@ -1627,7 +1589,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   // ---- Derived UI metrics ----
   const enabledFeatureCount = useMemo(() => countEnabledFeatures(effectiveRecipe), [effectiveRecipe])
-  const recipeSummary = useMemo(() => summarizeRecipeFeatures(saveState.recipe), [saveState.recipe])
+  const recipeSummary = useMemo(() => summarizeRecipeFeatures(baseRecipe), [baseRecipe])
   const overrideCount = useMemo(
     () => queue.filter((q) => hasImageOverride(editState.overrides[q.uid])).length,
     [queue, editState.overrides],
@@ -1660,7 +1622,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       }
       setCropEditing(true)
       setShowOriginal(false)
-      setViewingPreview(false)
+      preview.close()
     }
   }
   const closeInspector = () => {
@@ -1682,7 +1644,6 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
   const imageH = serverPreview?.height ?? (showOriginal && loadedImage ? loadedImage.naturalHeight : canvasH)
   const zoom = zoomPct === 'fit' ? Math.min(areaSize.width / imageW, areaSize.height / imageH, 1) : zoomPct / 100
   const canvasStyle = { width: Math.max(1, Math.floor(imageW * zoom)), height: Math.max(1, Math.floor(imageH * zoom)) }
-  const fileTools = category === 'compression' && !selectedCanvasLayer
   const inspecting = activeTxt && selectedCanvasLayer?.kind === 'text' && activeTxt.id === selectedCanvasLayer.id && !batchViewOpen
   const inspectingWm = activeWm && selectedCanvasLayer?.kind === 'watermark' && activeWm.id === selectedCanvasLayer.id && !batchViewOpen
   const openImageWatermark = (id: string | null = null) => {
@@ -1697,13 +1658,13 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
 
   const namingIndex = Math.max(0, namingQueue.findIndex(item => item.uid === selectedUid))
   const sample = namingQueue[namingIndex]
-  const sampleCrop = sample && sample !== selectedItem
-    ? mergeRecipeOverride(baseRecipe, editState.overrides[sample.uid]).resize_crop : crop
+  const { resize_crop: sampleCrop, compression: sampleOutput } = sample && sample !== selectedItem
+    ? mergeRecipeOverride(baseRecipe, editState.overrides[sample.uid]) : effectiveRecipe
   const padded = sampleCrop.enabled && sampleCrop.mode !== 'original' && sampleCrop.fit === 'contain'
     && sampleCrop.background_color === 'transparent'
   const sampleFormat = (sample === selectedItem && measured ? measured.format
-    : compression.output_format === 'original' && sample ? outputFileFormat(sample.name) ?? 'original'
-      : compression.output_format) as StudioRecipe['compression']['output_format']
+    : sampleOutput.output_format === 'original' && sample ? outputFileFormat(sample.name) ?? 'original'
+      : sampleOutput.output_format) as StudioRecipe['compression']['output_format']
   const filenamePreview = overwriteMode ? accessTargets[0]?.targetName : previewStudioFilename(
     sample?.name || '示例.jpg', namingIndex + 1, namingQueue.length, namePrefix, namingMode, sequenceStart,
     sampleFormat, padded,
@@ -1739,8 +1700,21 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
       <FolderOpen size={16} />添加文件夹
     </button>
   </div>
-  const formatControls = <StudioFormat config={saveState.recipe.compression} change={output_format =>
-    mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, output_format, preserve_format: output_format === 'original' } }))} />
+  const varies = (key: keyof CompressionConfig) => queue.some(item =>
+    (editState.overrides[item.uid]?.compression?.[key] ?? baseRecipe.compression[key]) !== compression[key])
+  const mixedEnabled = varies('enabled')
+  const mixedTarget = varies('target_kb') || mixedEnabled
+  const mixedStrategy = varies('strategy')
+  const applied = '已应用到全部 ' + queue.length + ' 张'
+  const scope = !queue.length ? '导入图片后自动应用'
+    : mixedEnabled ? '部分图片关闭了压缩'
+    : !compression.enabled ? '关闭压缩' + applied
+    : mixedTarget && mixedStrategy ? '上限和策略有单图微调'
+    : mixedTarget ? '策略' + applied + '，上限有单图微调'
+    : mixedStrategy ? '上限' + applied + '，策略有单图微调' : applied
+  const changeFormat = (output_format: CompressionConfig['output_format']) =>
+    changeCompression({ output_format, preserve_format: output_format === 'original' })
+  const formatControls = <StudioFormat config={compression} mixed={!perImageMode && varies('output_format')} change={changeFormat} />
   return (
     <div className="studio-shell" role="region" aria-label="模板工坊工作台"
       onPointerDownCapture={e => {
@@ -1781,7 +1755,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         <div className="studio-topbar-center">
           {batchViewOpen && batchStatus ? <strong>成品检查</strong> : <>
             <span className="studio-feature-badge" title={summarizeRecipeFeatures(effectiveRecipe).featureLabels.join(' · ')}>
-              已选功能 {enabledFeatureCount}{compressionPending && ' · 待确认'}
+              已选功能 {enabledFeatureCount}{compressionInvalid && ' · 上限无效'}
             </span>
             <div className="studio-stage-bar-group studio-edit-scope" aria-label="编辑范围">
               <button type="button" className={`studio-toggle-chip ${!perImageMode ? 'is-active' : ''}`}
@@ -1828,7 +1802,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
               className="studio-btn studio-btn-primary"
               disabled={!queue.length || importLocked}
               onClick={() => {
-                if (!requireConfirmed()) return
+                if (!requireValidCompression()) return
                 setError(''); setPreflight(undefined); setExportIntent('zip'); setCustomNames(false); setSaveAllOpen(true)
               }}
             >
@@ -1854,8 +1828,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         <aside key={category} ref={drawer} className="studio-drawer" tabIndex={-1} aria-label="工具参数"
           onScroll={e => { if (!selectedCanvasLayer) drawerScroll.current = e.currentTarget.scrollTop }}
           onFocusCapture={e => { drawerFocus.current = e.target }}>
-          {perImageMode && (category === 'recipes' || category === 'compression') &&
-            <div className="studio-warning-box">配方和输出设置应用到整批图片。</div>}
+          {perImageMode && category === 'recipes' &&
+            <div className="studio-warning-box">套用仅影响当前图，存为配方仍保存批量设置。</div>}
           {category === 'layers' && <StudioLayers recipe={effectiveRecipe} override={currentOverride} local={perImageMode}
             snap={snapping} toggle={() => setSnapping(v => !v)}
             select={(kind, id) => kind === 'texts' ? selectText(id) : selectWatermark(id)}
@@ -1915,7 +1889,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
               editing={showCropFrame} toggle={() => {
                 setCropEditing(!showCropFrame)
                 setShowOriginal(false)
-                setViewingPreview(false)
+                preview.close()
               }} />
           </section>}
           {category === 'watermarks' && (
@@ -1997,10 +1971,10 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
             <div className="studio-file-tools">
               <h3>文件处理</h3>
               <StudioCompression config={compression} open={compressionOpen} toggle={() => setCompressionOpen(v => !v)}
-                draft={input} edit={setDraft} busy={previewBusy} flexible={!crop.enabled || crop.mode === 'original'}
-                confirm={confirmCompression} change={patch => mutateBaseRecipe(r => ({ ...r, compression: { ...r.compression, ...patch } }))} />
+                draft={input} edit={editCompressionDraft} scope={scope} local={perImageMode} mixedTarget={mixedTarget}
+                flexible={!crop.enabled || crop.mode === 'original'} change={changeCompression} />
               {!saveAllOpen && formatControls}
-              <small>保存全部时可选择导出位置及命名规则。</small>
+              <small>切图后自动试算本图体积，点「成品预览」查看本图画质。</small>
             </div>
           )}
         </aside>
@@ -2141,7 +2115,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                   <img className="studio-server-preview-img" src={serverPreview.url} alt="成品预览" />
                 ) : (
                   <canvas
-                    ref={canvasRef}
+                    key={selectedItem.uid} ref={canvasRef}
                     style={{ cursor: showOriginal ? 'default' : 'grab' }}
                     onPointerDown={handleCanvasPointerDown}
                     onPointerMove={handleCanvasPointerMove}
@@ -2153,7 +2127,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                       const target = effectiveRecipe.texts.find(layer => hit?.kind === 'text' && layer.id === hit.id)
                       if (target) {
                         selectText(target.id)
-                        setInlineEdit({ id: target.id, value: target.content })
+                        setInlineEdit({ id: target.id, value: target.content, start: history })
                       }
                     }}
                   />
@@ -2178,11 +2152,11 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                     maxLength={500} defaultValue={inlineEdit.value}
                     style={{ top: layerBox && layerBox.y > canvasH * 0.5 ? '8%' : '68%' }}
                     onFocus={(event) => event.target.select()}
-                    onChange={(event) => updateTextLayer(inlineEdit.id, { content: event.target.value })}
+                    onChange={(event) => updateTextLayer(inlineEdit.id, { content: event.target.value }, history !== inlineEdit.start)}
                     onBlur={() => setInlineEdit(null)}
                     onKeyDown={(event) => {
                       if (event.nativeEvent.isComposing) return
-                      if (event.key === 'Escape') updateTextLayer(inlineEdit.id, { content: inlineEdit.value })
+                      if (event.key === 'Escape') setHistory(inlineEdit.start)
                       if (event.key === 'Escape' || (event.key === 'Enter' && !event.shiftKey)) {
                         event.preventDefault()
                         event.currentTarget.blur()
@@ -2203,9 +2177,9 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
               <span title={selectedItem.name}>{selectedItem.name}</span>
               <span>{serverPreview || loadedImage ? `${imageW} × ${imageH} px` : decodeFailed ? '待成品预览' : '读取中…'}</span>
               <span className="studio-output-size" role="status" aria-label="原图与成品体积"
-                title={`${selectedItem.file.size} 字节 → ${measured ? measured.bytes + ' 字节' : previewBusy ? '处理中…' : '未处理'}`}>
+                title={`${selectedItem.file.size} 字节 → ${measured ? measured.bytes + ' 字节' : previewStatus}`}>
                 {formatBytes(selectedItem.file.size)} <span aria-hidden="true">→</span>{' '}
-                <strong>{measured ? formatBytes(measured.bytes) : previewBusy ? '处理中…' : '未处理'}</strong>
+                <strong>{measured ? formatBytes(measured.bytes) : previewStatus}</strong>
               </span>
               <div className="studio-stage-bar-group">
                 <button type="button" className={`studio-toggle-chip ${showGuides ? 'is-active' : ''}`}
@@ -2216,14 +2190,14 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                 <button type="button" className={`studio-toggle-chip ${showOriginal ? 'is-active' : ''}`}
                   aria-label="对比原图" aria-pressed={showOriginal} disabled={!loadedImage || batchViewOpen}
                   onClick={() => {
-                    setViewingPreview(false)
+                    preview.close()
                     setShowOriginal((v) => !v)
                   }}>
                   <SplitSquareHorizontal size={15} /><span>{showOriginal ? '返回编辑' : '对比原图'}</span>
                 </button>
                 <button type="button" className="studio-toggle-chip" aria-label="成品预览" title="服务端精准渲染"
-                  disabled={!selectedItem || previewBusy || batchViewOpen} onClick={() => void handleServerPrecisionPreview()}>
-                  <ScanLine size={16} /><span>{previewBusy ? '渲染中…' : '成品预览'}</span>
+                  disabled={!selectedItem || batchViewOpen} onClick={() => void handleServerPrecisionPreview()}>
+                  <ScanLine size={16} /><span>成品预览</span>
                 </button>
               </div>
               {showCropFrame ? <strong>拖动取景框，拉动边角缩放</strong> : <div className="studio-stage-bar-group">
@@ -2257,7 +2231,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                 type="button"
                 className="studio-btn studio-btn-ghost"
                 onClick={() => {
-                  setViewingPreview(false)
+                  preview.close()
                 }}
               >
                 返回实时编辑
@@ -2289,7 +2263,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           {error && (
             <div className="studio-error-banner" role="alert">
               <span>{error}</span>
-              <button type="button" className="studio-btn studio-btn-ghost" onClick={() => { setError(''); setPreviewError('') }}>
+              <button type="button" className="studio-btn studio-btn-ghost" onClick={() => { setError(''); preview.close() }}>
                 ×
               </button>
             </div>
@@ -2330,7 +2304,7 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
         <div className="studio-import-controls">
           {importControls}
           <span className="studio-bottom-hint">
-            ← → 切换图片 · {fileTools ? '文件处理应用到整批图片' : perImageMode ? '微调仅对当前图片生效' : '批量编辑应用到全部图片'}
+            ← → 切换图片 · {perImageMode ? '微调仅对当前图片生效' : '批量编辑应用到全部图片'}
             {overrideCount > 0 && ` · 已微调 ${overrideCount} 张`}
           </span>
           <button type="button" className="studio-btn studio-btn-ghost" disabled={importLocked} onClick={clearQueue}>
@@ -2515,8 +2489,15 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
           {saveAllOpen ? <>
             <div className="studio-summary-box">
               <div><strong>{queue.length} 张{overrideCount > 0 && ` · ${overrideCount} 张微调`}</strong>
-                {recipeSummary.sizeLabel} · {recipeSummary.compressionLabel}</div>
+                {overrideCount > 0 && '批量默认 · '}{recipeSummary.sizeLabel} · {recipeSummary.compressionLabel}</div>
+              {queue.some(item => editState.overrides[item.uid]?.compression) && <details>
+                <summary>含单图输出设置，查看逐图上限与格式</summary>
+                <div className="studio-check-list">{namingQueue.map(item => <div key={item.uid}>
+                  {item.name} · {summarizeRecipeFeatures(mergeRecipeOverride(baseRecipe, editState.overrides[item.uid])).compressionLabel}
+                </div>)}</div>
+              </details>}
             </div>
+            <small>{perImageMode ? '修改格式仅影响当前图 · ' + selectedItem?.name : '修改格式应用到全部图片'}</small>
             {formatControls}
             {recipeSummary.pngTargetKbWarning && (
               <div className="studio-warning-box">{recipeSummary.pngTargetKbWarning}</div>
@@ -2532,9 +2513,8 @@ export default function TemplateStudio({ onClose }: TemplateStudioProps) {
                   <strong>可处理 {preflight.usable} 张{preflight.issues.length ? ` · 需调整 ${preflight.issues.length} 张` : ' · 预检通过，体积以实际成品为准'}</strong>
                   {!!preflight.flattenCount && <div className="studio-warning-box">
                     {preflight.flattenCount} 张图片可能包含透明区域。当前 JPG 会填实底，用于叠加的海报模板建议选 PNG。
-                    <button type="button" className="studio-btn" onClick={() => mutateBaseRecipe(r => ({
-                      ...r, compression: { ...r.compression, output_format: 'png' },
-                    }))}>整批切换为 PNG</button>
+                    <button type="button" className="studio-btn" onClick={() => changeFormat('png')}>
+                      {perImageMode ? '本图' : '整批'}切换为 PNG</button>
                   </div>}
                   {!!preflight.solidCount && <div className="studio-warning-box">
                     {preflight.solidCount} 张图片可能有透明区域，当前“加背景”会填上实色。要保留透明，请在裁剪中选择“透明背景”并导出 PNG。

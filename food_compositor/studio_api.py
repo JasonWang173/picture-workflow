@@ -173,6 +173,14 @@ def _result_thumbnail(data: bytes, dest: Path) -> bool:
         return False
 
 
+def _item_target_kb(recipe: dict[str, Any], override: dict[str, Any] | None) -> int | None:
+    """Use the same validated sparse output patch as the renderer, including retries."""
+    compression = (override or {}).get("compression")
+    if compression:
+        return target_kb({"compression": {**recipe.get("compression", {}), **compression}})
+    return target_kb(recipe)
+
+
 def _render_studio_item_worker(
     source_path: str,
     output_dir: str,
@@ -206,7 +214,7 @@ def _render_studio_item_worker(
         try:
             tmp.write_bytes(data)
             written = tmp.stat().st_size
-            check_output_size(written, target_kb(recipe), len(data))
+            check_output_size(written, _item_target_kb(recipe, override), len(data))
             tmp.replace(dest)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -338,7 +346,7 @@ class StudioJobs:
                         continue
                     if item.get("target_kb") is None and "recipe" in state:
                         current = state.get("retry_recipes", {}).get(item.get("retry_key"), state["recipe"])
-                        item["target_kb"] = target_kb(current)
+                        item["target_kb"] = _item_target_kb(current, item.get("override"))
                     if item.get("output_bytes") is not None:
                         try:
                             check_output_size(item["output_bytes"], item.get("target_kb"))
@@ -648,7 +656,7 @@ class StudioJobs:
                         item["status"] = "processing"
                         item["error"] = None
                         current = state.get("retry_recipes", {}).get(item.get("retry_key"), state["recipe"])
-                        item["target_kb"] = target_kb(current)
+                        item["target_kb"] = _item_target_kb(current, item.get("override"))
                         claimed.append((int(key), dict(item), current, logo_snaps, uploaded_assets))
                 if claimed:
                     if state["upload_complete"] and state["status"] != "processing":
@@ -1248,7 +1256,7 @@ class StudioJobs:
                             estimated_bytes=est_bytes,
                         ).result()
                     )
-                    check_output_size(len(data), target_kb(parsed_recipe), meta.get("bytes"))
+                    check_output_size(len(data), _item_target_kb(parsed_recipe, parsed_override), meta.get("bytes"))
                 except StudioMemoryBudgetError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from None
                 except ValueError as exc:

@@ -1,25 +1,27 @@
 import { ChevronDown, RotateCcw } from 'lucide-react'
+import { useRef } from 'react'
 import { compressionDraft, createDefaultRecipe, parseCompressionTarget,
   type CompressionConfig, type CompressionDraft, type OutputFormat, type SizeUnit } from './studioRecipe'
 
-export function StudioCompression({ config, change, draft, edit, confirm, busy, flexible, open, toggle }: {
+export function StudioCompression({ config, change, draft, edit, scope, local, mixedTarget, flexible, open, toggle }: {
   config: CompressionConfig
   change: (patch: Partial<CompressionConfig>) => void
   draft: CompressionDraft
-  edit: (draft: CompressionDraft | null) => void
-  confirm: () => void
-  busy: boolean
+  edit: (draft: CompressionDraft | null, combine?: boolean) => void
+  scope: string
+  local: boolean
+  mixedTarget: boolean
   flexible: boolean
   open: boolean
   toggle: () => void
 }) {
   const { value, unit, strategy } = draft
   const kb = parseCompressionTarget(value, unit)
-  const pending = kb !== config.target_kb || strategy !== config.strategy
+  const typing = useRef(false)
   const option = (mode: CompressionDraft['strategy'], label: string, detail: string) =>
     <label className="studio-compression-option">
       <input type="radio" name="compression-strategy" aria-label={label} checked={strategy === mode}
-        disabled={!config.enabled} onChange={() => edit({ ...draft, strategy: mode })} />
+        disabled={!config.enabled} onClick={() => change({ enabled: true, strategy: mode })} readOnly />
       <span>{label}<small>{detail}</small></span>
     </label>
   return <section className="studio-compression-card" aria-label="图片压缩">
@@ -31,7 +33,12 @@ export function StudioCompression({ config, change, draft, edit, confirm, busy, 
       </label>
       <div className="studio-section-head-right">
         <button className="studio-icon" type="button" title="重置压缩选项" disabled={!config.enabled}
-          onClick={() => { edit(compressionDraft(createDefaultRecipe().compression)); if (!open) toggle() }}>
+          onClick={() => {
+            const { target_kb, strategy } = createDefaultRecipe().compression
+            edit(null)
+            change({ enabled: true, target_kb, strategy })
+            if (!open) toggle()
+          }}>
           <RotateCcw size={15} />
         </button>
         <button type="button" className="studio-icon" aria-expanded={open} aria-label={open ? '收起图片压缩' : '展开图片压缩'}
@@ -41,13 +48,19 @@ export function StudioCompression({ config, change, draft, edit, confirm, busy, 
     {open && <div className="studio-compression-options">
       {option('clarity', '清晰度优先', '尽量保留文字和画面细节')}
       <div className="studio-limit-row">
-        <label htmlFor="studio-compression-limit">每张均小于</label>
+        <label htmlFor="studio-compression-limit">{local ? '本图小于' : '每张均小于'}</label>
         <input id="studio-compression-limit" className="studio-input" inputMode={unit === 'KB' ? 'numeric' : 'decimal'}
           disabled={!config.enabled} value={value} aria-invalid={kb === null} aria-describedby="studio-compression-help"
-          onFocus={e => e.target.select()} onChange={e => edit({ ...draft, value: e.target.value })}
+          onFocus={e => { typing.current = false; e.target.select() }}
+          onBlur={() => { typing.current = false }}
+          onChange={e => {
+            const raw = e.target.value
+            edit({ ...draft, value: raw }, typing.current)
+            if (parseCompressionTarget(raw, unit) !== null) typing.current = e.target === document.activeElement
+          }}
           onKeyDown={e => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) confirm()
-            if (e.key === 'Escape') edit(null)
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && kb !== null) e.currentTarget.blur()
+            if (e.key === 'Escape') { typing.current = false; edit(null) }
           }} />
         <select className="studio-select" aria-label="大小单位" disabled={!config.enabled} value={unit}
           onChange={e => {
@@ -63,14 +76,15 @@ export function StudioCompression({ config, change, draft, edit, confirm, busy, 
           : flexible ? '10 KB 至 20 MB · 必要时等比缩小' : '10 KB 至 20 MB · 保持设定尺寸'}
       </small>
       {option('compact', '缩小优先', '在相同上限内进一步减小体积')}
-      <button type="button" className="studio-btn" disabled={!config.enabled || kb === null || busy}
-        onClick={confirm}>{busy ? '处理中…' : '确认'}</button>
+      {!local && mixedTarget && config.enabled && kb !== null && <button type="button" className="studio-btn"
+        onClick={() => change({ enabled: true, target_kb: kb })}>统一为本图上限</button>}
     </div>}
-    {!open && config.enabled && pending && <small>更改待确认</small>}
+    <small role="status">{kb === null && config.enabled ? '上限无效，未应用' : local ? '仅当前图' : scope}</small>
   </section>
 }
 
-export function StudioFormat({ config, change }: {
+export function StudioFormat({ config, change, mixed }: {
+  mixed: boolean
   config: CompressionConfig
   change: (format: OutputFormat) => void
 }) {
@@ -84,6 +98,8 @@ export function StudioFormat({ config, change }: {
           <option value="png">PNG</option><option value="webp">WebP</option>
         </select>
       </label>
+      {mixed && <button type="button" className="studio-btn"
+        onClick={() => change(config.output_format)}>统一为本图格式</button>}
       {config.output_format === 'jpeg' && <small>JPG 会填实透明区域。</small>}
       {config.output_format === 'png' && config.enabled && <small>先无损优化，必要时减少颜色，保留透明度。</small>}
       {config.output_format === 'original' && <small>

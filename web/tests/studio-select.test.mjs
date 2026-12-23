@@ -56,7 +56,7 @@ test('Studio option rows override the workbench palette, including in a modal di
 
 // Exercise the real React editor and workbench CSS in a fixed viewport. Only the
 // picker handles and HTTP responses are simulated. No native permissions are used.
-async function exerciseStudio({ createElement, createRoot, flushSync, TemplateStudio }) {
+function browserControls(flushSync) {
   const $ = selector => document.querySelector(selector)
   const all = selector => [...document.querySelectorAll(selector)]
   const wait = () => new Promise(resolve => setTimeout(resolve, 30))
@@ -89,6 +89,10 @@ async function exerciseStudio({ createElement, createRoot, flushSync, TemplateSt
     const poller = setInterval(probe, 25)
     const timer = setTimeout(() => finish(predicate()), timeoutMs)
   })
+  return { $, all, wait, click, button, check, rect, until }
+}
+
+async function exerciseStudio({ createElement, createRoot, flushSync, TemplateStudio, $, all, wait, click, button, check, rect, until }) {
   const canvas = document.createElement('canvas')
   canvas.width = 128
   canvas.height = 96
@@ -251,7 +255,296 @@ async function exerciseStudio({ createElement, createRoot, flushSync, TemplateSt
 
 test('Studio uses one settings panel, preserves IME focus and previews safe exports on wide, medium and narrow screens', {
   skip: !chrome && 'Set CHROME_BIN to run the browser editor test',
-}, async t => {
+}, t => runStudioBrowser(t, exerciseStudio, [1440, 900, 390]))
+
+test('Four distinct images share batch edits, automatically refresh previews and submit matching settings', {
+  skip: !chrome && 'Set CHROME_BIN to run the browser editor test',
+}, t => runStudioBrowser(t, exerciseBatch, [1440]))
+
+async function exerciseBatch({ createElement, createRoot, flushSync, TemplateStudio, $, all, wait, click, button, check, until }) {
+  const nav = name => click(button(name, '.studio-rail-btn'))
+  const choose = i => click(all('.studio-thumb')[i])
+  const field = label => $('[aria-label="' + label + '"]')
+  const set = (el, value) => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value)
+    flushSync(() => el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true })))
+  }
+  const limit = () => $('#studio-compression-limit')
+  const size = () => $('.studio-output-size').title
+  const local = () => click(button('仅当前图'))
+  const batch = () => click(button('批量编辑'))
+  const save = () => click($('.studio-topbar-right .studio-btn-primary'))
+  const badges = () => all('.studio-thumb').map(el => el.querySelector('i') ? '1' : '0').join('')
+  const inputs = []
+  for (const i of [0, 1, 2, 3]) {
+    const canvas = document.createElement('canvas')
+    canvas.width = 400 + i * 45
+    canvas.height = 310 + i * 20
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = ['red', 'green', 'blue', 'orange'][i]
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    const blob = await new Promise(resolve => canvas.toBlob(resolve))
+    inputs.push(new File([blob], i + '.png', { type: 'image/png', lastModified: i }))
+  }
+  window.showOpenFilePicker = async () => inputs.map(file => ({
+    name: file.name, kind: 'file', getFile: async () => file, queryPermission: async () => 'granted',
+    isSameEntry(other) { return this === other },
+  }))
+  const team = { id: 'team', name: 'Team', updated_at: 'v2', recipe: {
+    compression: { target_kb: 250, output_format: 'png' }, texts: [{ id: 'team-title', content: 'Team' }],
+  } }
+  const logo = { id: 'brand', name: 'Brand', file_url: URL.createObjectURL(inputs[0]) }
+  let release, created
+  const previews = [], preflight = [], uploaded = []
+  window.fetch = async (path, opts = {}) => {
+    if (path.endsWith('/limits')) return Response.json({ formats: ['PNG'], max_files: 10, max_file_bytes: 1e6,
+      max_pixels: 3e7, max_batch_bytes: 1e7 })
+    if (path.endsWith('/preview')) {
+      const body = opts.body
+      const file = body.get('image')
+      const recipe = JSON.parse(body.get('recipe'))
+      const override = JSON.parse(body.get('override'))
+      const config = { ...recipe.compression, ...override?.compression }
+      const bytes = (config.target_kb * 100) + Number(file.name[0])
+      previews.push({ name: file.name, recipe, override, signal: opts.signal, bytes })
+      // Hold one old request even after abort, so controller identity must guard the UI.
+      if (config.target_kb === 170) await new Promise(resolve => { release = resolve })
+      const meta = { bytes, original_bytes: file.size, width: 800, height: 800,
+        format: config.output_format === 'original' ? 'png' : config.output_format,
+        target_kb: config.enabled ? config.target_kb : null }
+      return new Response(new Uint8Array(bytes), { headers: { 'X-Studio-Metadata': encodeURIComponent(JSON.stringify(meta)) } })
+    }
+    if (path.endsWith('/preflight')) {
+      const { compression } = JSON.parse(opts.body)
+      preflight.push(compression)
+      return Response.json({ compression, missing: {}, unavailable: [], target_bytes: compression.enabled ? compression.target_kb * 1000 : null })
+    }
+    if (path.includes('/batches')) {
+      if (path.endsWith('/batches')) created = JSON.parse(opts.body)
+      if (opts.method === 'PUT') uploaded[Number(path.split('/').pop()) - 1] = {
+        name: opts.body.get('file').name, override: JSON.parse(opts.body.get('override')),
+      }
+      const done = path.endsWith('/start')
+      const items = inputs.map((f, i) => ({ index: i + 1, original_name: f.name, original_bytes: f.size,
+        status: 'done', output_name: i + '.jpg', format: 'jpeg', output_bytes: 15000 + i, width: 800, height: 800 }))
+      return Response.json({ batch_id: '1234567890abcdef', expected_count: 4, total: 4, failed: 0, cancelled: 0,
+        status: done ? 'done' : 'uploading', uploaded: done ? 4 : 0, succeeded: done ? 4 : 0, items: done ? items : [] })
+    }
+    return Response.json({ logos: [logo], fonts: [], default_font_id: '', recipes: [team] })
+  }
+  const root = createRoot($('#root'))
+  flushSync(() => root.render(createElement(TemplateStudio, { onClose() {} })))
+  await wait()
+  click(button('添加图片'))
+  await until(() => all('.studio-thumb').length === 4)
+  check(limit().value === '300' && !button('确认'), 'default or manual confirmation')
+  local()
+  choose(1)
+  nav('配方')
+  click(button('一键套用'))
+  nav('文件')
+  check(limit().value === '250' && badges() === '0100', 'local recipe')
+  choose(0)
+  check(limit().value === '300', 'local recipe leaked')
+  batch()
+  nav('配方')
+  window.confirm = () => true
+  click(button('一键套用'))
+  check(badges() === '0000', 'team reset')
+  click(button('撤销'))
+  check(badges() === '0100', 'undo team recipe')
+  click(button('重做'))
+  nav('文件')
+  for (let i = 0; i < 4; i++) {
+    choose(i)
+    check(limit().value === '250' && $('.studio-format').value === 'png', 'team output ' + i)
+  }
+  local()
+  choose(1)
+  set(limit(), '180')
+  click(field('缩小优先'))
+  set($('.studio-format'), 'jpeg')
+  check($('.studio-compression-card [role=status]').textContent.includes('仅当前图'), 'local scope')
+  await until(() => size().endsWith('→ 18001 字节'))
+  check(previews.at(-1).override.compression.target_kb === 180, 'local preview ignored cap')
+  choose(2)
+  click(field('开启图片压缩'))
+  check(limit().disabled && badges() === '0110', 'local off')
+  choose(0)
+  batch()
+  check(limit().value === '250' && !limit().disabled && field('清晰度优先').checked && badges() === '0110', 'scope erased edits')
+  save()
+  await until(() => $('.studio-check strong'))
+  check(preflight.length === 3 && preflight.some(c => !c.enabled) && preflight.some(c => c.target_kb === 180 &&
+    c.output_format === 'jpeg' && c.strategy === 'compact'), 'mixed preflight')
+  click(button('覆盖原图'))
+  await until(() => $('.studio-export-modal').textContent.includes('1.png → 1.jpg'))
+  check($('.studio-export-modal').textContent.includes('0.png → 0.png'), 'mixed original names')
+  click(button('取消', '.studio-export-modal button'))
+  click(field('清晰度优先'))
+  click(button('统一为本图格式'))
+  click(button('统一为本图上限'))
+  check(badges() === '0000', 'same value reapply left stale badges')
+  set(limit(), '9')
+  save()
+  check(!$('.studio-export-modal') && limit().getAttribute('aria-invalid') === 'true', 'invalid cap must block saving')
+  flushSync(() => limit().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  check(limit().value === '250', 'restore valid cap')
+  limit().focus()
+  set(limit(), '1')
+  set(limit(), '15')
+  set(limit(), '150')
+  click(button('撤销'))
+  check(limit().value === '250', 'one undo for whole input')
+  click(button('重做'))
+  check(limit().value === '150', 'redo cap')
+  set(limit(), '170')
+  await until(() => release)
+  const old = previews.at(-1)
+  choose(1)
+  choose(3)
+  choose(2)
+  set(limit(), '150')
+  await until(() => size().endsWith('→ 15002 字节'))
+  check(old.signal.aborted && previews.at(-2) === old, 'switches failed to debounce/abort')
+  release()
+  await wait()
+  check(size().endsWith('→ 15002 字节') && !$('.studio-server-preview-img'), 'late preview overwrote the active file')
+  set(field('大小单位'), 'MB')
+  check(limit().value === '0.15', 'decimal units')
+  set(field('大小单位'), 'KB')
+  click(field('开启图片压缩'))
+  choose(3)
+  check(limit().disabled, 'batch off')
+  click(field('开启图片压缩'))
+  set($('.studio-format'), 'original')
+  choose(0)
+  check($('.studio-format').value === 'original', 'original format')
+  nav('裁剪')
+  click(all('.studio-preset-btn')[3])
+  nav('水印')
+  click($('.studio-logo-tile'))
+  click(field('左上'))
+  nav('文字')
+  click(button('编辑当前文字'))
+  set(field('文字内容'), 'Before')
+  click(field('居中'))
+  local()
+  choose(1)
+  set(field('文字内容'), 'Local')
+  click($('[title="右对齐"]'))
+  nav('裁剪')
+  click(all('.studio-preset-btn')[2])
+  click($('[title="水平翻转"]'))
+  nav('水印')
+  click(button('编辑当前水印'))
+  set(field('不透明度'), '42')
+  click(button('全屏水印'))
+  nav('图层')
+  click(field('上移水印 1'))
+  click(field('隐藏Local'))
+  click(field('锁定Local'))
+  choose(0)
+  batch()
+  click(field('锁定Before'))
+  click(field('解锁Before'))
+  click(field('隐藏Before'))
+  click(field('显示Before'))
+  click(field('上移水印 1'))
+  nav('裁剪')
+  click(all('.studio-preset-btn')[3])
+  set(field('放大'), '120')
+  await until(() => button('完成裁剪'))
+  click(button('完成裁剪'))
+  await until(() => $('.studio-canvas-frame canvas')?.width === 800)
+  // Dispatch a real pointer sequence, simulating only native pointer capture.
+  const canvas = $('.studio-canvas-frame canvas')
+  canvas.setPointerCapture = () => {}
+  const box = canvas.getBoundingClientRect()
+  for (const [event, x] of [['pointerdown', .1], ['pointermove', .14], ['pointerup', .14]]) {
+    flushSync(() => canvas.dispatchEvent(new PointerEvent(event, { isPrimary: true, pointerId: 7,
+      clientX: box.left + x * box.width, clientY: box.top + box.height * .8, bubbles: true })))
+  }
+  flushSync(() => canvas.dispatchEvent(new MouseEvent('dblclick', { bubbles: true,
+    clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 })))
+  const inline = field('画布文字编辑')
+  set(inline, 'Cancel me')
+  flushSync(() => inline.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  check(field('文字内容').value === 'Before', 'cancel shared text')
+  choose(1)
+  check(field('文字内容').value === 'Local', 'cancel must restore local text')
+  choose(0)
+  nav('水印')
+  click(button('编辑当前水印'))
+  click(button('单个水印'))
+  set(field('大小'), '20')
+  set(field('不透明度'), '85')
+  nav('文字')
+  click(button('编辑当前文字'))
+  set(field('文字内容'), 'Final')
+  click($('[title="左对齐"]'))
+  click(field('亮黄黑边'))
+  set(field('旋转'), '15')
+  set(field('超宽处理'), 'shrink')
+  click(button('背景', '[role=tab]'))
+  click($('[role=tabpanel] input[type=checkbox]'))
+  click(button('投影', '[role=tab]'))
+  click($('[role=tabpanel] input[type=checkbox]'))
+  click($('[title="复制文字"]'))
+  nav('图层')
+  click(field('删除Final'))
+  check(all('.studio-stack-row').length === 2, 'batch duplicate/delete')
+  nav('文件')
+  set($('.studio-format'), 'jpeg')
+  click(field('缩小优先'))
+  set(limit(), '151')
+  set(limit(), '150')
+  check(badges() === '0100' && $('.studio-compression-card').textContent.includes('已应用到全部 4 张'), 'scope or badges')
+  const last = []
+  for (let i = 0; i < 4; i++) {
+    choose(i)
+    check(limit().value === '150' && field('缩小优先').checked && $('.studio-format').value === 'jpeg', 'file controls ' + i)
+    await until(() => size().endsWith('→ ' + (15000 + i) + ' 字节'))
+    const row = previews.at(-1)
+    last.push(row)
+    const { resize_crop: crop, texts, watermarks, compression } = row.recipe
+    const [txt] = texts, [wm] = watermarks
+    check(row.name === inputs[i].name && compression.strategy === 'compact' && compression.target_kb === 150 &&
+      compression.output_format === 'jpeg' && crop.preset === '800x800' && crop.zoom_pct === 120 &&
+      crop.offset_x_pct < 0, 'preview settings ' + i)
+    check(texts.length === 1 && txt.content === 'Final' && txt.align === 'left' && txt.rotation === 15 &&
+      txt.overflow_mode === 'shrink' && txt.enabled && !txt.locked && txt.stroke_enabled && txt.bg_enabled &&
+      txt.shadow_enabled, 'text settings ' + i)
+    check(watermarks.length === 1 && wm.z_index > txt.z_index && wm.anchor === 'top_left' && wm.mode === 'single' &&
+      wm.opacity === .85 && wm.scale_pct === 20 && wm.logo_id === 'brand', 'logo and stacking ' + i)
+    check(JSON.stringify(row.override) === JSON.stringify(i === 1 ? { resize_crop: { flip_horizontal: true } } : null),
+      'unrelated override ' + i + ' ' + JSON.stringify(row.override))
+  }
+  const count = previews.length
+  choose(1)
+  click(field('成品预览'))
+  await until(() => $('.studio-server-preview-img'))
+  check(previews.length === count && size().endsWith('→ 15001 字节'), 'cached precision preview')
+  click(button('返回实时编辑'))
+  preflight.length = 0
+  save()
+  await until(() => $('.studio-check strong'))
+  click($('.studio-review-first input'))
+  click(button('纯序号'))
+  set(field('名称前缀'), 'Batch')
+  set(field('起始序号'), '12')
+  click($('.studio-export-modal .studio-modal-actions button'))
+  await until(() => $('.studio-batch-head')?.textContent.includes('成功 4 张'))
+  check(preflight.length === 1 && JSON.stringify(preflight[0]) === JSON.stringify(created.recipe.compression), 'preflight mismatch')
+  check(created.expected_count === 4 && created.name_prefix === 'Batch' && created.sequence_start === 12 &&
+    created.naming_mode === 'sequence', 'batch naming')
+  last.forEach((row, i) => check(JSON.stringify(row.recipe) === JSON.stringify(created.recipe) &&
+    JSON.stringify(row.override) === JSON.stringify(uploaded[i].override) && row.name === uploaded[i].name, 'batch differs ' + i))
+  root.unmount()
+  URL.revokeObjectURL(logo.file_url)
+}
+
+async function runStudioBrowser(t, exercise, widths) {
   const entry = fileURLToPath(new URL('../src/studio-browser-test.ts', import.meta.url))
   const result = await build({
     input: entry, platform: 'browser', write: false, output: { format: 'iife' },
@@ -267,8 +560,8 @@ test('Studio uses one settings panel, preserves IME focus and previews safe expo
           import { flushSync } from 'react-dom'
           import TemplateStudio from './TemplateStudio'
           function finish(status) { parent.postMessage({ width: innerWidth, status }, '*') }
-          (${exerciseStudio})({ createElement, createRoot, flushSync, TemplateStudio })
-            .then(() => finish('pass'), err => finish(String(err)))`
+          (${exercise})({ createElement, createRoot, flushSync, TemplateStudio, ...(${browserControls})(flushSync) })
+            .then(() => finish('pass'), err => finish(err.stack || String(err)))`
       },
     }],
   })
@@ -283,7 +576,7 @@ test('Studio uses one settings panel, preserves IME focus and previews safe expo
   const editorHtml = `<!doctype html><meta charset="utf-8">${styles}<body><div id="root"></div>
     <script>window.onerror = status => parent.postMessage({ width: innerWidth, status }, '*')</script><script src="/editor.js"></script>`
   const runnerHtml = `<!doctype html><meta charset="utf-8"><body><script>
-    const widths = [1440, 900, 390]
+    const widths = ${JSON.stringify(widths)}
     const report = status => fetch('/done', { method: 'POST', body: status }).catch(() => {})
     const run = () => {
       const frame = document.createElement('iframe')
@@ -343,5 +636,7 @@ test('Studio uses one settings panel, preserves IME focus and previews safe expo
     new Promise((_, reject) => child.once('exit', code => reject(Error('Chrome exited early: ' + code)))),
     new Promise((_, reject) => setTimeout(() => reject(Error('Browser editor test timed out after 30s')), 30000).unref()),
   ])
-  assert.equal(outcome, 'pass', outcome)
-})
+  const line = outcome.match(/at exercise\w+ .*editor\.js:(\d+):/)
+  const failedStep = line ? editorCode.split('\n')[Number(line[1]) - 1]?.trim() : ''
+  assert.equal(outcome, 'pass', [outcome, failedStep].filter(Boolean).join('\n'))
+}

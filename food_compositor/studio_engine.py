@@ -542,13 +542,22 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
 
 
 def validate_override(raw: Any) -> dict[str, Any]:
-    """Validate a per-image override dict (crop/transform & layer-level tweaks)."""
+    """Validate sparse per-image output, transform and layer settings."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
         raise ValueError("单图覆盖参数必须是 JSON 对象")
 
     result: dict[str, Any] = {}
+
+    comp = raw.get("compression")
+    if comp is not None:
+        normalized = validate_recipe({"compression": comp})["compression"]
+        fields = {k: normalized[k] for k in comp if k in normalized}
+        if "target_mb" in comp:
+            fields["target_kb"] = normalized["target_kb"]
+        if fields:
+            result["compression"] = fields
 
     rc = raw.get("resize_crop")
     if rc is not None:
@@ -588,6 +597,8 @@ def merge_recipe_override(recipe: dict[str, Any], override: dict[str, Any] | Non
     if not override:
         return merged
     clean_override = validate_override(override)
+    if "compression" in clean_override:
+        merged["compression"].update(clean_override["compression"])
     if "resize_crop" in clean_override:
         merged["resize_crop"].update(clean_override["resize_crop"])
     for kind in ("watermarks", "texts"):
