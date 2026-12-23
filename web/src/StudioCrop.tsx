@@ -19,6 +19,11 @@ export function CropPanel({ rc, srcW, srcH, update, editing, toggle }: Source & 
   const active = rc.enabled && rc.mode !== 'original'
   const mode = active ? rc.mode : 'preset'
   const apply = (patch: Patch) => update({ enabled: true, mode, ...patch })
+  const preset = (p: typeof PRESET_OPTIONS[number]) => <button type="button" key={p.value}
+    className={'studio-preset-btn ' + (active && rc.preset === p.value ? 'is-active' : '')}
+    onClick={() => apply({ preset: p.value, width: p.width, height: p.height, ...centered })}>
+    {p.label}<small>{p.tag}</small>
+  </button>
   function custom(side: 'width' | 'height', value: number) {
     const next: Patch = { [side]: value }
     if (lock) {
@@ -54,13 +59,15 @@ export function CropPanel({ rc, srcW, srcH, update, editing, toggle }: Source & 
           apply({ mode: id, ...centered })
         }}>{label}</button>)}
     </div>
-    {mode === 'preset' && <div className="studio-preset-grid">
-      {PRESET_OPTIONS.map(p => <button type="button" key={p.value}
-        className={'studio-preset-btn ' + (active && rc.preset === p.value ? 'is-active' : '')}
-        onClick={() => apply({ preset: p.value, width: p.width, height: p.height, ...centered })}>
-        {p.label}<small>{p.tag}</small>
-      </button>)}
-    </div>}
+    {mode === 'preset' && <>
+      <div className="studio-preset-grid">
+        {PRESET_OPTIONS.slice(0, 4).map(p => preset(p))}
+      </div>
+      <details className="studio-crop-fine" open={PRESET_OPTIONS.slice(4).some(p => active && p.value === rc.preset) || undefined}>
+        <summary>更多尺寸</summary>
+        <div className="studio-preset-grid">{PRESET_OPTIONS.slice(4).map(p => preset(p))}</div>
+      </details>
+    </>}
     {mode === 'ratio' && <div className="studio-ratio-grid">
       {CROP_RATIOS.map(ratio => {
         const [a, b] = ratio.split(':').map(Number)
@@ -96,7 +103,7 @@ export function CropPanel({ rc, srcW, srcH, update, editing, toggle }: Source & 
           <Slider label="放大" min={100} max={400} unit="%" value={rc.zoom_pct} change={zoom_pct => apply({ zoom_pct })} />
           <div className="studio-field-row">
             <button type="button" className="studio-btn studio-btn-ghost" onClick={() => apply(centered)}>重置取景</button>
-            <button type="button" className="studio-btn studio-btn-primary" disabled={!srcW} onClick={toggle}>
+            <button type="button" className="studio-btn studio-finish-crop" disabled={!srcW} onClick={toggle}>
               {editing ? '完成裁剪' : '调整裁剪框'}
             </button>
           </div>

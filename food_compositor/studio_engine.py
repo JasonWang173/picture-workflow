@@ -1447,7 +1447,11 @@ def _encode_output(
     kb = target_kb(recipe)
     fmt = comp["output_format"]
     if fmt == "original":
-        if kb and source_format == "WEBP" and not padded:
+        # A strict original request locks the encoder even when padding adds
+        # transparency or no size limit is active. Legacy recipes keep auto mode.
+        if comp["preserve_format"] and source_format.lower() in EXTENSIONS:
+            fmt = source_format.lower()
+        elif kb and source_format == "WEBP" and not padded:
             fmt = "webp"
         elif padded or alpha or source_had_alpha or source_format == "PNG":
             fmt = "png"

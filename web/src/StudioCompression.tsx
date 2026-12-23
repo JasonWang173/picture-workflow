@@ -63,7 +63,7 @@ export function StudioCompression({ config, change, draft, edit, confirm, busy, 
           : flexible ? '10 KB 至 20 MB · 必要时等比缩小' : '10 KB 至 20 MB · 保持设定尺寸'}
       </small>
       {option('compact', '缩小优先', '在相同上限内进一步减小体积')}
-      <button type="button" className="studio-btn studio-btn-primary" disabled={!config.enabled || kb === null || busy}
+      <button type="button" className="studio-btn" disabled={!config.enabled || kb === null || busy}
         onClick={confirm}>{busy ? '处理中…' : '确认'}</button>
     </div>}
     {!open && config.enabled && pending && <small>更改待确认</small>}
@@ -75,20 +75,20 @@ export function StudioFormat({ config, change }: {
   change: (format: OutputFormat) => void
 }) {
   return <details className="studio-file-section">
-    <summary>格式转换<ChevronDown size={16} /></summary>
+    <summary>输出格式 · {{ original: '保持原格式', jpeg: 'JPG', png: 'PNG', webp: 'WebP' }[config.output_format]}<ChevronDown size={16} /></summary>
     <div className="studio-field">
       <label className="studio-field-row">输出格式
         <select className="studio-select studio-format" value={config.output_format}
           onChange={e => change(e.target.value as OutputFormat)}>
-          <option value="original">原图格式</option><option value="jpeg">JPG</option>
+          <option value="original">保持原格式</option><option value="jpeg">JPG</option>
           <option value="png">PNG</option><option value="webp">WebP</option>
         </select>
       </label>
       {config.output_format === 'jpeg' && <small>JPG 会填实透明区域。</small>}
       {config.output_format === 'png' && config.enabled && <small>先无损优化，必要时减少颜色，保留透明度。</small>}
-      {config.output_format === 'original' && <small>{config.enabled
-        ? '保留透明背景，不透明 PNG 可能转为 JPG。扩展名以成品为准。'
-        : 'PNG 和透明图片导出为 PNG，其余为 JPG。'}</small>}
+      {config.output_format === 'original' && <small>
+        JPG、PNG 和 WebP 保持原编码，JPG 透明补边会填实。其他来源仅可另存为 JPG 或 PNG。
+      </small>}
     </div>
   </details>
 }

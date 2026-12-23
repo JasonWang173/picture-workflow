@@ -1,7 +1,6 @@
 import { useRef, useState } from 'react'
 import {
-  AlignCenter, AlignLeft, AlignRight, Bold, ChevronRight, Copy, Eye, EyeOff, Plus,
-  RotateCcw, Trash2, Type, X,
+  AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, ChevronRight, Copy, RotateCcw, Trash2,
 } from 'lucide-react'
 import { ANCHOR_GRID, clamp, type TextLayer, type TextOverride } from './studioRecipe'
 import { STROKE_STEPS_PER_EM, textStrokeRadius, type StudioFontInfo } from './studioCanvas'
@@ -59,62 +58,6 @@ const looks = [
   { name: '亮黄黑边', color: '#FFCD38', stroke: '#171719' },
   { name: '红字白边', color: '#E73749', stroke: '#FFFFFF' },
 ]
-
-export function TextTools({ layers, active, select, add, update, remove, changes }: {
-  changes?: Record<string, TextOverride>
-  layers: TextLayer[]
-  active: TextLayer | null
-  select: (id: string) => void
-  add: (style?: TextOverride) => void
-  update: (id: string, patch: TextOverride) => void
-  remove: (id: string) => void
-}) {
-  return (
-    <div className="studio-section-body studio-text-tools">
-      <button type="button" className="studio-btn add-text" disabled={layers.length >= 24} onClick={() => add()}>
-        <Plus size={16} />添加文字
-      </button>
-      {layers.length > 0 && (
-        <div className="studio-layer-list" aria-label="文字图层">
-          {layers.map((layer, index) => (
-            <div key={layer.id} className={`studio-layer-pill ${layer.id === active?.id ? 'is-active' : ''}`}>
-              <button type="button" className="studio-layer-name" onClick={() => select(layer.id)}>
-                <Type size={15} /><span>{layer.content || '空文字'}</span>
-                {changes?.[layer.id] && <small>{changes[layer.id].added ? '仅本张' : '本张微调'}</small>}
-                {layer.locked && <small>已锁</small>}
-              </button>
-              <button type="button" className="studio-icon" aria-label={`${layer.enabled ? '隐藏' : '显示'}文字 ${index + 1}`}
-                disabled={layer.locked} onClick={() => update(layer.id, { enabled: !layer.enabled })}>
-                {layer.enabled ? <Eye size={15} /> : <EyeOff size={15} />}
-              </button>
-              <button type="button" className="studio-icon" aria-label={`删除文字 ${index + 1}`} disabled={layer.locked} onClick={() => remove(layer.id)}>
-                <Trash2 size={15} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="studio-field-row"><strong>描边样式</strong><small>{active ? '应用到当前文字' : '点击添加文字'}</small></div>
-      <div className="studio-looks">
-        {looks.map(({ name, color, stroke }) => (
-          <button type="button" key={name} disabled={active?.locked} aria-label={name}
-            aria-pressed={active?.stroke_enabled && active.color === color && active.stroke_color === stroke && !active.bg_enabled && !active.shadow_enabled}
-            onClick={() => {
-              const style = { color, stroke_enabled: true, stroke_size: active?.stroke_size || 5,
-                stroke_color: stroke, shadow_enabled: false, bg_enabled: false, enabled: true }
-              if (active) {
-                select(active.id)
-                update(active.id, style)
-              } else add(style)
-            }}>
-            <span style={{ color, WebkitTextStroke: '1.6px ' + stroke, paintOrder: 'stroke fill' }}>样例</span>
-            {name}
-          </button>
-        ))}
-      </div>
-    </div>
-  )
-}
 
 export function NumberBox({ label, value, min, max, change, unit }: {
   label: string; value: number; min: number; max: number; change: (v: number) => void; unit?: string
@@ -199,6 +142,7 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
   update: (patch: TextOverride) => void; duplicate?: () => void; close: () => void
 }) {
   const [libraryOpen, setLibraryOpen] = useState(false)
+  const [effect, setEffect] = useState<'stroke' | 'background' | 'shadow'>('stroke')
   const fontButton = useRef<HTMLButtonElement>(null)
   const shortEdge = Math.min(width, height)
   const base = layer.font_size_base === 'width' ? width : shortEdge
@@ -223,17 +167,16 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
   })
   const aligned = anchorPosition(layer.anchor)
   return (
-    <aside className="studio-inspector" aria-label="文字属性">
+    <aside className="studio-inspector studio-text-properties" aria-label="文字属性">
       <div className="studio-inspector-head">
+        <button type="button" className="studio-icon" aria-label="返回工具列表" onClick={close}><ArrowLeft size={17} /></button>
         <strong>文字属性</strong>
         {duplicate && <button type="button" className="studio-icon" title="复制文字" onClick={duplicate}><Copy size={16} /></button>}
-        <button type="button" className="studio-icon" aria-label="收起文字属性" onClick={close}><X size={17} /></button>
       </div>
       <div className="studio-inspector-content">
         <section className="studio-style-block">
           <textarea className="studio-textarea" aria-label="文字内容" placeholder="输入文字，可换行" maxLength={500}
             value={layer.content} onChange={(e) => update({ content: e.target.value })} />
-          {!layer.enabled && <button type="button" className="studio-btn" onClick={() => update({ enabled: true })}>显示此图层</button>}
           <div className="studio-font-row">
             <button ref={fontButton} className="studio-font-trigger" type="button" aria-label="打开字体库"
               title={currentFont ? fontName(currentFont) : '选择字体'} onClick={() => setLibraryOpen(true)}>
@@ -254,48 +197,69 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
                 <Icon size={16} />
               </button>
             ))}
-            <select aria-label="超宽处理" value={layer.overflow_mode}
-              onChange={(e) => update({ overflow_mode: e.target.value as TextLayer['overflow_mode'] })}>
-              <option value="wrap">自动换行</option><option value="shrink">缩小字号</option>
-            </select>
           </div>
-          <Slider label="不透明度" value={Math.round(layer.opacity * 100)} unit="%" change={(n) => update({ opacity: n / 100 })} />
-          <Slider label="旋转" value={Math.round(layer.rotation)} min={-180} max={180} unit="°" change={(rotation) => update({ rotation })} />
         </section>
-        <Effect label="描边" enabled={layer.stroke_enabled}
-          change={(on) => update({ stroke_enabled: on, ...(on && !strokeSize ? { stroke_size: 5 } : {}) })}>
-          <Palette label="边色" value={layer.stroke_color} change={(stroke_color) => update({ stroke_color })} />
-          <Slider label="粗细" value={strokeSize} change={(stroke_size) => update({ stroke_size })} />
-        </Effect>
-        <StyleShelf layer={{ ...layer, font_id: layer.font_id || defaultFontId, stroke_size: strokeSize }} fonts={fonts} update={update} />
-        <Effect label="背景" enabled={layer.bg_enabled} change={(bg_enabled) => update({ bg_enabled })}>
-          <Palette label="底色" value={layer.bg_color} change={(bg_color) => update({ bg_color })} />
-          <Slider label="背景浓度" value={Math.round(layer.bg_opacity * 100)} unit="%" change={(n) => update({ bg_opacity: n / 100 })} />
-          <Slider label="圆角" max={15} value={layer.bg_radius_pct} unit="%" change={(bg_radius_pct) => update({ bg_radius_pct })} />
-        </Effect>
-        <Effect label="投影" enabled={layer.shadow_enabled} change={(shadow_enabled) => update({ shadow_enabled })}>
-          <Palette label="影色" value={layer.shadow_color} change={(shadow_color) => update({ shadow_color })} />
-          <Slider label="投影浓度" value={Math.round(layer.shadow_opacity * 100)} unit="%" change={(n) => update({ shadow_opacity: n / 100 })} />
-        </Effect>
-        <Effect label="全屏水印" enabled={layer.tile_enabled} change={tile_enabled => update({ tile_enabled })}>
-          <TileSettings layer={layer} update={update} />
-        </Effect>
-        <section className="studio-style-block">
-          {!layer.tile_enabled && <><div className="studio-field-row">
-            <strong>位置</strong>
-            <button type="button" className="studio-btn studio-btn-ghost" onClick={() =>
-              update({ anchor: 'center', offset_x_pct: 0, offset_y_pct: 0, rotation: 0 })}>
-              <RotateCcw size={13} />复位
-            </button>
-          </div>
-          <div className="studio-anchor-grid">
-            {ANCHOR_GRID.map(({ value, label }) => (
-              <button type="button" key={value} className={`studio-anchor-btn ${layer.anchor === value && aligned.offset_x_pct === layer.offset_x_pct && aligned.offset_y_pct === layer.offset_y_pct ? 'is-active' : ''}`}
-                onClick={() => update(anchorPosition(value))}>{label}</button>
-            ))}
-          </div></>}
-          <Slider label="最大宽度" min={10} value={layer.max_width_pct} unit="%" change={(max_width_pct) => update({ max_width_pct })} />
-        </section>
+        <div className="studio-seg studio-effects" role="tablist" aria-label="文字效果">
+          {([['stroke', '描边'], ['background', '背景'], ['shadow', '投影']] as const).map(([key, label]) =>
+            <button key={key} type="button" role="tab" className={effect === key ? 'is-active' : ''}
+              aria-selected={effect === key} onClick={() => setEffect(key)}>{label}</button>)}
+        </div>
+        <div role="tabpanel">
+          {effect === 'stroke' && <>
+            <div className="studio-looks">
+              {looks.map(({ name, color, stroke }) =>
+                <button type="button" key={name} aria-label={name}
+                  aria-pressed={layer.stroke_enabled && layer.color === color && layer.stroke_color === stroke}
+                  onClick={() => update({ color, stroke_enabled: true, stroke_size: strokeSize || 5,
+                    stroke_color: stroke, enabled: true })}>
+                  <span style={{ color, WebkitTextStroke: '1.6px ' + stroke, paintOrder: 'stroke fill' }}>样例</span>{name}
+                </button>)}
+            </div>
+            <Effect label="描边" enabled={layer.stroke_enabled}
+              change={(on) => update({ stroke_enabled: on, ...(on && !strokeSize ? { stroke_size: 5 } : {}) })}>
+              <Palette label="边色" value={layer.stroke_color} change={(stroke_color) => update({ stroke_color })} />
+              <Slider label="粗细" value={strokeSize} change={(stroke_size) => update({ stroke_size })} />
+            </Effect>
+          </>}
+          {effect === 'background' && <Effect label="背景" enabled={layer.bg_enabled} change={(bg_enabled) => update({ bg_enabled })}>
+            <Palette label="底色" value={layer.bg_color} change={(bg_color) => update({ bg_color })} />
+            <Slider label="背景浓度" value={Math.round(layer.bg_opacity * 100)} unit="%" change={(n) => update({ bg_opacity: n / 100 })} />
+            <Slider label="圆角" max={15} value={layer.bg_radius_pct} unit="%" change={(bg_radius_pct) => update({ bg_radius_pct })} />
+          </Effect>}
+          {effect === 'shadow' && <Effect label="投影" enabled={layer.shadow_enabled} change={(shadow_enabled) => update({ shadow_enabled })}>
+            <Palette label="影色" value={layer.shadow_color} change={(shadow_color) => update({ shadow_color })} />
+            <Slider label="投影浓度" value={Math.round(layer.shadow_opacity * 100)} unit="%" change={(n) => update({ shadow_opacity: n / 100 })} />
+          </Effect>}
+        </div>
+        <details className="studio-advanced">
+          <summary>更多设置 · 位置、排版与水印</summary>
+          <section className="studio-style-block">
+            <Slider label="不透明度" value={Math.round(layer.opacity * 100)} unit="%" change={(n) => update({ opacity: n / 100 })} />
+            <Slider label="旋转" value={Math.round(layer.rotation)} min={-180} max={180} unit="°" change={(rotation) => update({ rotation })} />
+            <label className="studio-field-row">超宽处理
+              <select aria-label="超宽处理" value={layer.overflow_mode}
+                onChange={(e) => update({ overflow_mode: e.target.value as TextLayer['overflow_mode'] })}>
+                <option value="wrap">自动换行</option><option value="shrink">缩小字号</option>
+              </select>
+            </label>
+            <Slider label="最大宽度" min={10} value={layer.max_width_pct} unit="%" change={(max_width_pct) => update({ max_width_pct })} />
+            {!layer.tile_enabled && <div className="studio-field-row">
+              <div className="studio-anchor-grid studio-dots" aria-label="文字位置">
+                {ANCHOR_GRID.map(({ value, label }) => <button key={value} type="button" title={label} aria-label={label}
+                  className={`studio-anchor-btn ${layer.anchor === value && aligned.offset_x_pct === layer.offset_x_pct && aligned.offset_y_pct === layer.offset_y_pct ? 'is-active' : ''}`}
+                  onClick={() => update(anchorPosition(value))} />)}
+              </div>
+              <button type="button" className="studio-btn studio-btn-ghost" onClick={() =>
+                update({ anchor: 'center', offset_x_pct: 0, offset_y_pct: 0, rotation: 0 })}>
+                <RotateCcw size={13} />复位
+              </button>
+            </div>}
+          </section>
+          <StyleShelf layer={{ ...layer, font_id: layer.font_id || defaultFontId, stroke_size: strokeSize }} fonts={fonts} update={update} />
+          <Effect label="全屏水印" enabled={layer.tile_enabled} change={tile_enabled => update({ tile_enabled })}>
+            <TileSettings layer={layer} update={update} />
+          </Effect>
+        </details>
       </div>
     </aside>
   )

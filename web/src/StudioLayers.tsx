@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, LockKeyhole, LockKeyholeOpen, Stamp, Type, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, LockKeyhole, LockKeyholeOpen, Eye, EyeOff, Stamp, Trash2, Type, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import {
   hasLocalOrder, orderedLayers, type ImageOverride, type StudioRecipe,
@@ -9,11 +9,13 @@ type Stack = Exclude<Group, 'resize_crop'>
 type ImageRef = { uid: string; url: string; name: string }
 const categories = [['resize_crop', '裁剪与尺寸'], ['texts', '文字'], ['watermarks', '图片水印']] as const
 
-export function StudioLayers({ recipe, override, local, snap, toggle, select, lock, move }: {
+export function StudioLayers({ recipe, override, local, snap, toggle, select, lock, move, toggleVisible, remove }: {
   recipe: StudioRecipe; override?: ImageOverride; local: boolean; snap: boolean; toggle: () => void
   select: (kind: Stack, id: string) => void
   lock: (kind: Stack, id: string, on: boolean) => void
   move: (kind: Stack, id: string, step: 1 | -1) => void
+  toggleVisible: (kind: Stack, id: string, enabled: boolean) => void
+  remove: (kind: Stack, id: string) => void
 }) {
   const layers = orderedLayers(recipe).reverse()
   return <div className="studio-stack">
@@ -33,6 +35,9 @@ export function StudioLayers({ recipe, override, local, snap, toggle, select, lo
           <Icon size={15}/><span>{label}</span>
           <small>{changes?.added ? '仅本张' : changes ? '本张微调' : '批量'}{!layer.enabled && ' · 隐藏'}</small>
         </button>
+        <button type="button" className="studio-icon" disabled={layer.locked}
+          aria-label={(layer.enabled ? '隐藏' : '显示') + label} title={layer.enabled ? '隐藏' : '显示'}
+          onClick={() => toggleVisible(kind, id, !layer.enabled)}>{layer.enabled ? <Eye size={15}/> : <EyeOff size={15}/>}</button>
         <button type="button" className="studio-icon" disabled={!!layer.locked || !i}
           aria-label={'上移' + label} title="上移一层" onClick={() => move(kind, id, 1)}><ChevronUp size={16}/></button>
         <button type="button" className="studio-icon" disabled={!!layer.locked || i === layers.length - 1}
@@ -42,6 +47,8 @@ export function StudioLayers({ recipe, override, local, snap, toggle, select, lo
           onClick={() => lock(kind, id, !layer.locked)}>
           {layer.locked ? <LockKeyhole size={15}/> : <LockKeyholeOpen size={15}/>}
         </button>
+        <button type="button" className="studio-icon" disabled={layer.locked} title="删除"
+          aria-label={'删除' + label} onClick={() => remove(kind, id)}><Trash2 size={15}/></button>
       </div>
     })}
   </div>
@@ -75,7 +82,7 @@ export function CopySettings({ source, queue, overrides, apply, close }: {
       </label>)}</div>
     <small>{replaced > 0 ? '将替换 ' + replaced + ' 张图对应的微调，可撤销。' : '只修改勾选的项目。'}来源未微调的项目会恢复为批量设置。</small>
     <div className="studio-modal-actions"><button className="studio-btn" type="button" onClick={close}>取消</button>
-      <button className="studio-btn studio-btn-primary" type="button" disabled={!targets.length || !groups.length}
+      <button className="studio-btn" type="button" disabled={!targets.length || !groups.length}
         onClick={() => apply(targets, groups)}>应用到 {targets.length} 张</button></div>
   </dialog>
 }

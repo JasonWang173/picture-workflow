@@ -602,7 +602,7 @@ export function summarizeRecipeFeatures(recipe: StudioRecipe): {
     pngTargetKbWarning: comp.enabled && comp.output_format === 'png'
       ? 'PNG 先无损优化，必要时减少颜色。无法达到上限的图片将标为失败。' : null,
     originalPngHint: comp.enabled && comp.output_format === 'original'
-      ? comp.preserve_format ? '覆盖时保持原格式。无法达到上限的图片将标为失败。'
+      ? comp.preserve_format ? 'JPG、PNG 和 WebP 保持原编码。无法达到上限的图片将标为失败。'
         : '保留透明背景，不透明 PNG 可能转为 JPG。无法达到上限的图片将标为失败。' : null,
   }
 }

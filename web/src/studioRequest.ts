@@ -4,7 +4,7 @@
  */
 
 import { usedAssetKeys } from './studioPreflight'
-import { fetchStudioOutput, fileError, overTarget, withStudioWriteLock, writeStudioFile } from './studioFiles'
+import { fetchStudioOutput, fileError, overTarget, outputFileFormat, withStudioWriteLock, writeStudioFile } from './studioFiles'
 import { fingerprint } from './namingFiles'
 import type { StudioFontInfo } from './studioCanvas'
 import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe } from './studioRecipe'
@@ -88,6 +88,7 @@ export function qualityRisks(item: StudioBatchItemStatus, overwrite = false): st
 
 export type ResultFilter = 'all' | 'unfinished' | 'over' | 'warnings'
 
+export { previewStudioFilename } from './studioFiles'
 export { overTarget }
 
 export function filterResults(items: StudioBatchItemStatus[], filter: ResultFilter) {
@@ -99,6 +100,10 @@ export function filterResults(items: StudioBatchItemStatus[], filter: ResultFilt
 
 export function exportableResults(visible: StudioBatchItemStatus[], selection: Set<number> | null) {
   return visible.filter(i => i.status === 'done' && i.output_url && !overTarget(i) && (selection === null || selection.has(i.index)))
+}
+
+export function unwrittenResults(visible: StudioBatchItemStatus[], selection: Set<number> | null, committed: ReadonlySet<number>) {
+  return exportableResults(visible, selection).filter(item => !committed.has(item.index))
 }
 
 export interface StudioBatchStatus {
@@ -318,8 +323,10 @@ export async function requestStudioPreview(params: {
   const originalBytes = Number(meta.original_bytes ?? response.headers.get('X-Studio-Original-Bytes') ?? params.file.size)
   const config = params.recipe.compression
   const format = String(meta.format ?? response.headers.get('X-Studio-Format') ?? '')
+  const expectedFormat = config.output_format === 'original'
+    ? config.preserve_format && outputFileFormat(params.file.name) : config.output_format
   if (originalBytes !== params.file.size || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
-    || !['jpeg', 'png', 'webp'].includes(format) || (config.output_format !== 'original' && format !== config.output_format)
+    || !['jpeg', 'png', 'webp'].includes(format) || (expectedFormat && format !== expectedFormat)
     || (meta.target_kb !== undefined && meta.target_kb !== (config.enabled ? config.target_kb : null))) {
     throw new Error('预览与当前图片或输出设置不一致，请重新处理')
   }
@@ -863,20 +870,4 @@ export async function exportStudioBatchToLocalFolder(
   }
 
   return { folderName: folder.name, succeeded, failed }
-}
-
-/** Mirror _build_output_filename. The server determines actual transparency after decode. */
-export function previewStudioFilename(
-  name: string, index: number, total: number, prefix: string, mode: 'original' | 'sequence',
-  sequenceStart: number, format: 'jpeg' | 'png' | 'webp' | 'original', transparentPadding = false,
-): string {
-  const clean = (s: string) => s.replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '_').replace(/^[ ._]+|[ ._]+$/g, '')
-  const width = Math.max(3, String(sequenceStart + Math.max(total, 1) - 1).length)
-  const seq = String(sequenceStart + index - 1).padStart(width, '0')
-  const head = [...clean(prefix.trim())].slice(0, 40).join('')
-  const base = name.split(/[\\/]/).pop() || ''
-  const stem = [...clean(base.lastIndexOf('.') > 0 ? base.slice(0, base.lastIndexOf('.')) : base)]
-    .slice(0, 60).join('').replace(/[ ._]+$/, '') || 'img_' + seq
-  const ext = format === 'webp' ? '.webp' : format === 'png' || (format === 'original' && (transparentPadding || /\.png$/i.test(name))) ? '.png' : '.jpg'
-  return [head, seq, mode === 'original' ? stem : ''].filter(Boolean).join('_') + ext
 }

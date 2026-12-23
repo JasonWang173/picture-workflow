@@ -335,6 +335,31 @@ class StudioEngineTest(unittest.TestCase):
         with Image.open(io.BytesIO(raw)) as output:
             self.assertEqual(output.getpixel((0, 0)), (255, 255, 255))
 
+    def test_strict_original_encoder_and_explicit_conversion_keep_geometry(self):
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="custom", width=160, height=160,
+                                     fit="contain", background_color="transparent")
+        for source_fmt, selected, expected in (
+            ("JPEG", "original", "jpeg"), ("PNG", "original", "png"), ("WEBP", "original", "webp"),
+            ("PNG", "jpeg", "jpeg"), ("JPEG", "png", "png"),
+        ):
+            source = _encode_image(Image.new("RGB", (200, 100), "red"), source_fmt)
+            for limited in (False, True):
+                with self.subTest(source=source_fmt, output=selected, limited=limited):
+                    recipe["compression"].update(enabled=limited, output_format=selected,
+                                                 preserve_format=selected == "original", target_kb=100)
+                    raw, meta = render_studio_image(source, recipe)
+                    self.assertEqual(meta["format"], expected)
+                    with Image.open(io.BytesIO(raw)) as image:
+                        self.assertEqual(image.format.lower(), expected)
+                        self.assertEqual(image.size, (160, 160))
+                        self.assertGreater(image.getpixel((80, 80))[0], 220)
+                        if expected == "jpeg":
+                            self.assertTrue(all(value > 240 for value in image.getpixel((0, 0))))
+                            self.assertTrue(any("透明" in warning for warning in meta["warnings"]))
+                        else:
+                            self.assertEqual(image.convert("RGBA").getpixel((0, 0))[3], 0)
+
     def test_exif_transpose_and_lanczos_cover_offset(self):
         # Source is 800x400 with EXIF orientation 6 (90° CW -> becomes 400x800 portrait).
         # Top-left green marker moves to top-right after 90° CW transpose.

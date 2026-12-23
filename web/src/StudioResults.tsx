@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, ImageOff, X } from 'lucide-react'
 import {
-  exportableResults, filterResults, formatBytes, overTarget, qualityLabel,
+  unwrittenResults, filterResults, formatBytes, overTarget, qualityLabel,
   type ResultFilter, type StudioBatchItemStatus as Item,
 } from './studioRequest'
 
@@ -19,7 +19,7 @@ function ResultInfo({ item }: { item: Item }) {
   </>
 }
 
-function ReviewDialog({ item, original, close }: { item: Item; original?: string; close: () => void }) {
+function ReviewDialog({ item, name, original, close }: { item: Item; name: string; original?: string; close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [source, setSource] = useState(false)
   const [zoom, setZoom] = useState(false)
@@ -28,7 +28,7 @@ function ReviewDialog({ item, original, close }: { item: Item; original?: string
   useEffect(() => { dialog.current?.showModal() }, [])
   return <dialog ref={dialog} className="studio-review-dialog" aria-label="成品对比" onCancel={close}>
     <div className="studio-review-toolbar">
-      <strong>{source ? item.original_name : item.output_name}</strong>
+      <strong>{source ? item.original_name : name}</strong>
       <button type="button" className="studio-btn" disabled={!original}
         aria-pressed={source} onClick={() => { setSource(!source); setFailed(false) }}>
         {original ? source ? '查看成品' : '对比原图' : '原图未关联'}</button>
@@ -52,10 +52,13 @@ function Thumb({ item }: { item: Item }) {
     : <span>查看成品</span>
 }
 
-export function StudioResults({ items, visible, filter, setFilter, selection, setSelection, overwritten, busy, source, retry }: {
+export function StudioResults({ items, visible, filter, setFilter, selection, setSelection, overwritten, receipts, attempted, busy, source, plannedName, retry }: {
   items: Item[]; visible: Item[]; filter: ResultFilter; setFilter: (f: ResultFilter) => void
   selection: Set<number> | null; setSelection: (value: Set<number> | null) => void
   overwritten: Set<number>; busy: boolean; source: (index: number) => string | undefined
+  receipts: Map<number, { stage: 'committed' | 'cleanup' | 'verified'; target: string }>
+  attempted: Set<number>
+  plannedName: (index: number) => string | undefined
   retry: (index: number, current: boolean) => void
 }) {
   const [page, setPage] = useState(0)
@@ -63,7 +66,9 @@ export function StudioResults({ items, visible, filter, setFilter, selection, se
   const current = visible.find(i => i.index === preview && i.status === 'done' && i.output_url)
   const pages = Math.ceil(visible.length / pageSize)
   const at = Math.max(0, Math.min(page, pages - 1))
-  const available = exportableResults(visible, null)
+  const available = unwrittenResults(visible, null, overwritten)
+  const displayName = (item: Item) => receipts.get(item.index)?.target || plannedName(item.index)
+    || item.output_name || item.original_name
   const toggle = (index: number) => {
     const next = new Set(selection)
     if (next.has(index)) next.delete(index)
@@ -88,16 +93,19 @@ export function StudioResults({ items, visible, filter, setFilter, selection, se
     <div className="studio-result-grid">
       {visible.slice(at * pageSize, (at + 1) * pageSize).map(item => {
         const done = item.status === 'done' && !!item.output_url && !overTarget(item)
-        const name = overwritten.has(item.index) ? item.original_name : item.output_name || item.original_name
+        const receipt = receipts.get(item.index)
+        const name = displayName(item)
         return <article key={item.index} className={selection?.has(item.index) ? 'is-chosen' : ''}>
           {done ? <button type="button" className="studio-result-thumb" aria-label={'查看成品 ' + name} onClick={() => setPreview(item.index)}>
             <Thumb item={item}/></button> : <div className="studio-result-thumb"><ImageOff size={20}/>{overTarget(item) ? '体积超限' : statuses[item.status]}</div>}
           <label title={name}>
-            {done && <input type="checkbox" disabled={busy} checked={!!selection?.has(item.index)}
+            {done && !receipt && <input type="checkbox" disabled={busy} checked={!!selection?.has(item.index)}
               aria-label={'选择成品 ' + name} onChange={() => toggle(item.index)}/>}
             <span>{item.index}. {name}</span>
           </label>
-          {overwritten.has(item.index) && <small className="studio-success">已覆盖原图</small>}
+          {receipt ? <small className={receipt.stage === 'verified' ? 'studio-success' : 'studio-warning-inline'}>
+            {{ verified: '已验证', committed: '已提交待核', cleanup: '新图已验证，旧图待清理' }[receipt.stage]}
+          </small> : attempted.has(item.index) && <small className="studio-warning-inline">未写入</small>}
           {overTarget(item) && <small className="studio-warning-inline">体积超限</small>}
           <ResultInfo item={item}/>
           {(item.status === 'failed' || item.status === 'cancelled') && <div className="studio-review-toolbar">
@@ -113,6 +121,6 @@ export function StudioResults({ items, visible, filter, setFilter, selection, se
       第 {at + 1} / {pages} 页
       <button type="button" className="studio-btn" disabled={at + 1 >= pages} onClick={() => setPage(at + 1)}>下一页<ChevronRight size={15}/></button>
     </div>}
-    {current && <ReviewDialog item={current} original={source(current.index)} close={() => setPreview(null)}/>}
+    {current && <ReviewDialog item={current} name={displayName(current)} original={source(current.index)} close={() => setPreview(null)}/>}
   </>
 }

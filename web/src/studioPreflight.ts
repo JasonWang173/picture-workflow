@@ -185,14 +185,7 @@ export async function preflightBatch(
       const source = queue[cursor++]
       const recipe = recipeFor(source.uid)
       let reason = importIssue(source.file, limits)
-      if (checkOriginal) {
-        reason ||= checkOriginal([source])
-        const rc = recipe.resize_crop
-        if (rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' &&
-            rc.background_color === 'transparent' && !/\.png$/i.test(source.name)) {
-          reason ||= '透明补边会转成 PNG，无法覆盖 JPG。请调整背景或另存。'
-        }
-      }
+      if (checkOriginal) reason ||= checkOriginal([source])
       for (const layer of labels(recipe)) {
         const fontId = layer.font_id || defaultFontId
         if (unavailable.has(fontId)) reason ||= '字体不可用，请更换字体'
@@ -217,6 +210,8 @@ export async function preflightBatch(
           const padded = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain'
           const solid = padded && rc.background_color !== 'transparent'
           const jpeg = recipe.compression.output_format === 'jpeg'
+            || (recipe.compression.output_format === 'original' && !!recipe.compression.preserve_format
+              && /\.(jpe?g|jpe|jfif)$/i.test(source.file.name))
           if (!reason && (jpeg || solid)) {
             if (jpeg && padded && !solid) flattenCount++
             else if (await mayHaveAlpha(source.file)) {

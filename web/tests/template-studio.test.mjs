@@ -20,6 +20,7 @@ const requestMod = await load('studioRequest')
 const fontMod = await load('studioFonts')
 const checks = await load('studioPreflight')
 const styles = await load('studioStyles')
+const filesMod = await load('studioFiles')
 
 test('original pixel view stays bounded and overwrite distinguishes lossy changes from PNG hints', () => {
   assert.equal(canvasMod.previewScale(3000, 2000, 8192), 1)
@@ -69,6 +70,23 @@ test('small ZIP failures are visible and large downloads preflight only the sele
     await requestMod.downloadStudioZip(batch, [])
     assert.deepEqual(urls, ['/api/studio/batches/test/download?indices=1', '/api/studio/batches/test/download?indices=2&check=true'])
   } finally { globalThis.fetch = original }
+})
+
+test('partial overwrite ZIP uses only the uncommitted indices and never falls back to the full batch', async t => {
+  const oldFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = oldFetch })
+  const urls = []
+  globalThis.fetch = async url => {
+    urls.push(url)
+    return Response.json({ detail: '打包失败' }, { status: 503 })
+  }
+  const items = [1,2,3,4,5].map(index => ({ index, status: 'done', output_bytes: 10, output_url: '/test' }))
+  const attempted = new Set([2,3,4,5])
+  const download = committed => requestMod.downloadStudioZip({ batch_id: 'test', items },
+    requestMod.unwrittenResults(items, attempted, committed).map(i => i.index))
+  await assert.rejects(download(new Set([2,4])), /打包失败/)
+  await download(attempted)
+  assert.deepEqual(urls, ['/api/studio/batches/test/download?indices=3,5'])
 })
 
 test('layer stack respects legacy order, local additions, undo and locked layers', () => {
@@ -208,6 +226,22 @@ test('preview rejects metadata from a different file, cap or explicit format', a
     globalThis.fetch = async () => new Response('abc', { headers: { 'X-Studio-Metadata': encodeURIComponent(JSON.stringify(meta)) } })
     await assert.rejects(requestMod.requestStudioPreview({ file, recipe }), /不一致/)
   }
+})
+
+test('strict original PNG preview rejects a silent JPEG conversion but accepts an explicit JPG export', async t => {
+  const recipe = recipeMod.createDefaultRecipe()
+  const file = new File(['abc'], '画面.PNG')
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const meta = { width: 4, height: 3, original_bytes: 3, format: 'jpeg', target_kb: 300 }
+  globalThis.fetch = async () => new Response('abc', { headers: { 'X-Studio-Metadata': encodeURIComponent(JSON.stringify(meta)) } })
+  recipe.compression.preserve_format = true
+  await assert.rejects(requestMod.requestStudioPreview({ file, recipe }), /不一致/)
+  recipe.compression.output_format = 'jpeg'
+  recipe.compression.preserve_format = false
+  const converted = await requestMod.requestStudioPreview({ file, recipe })
+  assert.equal(converted.format, 'jpeg')
+  URL.revokeObjectURL(converted.url)
 })
 
 test('precision preview, legacy ZIP and failed results reject exact byte limits', async t => {
@@ -572,6 +606,17 @@ test('output filename preview follows server sanitization, padding, start offset
   assert.equal(preview('coffee.png', 2, 2, '门店', 'sequence', 999, 'jpeg'), '门店_1000.jpg')
   assert.equal(preview('../示例:新品.png', 1, 2, '  A/B* ', 'original', 26, 'original'), 'A_B_026_示例_新品.png')
   assert.equal(preview('a.b.jpg', 1, 1, '', 'original', 1, 'png'), '001_a.b.png')
+})
+
+test('overwrite naming defaults to the exact source stem and extension case until format or custom naming changes', () => {
+  const name = filesMod.targetName
+  const custom = { mode: 'sequence', total: 2, start: 999, prefix: '新品' }
+  assert.equal(name('A.b.PNG', 2, { format: 'original' }), 'A.b.PNG')
+  assert.equal(name('A.b.PNG', 2, { format: 'jpeg' }), 'A.b.jpg')
+  assert.equal(name('A.b.JfIf', 1, { format: 'original' }), 'A.b.JfIf')
+  assert.equal(name('A.b.JfIf', 1, { format: 'png' }), 'A.b.png')
+  assert.equal(name('A.b.JPEG', 2, { format: 'original', custom }), '新品_1000.jpg')
+  assert.equal(name('A.b.JPEG', 2, { format: 'png', custom: { ...custom, mode: 'original' } }), '新品_1000_A.b.png')
 })
 
 test('text outlines follow the font, retain old recipes and use rotated hit testing', () => {
