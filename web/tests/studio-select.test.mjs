@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -68,10 +69,26 @@ async function exerciseStudio({ createElement, createRoot, flushSync, TemplateSt
   const check = (ok, description) => { if (!ok) throw Error(description) }
   const rect = selector => $(selector).getBoundingClientRect()
   check(innerHeight === 900 && innerWidth === Number(location.search.slice(1)), 'unexpected frame dimensions')
-  const until = async predicate => {
-    for (let i = 0; i < 240 && !predicate(); i++) await wait()
-    check(predicate(), 'timed out: ' + ($('[role=alert]')?.textContent || $('.studio-overwrite-dialog [role=status]')?.textContent || predicate))
-  }
+  const until = (predicate, timeoutMs = 10000) => new Promise((resolve, reject) => {
+    if (predicate()) return resolve()
+    let settled = false
+    const finish = ok => {
+      if (settled) return
+      settled = true
+      observer.disconnect()
+      clearInterval(poller)
+      clearTimeout(timer)
+      if (ok) resolve()
+      else reject(Error('timed out: ' + ($('[role=alert]')?.textContent
+        || $('.studio-overwrite-dialog [role=status]')?.textContent
+        || $('.studio-export-modal [role=status]')?.textContent || predicate)))
+    }
+    const probe = () => { if (predicate()) finish(true) }
+    const observer = new MutationObserver(probe)
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true })
+    const poller = setInterval(probe, 25)
+    const timer = setTimeout(() => finish(predicate()), timeoutMs)
+  })
   const canvas = document.createElement('canvas')
   canvas.width = 128
   canvas.height = 96
@@ -235,8 +252,6 @@ async function exerciseStudio({ createElement, createRoot, flushSync, TemplateSt
 test('Studio uses one settings panel, preserves IME focus and previews safe exports on wide, medium and narrow screens', {
   skip: !chrome && 'Set CHROME_BIN to run the browser editor test',
 }, async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'studio-editor-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 4 }))
   const entry = fileURLToPath(new URL('../src/studio-browser-test.ts', import.meta.url))
   const result = await build({
     input: entry, platform: 'browser', write: false, output: { format: 'iife' },
@@ -257,32 +272,76 @@ test('Studio uses one settings panel, preserves IME focus and previews safe expo
       },
     }],
   })
-  writeFileSync(join(dir, 'editor.js'), result.output[0].code)
-  const styles = ['styles', 'idleHistoryWall', 'naming', 'templateStudio'].map(name =>
-    `<link rel="stylesheet" href="${new URL(`../src/${name}.css`, import.meta.url)}">`).join('')
-  const fixture = join(dir, 'editor.html')
-  writeFileSync(fixture, `<!doctype html><meta charset="utf-8">${styles}<body><div id="root"></div>
-    <script>window.onerror = status => parent.postMessage({ width: innerWidth, status }, '*')</script><script src="editor.js"></script>`)
-  const runner = join(dir, 'viewports.html')
-  writeFileSync(runner, `<!doctype html><meta charset="utf-8"><body><script>
+  const editorCode = result.output[0].code
+  const cssFiles = Object.fromEntries(
+    ['styles', 'idleHistoryWall', 'naming', 'templateStudio'].map(name => [
+      `/css/${name}.css`,
+      readFileSync(fileURLToPath(new URL(`../src/${name}.css`, import.meta.url)), 'utf8'),
+    ]),
+  )
+  const styles = Object.keys(cssFiles).map(href => `<link rel="stylesheet" href="${href}">`).join('')
+  const editorHtml = `<!doctype html><meta charset="utf-8">${styles}<body><div id="root"></div>
+    <script>window.onerror = status => parent.postMessage({ width: innerWidth, status }, '*')</script><script src="/editor.js"></script>`
+  const runnerHtml = `<!doctype html><meta charset="utf-8"><body><script>
     const widths = [1440, 900, 390]
+    const report = status => fetch('/done', { method: 'POST', body: status }).catch(() => {})
     const run = () => {
       const frame = document.createElement('iframe')
       frame.width = widths.shift()
       frame.height = 900
-      frame.src = 'editor.html?' + frame.width
+      frame.src = '/editor.html?' + frame.width
       document.body.replaceChildren(frame)
     }
     window.onmessage = ({ data }) => {
       if (data.status === 'pass' && widths.length) run()
-      else document.body.textContent = data.status === 'pass' ? 'pass' : data.width + 'px ' + data.status
+      else report(data.status === 'pass' ? 'pass' : data.width + 'px ' + data.status)
     }
     run()
-  </script>`)
-  const html = execFileSync(chrome, [
+  </script>`
+
+  let resolveDone
+  const done = new Promise(resolve => { resolveDone = resolve })
+  const server = createServer((req, res) => {
+    const path = new URL(req.url, 'http://127.0.0.1').pathname
+    if (req.method === 'POST' && path === '/done') {
+      let body = ''
+      req.setEncoding('utf8')
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => { res.end('ok'); resolveDone(body) })
+      return
+    }
+    if (path === '/viewports.html') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(runnerHtml)
+    if (path === '/editor.html') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(editorHtml)
+    if (path === '/editor.js') return res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(editorCode)
+    if (cssFiles[path]) return res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }).end(cssFiles[path])
+    res.writeHead(404).end()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  // Run in real wall-clock time on localhost so off-thread Blob/WebCrypto calls
+  // are never starved by Chrome's --virtual-time-budget timer fast-forwarding.
+  const dir = mkdtempSync(join(tmpdir(), 'studio-editor-'))
+  const child = spawn(chrome, [
     '--headless', '--force-dark-mode', '--disable-background-networking', '--disable-extensions', '--no-first-run',
-    '--virtual-time-budget=30000', '--force-device-scale-factor=1', '--window-size=1536,1000',
-    `--user-data-dir=${join(dir, 'profile')}`, '--dump-dom', pathToFileURL(runner).href,
-  ], { windowsHide: true, encoding: 'utf8', timeout: 30000, stdio: 'pipe', maxBuffer: 4e6 })
-  assert.match(html, /<body>pass<\/body>/, html.split('<body>')[1]?.slice(0, 240))
+    '--force-device-scale-factor=1', '--window-size=1536,1000',
+    `--user-data-dir=${join(dir, 'profile')}`, `http://127.0.0.1:${port}/viewports.html`,
+  ], { windowsHide: true, stdio: 'ignore' })
+  t.after(async () => {
+    if (child.exitCode === null) {
+      child.kill()
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, 2000)
+        child.once('exit', () => { clearTimeout(timer); resolve() })
+      })
+    }
+    server.closeAllConnections?.()
+    await new Promise(resolve => server.close(resolve))
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
+  })
+  const outcome = await Promise.race([
+    done,
+    new Promise((_, reject) => child.once('exit', code => reject(Error('Chrome exited early: ' + code)))),
+    new Promise((_, reject) => setTimeout(() => reject(Error('Browser editor test timed out after 30s')), 30000).unref()),
+  ])
+  assert.equal(outcome, 'pass', outcome)
 })
