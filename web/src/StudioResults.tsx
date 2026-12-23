@@ -52,7 +52,7 @@ function Thumb({ item }: { item: Item }) {
     : <span>查看成品</span>
 }
 
-export function StudioResults({ items, visible, filter, setFilter, selection, setSelection, overwritten, receipts, attempted, busy, source, plannedName, retry }: {
+export function StudioResults({ items, visible, filter, setFilter, selection, setSelection, overwritten, receipts, attempted, busy, source, plannedName, retry, retryUncompressed }: {
   items: Item[]; visible: Item[]; filter: ResultFilter; setFilter: (f: ResultFilter) => void
   selection: Set<number> | null; setSelection: (value: Set<number> | null) => void
   overwritten: Set<number>; busy: boolean; source: (index: number) => string | undefined
@@ -60,6 +60,7 @@ export function StudioResults({ items, visible, filter, setFilter, selection, se
   attempted: Set<number>
   plannedName: (index: number) => string | undefined
   retry: (index: number, current: boolean) => void
+  retryUncompressed?: (index: number) => void
 }) {
   const [page, setPage] = useState(0)
   const [preview, setPreview] = useState<number | null>(null)
@@ -109,6 +110,9 @@ export function StudioResults({ items, visible, filter, setFilter, selection, se
           {overTarget(item) && <small className="studio-warning-inline">体积超限</small>}
           <ResultInfo item={item}/>
           {(item.status === 'failed' || item.status === 'cancelled') && <div className="studio-review-toolbar">
+            {retryUncompressed && item.status === 'failed' && overTarget(item) &&
+              <button type="button" className="studio-btn studio-retry-unlimited" disabled={busy}
+                onClick={() => retryUncompressed(item.index)}>不限体积重试</button>}
             <button type="button" className="studio-btn" disabled={busy} onClick={() => retry(item.index, false)}>按原设置重试</button>
             {source(item.index) && <button type="button" className="studio-btn" disabled={busy}
               onClick={() => retry(item.index, true)}>按当前设置重试</button>}

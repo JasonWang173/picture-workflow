@@ -564,7 +564,7 @@ export function rememberBatch(id: string) {
 }
 
 export async function retryStudioItems(batchId: string, indices: number[], signal: AbortSignal,
-  settings?: { recipe: StudioRecipe; overrides: Record<number, ImageOverride> }) {
+  settings?: { recipe: StudioRecipe; overrides: Record<number, ImageOverride> } | { retry_output: 'unlimited' | 'jpeg' }) {
   const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/retry`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
     body: JSON.stringify({ indices, ...settings }),

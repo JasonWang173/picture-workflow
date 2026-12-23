@@ -1510,7 +1510,7 @@ def _encode_output(
                     result = Encoded(buf.getvalue(), DEFAULT_UNCOMPRESSED_JPEG_QUALITY, 0)
                 else:
                     if fmt == "png":
-                        export.save(buf, "PNG", compress_level=6)
+                        export.save(buf, "PNG", compress_level=2)
                     else:
                         export.save(buf, "WEBP", lossless=True)
                     result = Encoded(buf.getvalue(), 100)

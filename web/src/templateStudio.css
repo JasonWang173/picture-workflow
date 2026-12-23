@@ -61,8 +61,8 @@
   background: var(--soft);
   border-color: transparent;
 }
-.studio-shell .studio-topbar-right .studio-btn-primary { background: var(--accent); border-color: var(--accent); color: white; }
-.studio-shell .studio-topbar-right .studio-btn-primary:hover:not(:disabled) { background: #423db7; color: white; }
+.studio-shell :is(.studio-topbar-right, .studio-export-modal) .studio-btn-primary { background: var(--accent); border-color: var(--accent); color: white; }
+.studio-shell :is(.studio-topbar-right, .studio-export-modal) .studio-btn-primary:hover:not(:disabled) { background: #423db7; color: white; }
 .studio-shell .studio-btn-danger { border-color: #ffcbc6; color: #bc353e; background: #fff3f2; }
 .studio-topbar, .studio-field-row, .studio-inspector-head, .studio-batch-head,
 .studio-recipe-card-top, .studio-view-controls, .studio-summary-box div {
@@ -748,9 +748,23 @@
 .studio-export-choices { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
 .studio-export-choice { grid-column: span 2; }
 .studio-export-choice:nth-child(n+4) { grid-column: span 3; }
-.studio-handoff-options {
-  display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 10px;
-  background: var(--surface);
+.studio-png-suggestion small, .studio-overlimit-bar small {
+  display: block; margin-top: 3px; font-weight: 400; color: #56617a;
+}
+.studio-png-suggestion, .studio-overlimit-bar {
+  display: flex; flex-wrap: wrap; gap: 10px; align-items: center; min-width: 0;
+  background: #f3f4ff; color: #3c4378; border: 1px solid #d8dcfa; border-radius: 9px; padding: 10px 12px;
+}
+.studio-png-suggestion > span { flex: 1 1 230px; }
+.studio-overlimit-bar > span { flex: 1 1 360px; }
+.studio-overlimit-bar .studio-batch-retries { min-width: 0; }
+.studio-shell .studio-retry-unlimited, .studio-png-suggestion .studio-btn { color: var(--accent); border-color: #c2bffc; }
+.studio-overlimit-bar .studio-btn-primary { color: white; border-color: var(--accent); background: var(--accent); }
+.studio-overlimit-bar .studio-btn-primary:hover:not(:disabled) { color: white; background: #423db7; }
+@media (max-width: 720px) {
+  .studio-png-suggestion > span, .studio-overlimit-bar .studio-batch-retries { flex-basis: 100%; }
+  .studio-overlimit-bar .studio-btn { flex: 1 1 150px; white-space: normal; }
+  .studio-png-suggestion .studio-btn { margin-left: auto; }
 }
 .studio-handoff-strategy { display: flex; flex-wrap: wrap; gap: 6px; }
 .studio-handoff-strategy label {

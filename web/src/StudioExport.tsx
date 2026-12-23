@@ -29,8 +29,8 @@ const choices = [
 ] as const
 
 export function StudioExport({ intent, select, targets, previous, problem, results, disabled, action, start,
-  close, children, resume, workbench, count = targets.length, reviewFirst }: {
-  workbench?: WorkbenchOptions; count?: number; reviewFirst?: boolean
+  close, children, resume, workbench, count = targets.length }: {
+  workbench?: WorkbenchOptions; count?: number
   intent: ExportIntent; select: (intent: ExportIntent) => void; targets: OriginalTarget[]
   previous?: RootBindings; problem: string; results: boolean; disabled: boolean; action: string
   start: (bindings?: RootBindings) => Promise<void>; close: () => void; children: ReactNode; resume?: boolean
@@ -56,7 +56,7 @@ export function StudioExport({ intent, select, targets, previous, problem, resul
   const warning = !target ? '' : !workbench ? '主页面暂不可用' : workbench.busy
     ? '主页面正在执行合成任务，请等待完成后再导入，或改用其他导出方式'
     : excess > 0 ? `主页面${noun}最多 ${max} 张，本次将超出 ${excess} 张。${append && existing && count <= max ? '可选择替换或减少勾选。' : '请减少图片数量。'}` : ''
-  const submitLabel = !target ? action : results ? '导入到' + noun : reviewFirst ? '开始处理并检查' : '处理并导入' + noun
+  const submitLabel = target ? '导出到' + noun : action
   const blocked = !!warning || overwrite && (!access || !targets.length || !!problem || !!counts?.missing || !!counts?.denied)
 
   useEffect(() => {
@@ -121,18 +121,15 @@ export function StudioExport({ intent, select, targets, previous, problem, resul
             <Icon size={16}/>{label}
           </button>)}
       </div>
-      {target && workbench && <div className="studio-handoff-options">
-        <strong>主页面 · {noun}　待导入 {count} 张</strong>
-        {existing > 0 && <div className="studio-handoff-strategy" role="radiogroup" aria-label="导入方式">
+      {target && workbench && existing > 0 && (
+        <div className="studio-handoff-strategy" role="radiogroup" aria-label="导入方式">
           <label><input type="radio" name="handoff" checked={append}
             onChange={() => workbench.setStrategy('append')} />追加到现有 {existing} 张后面</label>
           <label><input type="radio" name="handoff" checked={!append}
             onChange={() => workbench.setStrategy('replace')} />替换现有 {existing} 张</label>
-        </div>}
-        <small>{target === 'templates' ? '仅加入主页面本次待合成的模板队列，不会写入云端共享模板库。'
-          : '自动去除重复商品图。导入完成后可继续编辑，或返回主页面合成。'}</small>
-        {warning && <div role="alert" className="studio-warning-box">{warning}</div>}
-      </div>}
+        </div>
+      )}
+      {warning && <div role="alert" className="studio-warning-box">{warning}</div>}
       {overwrite && <div className="studio-field studio-access">
         {counts ? <strong role="status">可直接覆盖 {counts.granted} 张 · 需浏览器确认授权 {counts.prompt} 张</strong>
           : !error && <small>正在查询原图权限…</small>}

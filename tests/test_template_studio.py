@@ -815,6 +815,92 @@ class StudioEngineTest(unittest.TestCase):
                         self.assertEqual(decoded.size, (meta["width"], meta["height"]))
                         self.assertAlmostEqual(decoded.width / decoded.height, 16 / 9, delta=0.004)
 
+    def test_uncompressed_png_is_lossless_and_preserves_alpha(self):
+        pixels = np.random.default_rng(125).integers(0, 256, (128, 256, 4), dtype=np.uint8)
+        pixels[:, :, 3] = np.arange(256, dtype=np.uint8)
+        original = Image.fromarray(pixels)
+        raw = _encode_image(original, compress_level=6)
+        with patch.object(Image.Image, "save", autospec=True, side_effect=Image.Image.save) as save:
+            data, meta = render_studio_image(raw, {"compression": {
+                "enabled": False, "target_kb": 10, "output_format": "original", "preserve_format": True,
+            }})
+        self.assertEqual(save.call_args.kwargs["compress_level"], 2)
+        self.assertEqual((meta["format"], meta["quality"], meta["target_kb"]), ("png", 100, None))
+        self.assertTrue(meta["has_alpha"])
+        self.assertFalse(meta["warnings"])
+        with Image.open(io.BytesIO(data)) as result:
+            self.assertEqual(result.size, original.size)
+            self.assertEqual(result.convert("RGBA").tobytes(), original.tobytes())
+
+    def test_png_two_stage_lossless_and_early_stop_skips_128_when_hopeless(self):
+        image = Image.new("RGB", (100, 100))
+        for length, expected in [(9999, 1), (10000, 2), (11499, 2)]:
+            with self.subTest(length=length), patch.object(
+                studio_compression, "_png_bytes", side_effect=[b"a" * length, b"b" * 9999]
+            ) as save, patch.object(studio_compression, "_palette_png") as palette:
+                out = studio_compression._png(image, True, 10000, True, True)
+                self.assertEqual(out.data, (b"a" if expected == 1 else b"b") * 9999)
+                self.assertEqual(out.quality, 100)
+                self.assertEqual([c.kwargs for c in save.call_args_list],
+                                 [{"compress_level": 1}, {"optimize": True}][:expected])
+                palette.assert_not_called()
+
+        cases = [
+            # 255, 128, 64, 32 byte counts, final round, clarity probes and result, compact probes and result
+            ((13500, 12000, 10000, 8000), False, [255, 64], 64, [255, 64], 64),
+            ((13500, 12000, 10000, 8000), True, [255, 64], 64, [255, 64, 32], 32),
+            ((16000, 9000, 8500, 7000), True, [255, 64, 128], 128, [255, 64, 128], 64),
+            ((16000, 8500, 9000, 7000), True, [255, 64, 128], 128, [255, 64, 128], 128),
+            ((16000, 10000, 9000, 7000), True, [255, 64, 128], 64, [255, 64, 128, 32], 32),
+            ((13499, 9500, 8500, 7000), True, [255, 128], 128, [255, 128, 64], 64),
+            ((10000, 10000, 9000, 9100), True, [255, 128, 64], 64, [255, 128, 64, 32], 64),
+        ]
+        for lengths, last, probes, winner, compact_probes, compact_winner in cases:
+            buffers = {n: bytes([n]) * size for n, size in zip((255, 128, 64, 32), lengths)}
+            for compact in (False, True):
+                with self.subTest(lengths=lengths, last=last, compact=compact), \
+                        patch.object(studio_compression, "_png_bytes", return_value=b"x" * 11500) as save, \
+                        patch.object(studio_compression, "_palette_png", side_effect=lambda _, n, **kw: buffers[n]) as palette:
+                    out = studio_compression._png(image, compact, 10000, True, last)
+                    save.assert_called_once_with(image, compress_level=1)
+                    self.assertEqual([c.args[1] for c in palette.call_args_list], compact_probes if compact else probes)
+                    self.assertEqual(out.data, buffers[compact_winner if compact else winner])
+
+    def test_fast_png_preserves_lossless_gradients_and_near_limit_palette_depth(self):
+        # On zlib a smooth gradient may be 31 KB at level 1 but <10 KB optimized.
+        y, x = np.mgrid[:1000, :1000]
+        gradient = Image.fromarray(np.stack([x // 4, y // 4, (x + y) // 8], axis=-1).astype(np.uint8))
+        old = studio_compression._png_bytes(gradient, optimize=True)
+        result = studio_compression._png(gradient, False, len(old) + 1, True, True)
+        self.assertEqual(result.quality, 100)
+        with Image.open(io.BytesIO(result.data)) as decoded:
+            self.assertEqual(decoded.tobytes(), gradient.tobytes())
+
+        image = _make_transparent_logo()
+        with patch.object(studio_compression, "_png_bytes", side_effect=[b"f" * 10500, b"t" * 9999]) as save:
+            result = studio_compression._palette_png(image, 255, limit=10000)
+        self.assertEqual(result, b"t" * 9999)
+        self.assertEqual([call.kwargs for call in save.call_args_list],
+                         [{"compress_level": level, "transparency": 255} for level in (4, 6)])
+        self.assertIs(save.call_args_list[0].args[0], save.call_args_list[1].args[0])
+
+    def test_palette_png_level_four_keeps_binary_and_soft_alpha(self):
+        for mode in ("opaque", "binary", "soft"):
+            image = _make_split_photo(256, 128)
+            if mode != "opaque":
+                alpha = np.arange(256, dtype=np.uint8)
+                if mode == "binary":
+                    alpha = np.where(alpha < 128, 0, 255).astype(np.uint8)
+                image.putalpha(Image.fromarray(np.tile(alpha, (128, 1))))
+            with self.subTest(mode=mode), patch.object(
+                studio_compression, "_png_bytes", wraps=studio_compression._png_bytes
+            ) as encode:
+                data = studio_compression._palette_png(image, 64)
+                self.assertEqual(encode.call_args.kwargs["compress_level"], 4)
+                with Image.open(io.BytesIO(data)) as decoded:
+                    self.assertEqual(decoded.convert("RGBA").getchannel("A").tobytes(),
+                                     image.convert("RGBA").getchannel("A").tobytes())
+
     def test_shared_png_reduction_preserves_soft_edges_and_compact_size(self):
         # A noisy gradient with a transparent border and a translucent ring.
         rng = np.random.default_rng(412)
@@ -1552,6 +1638,47 @@ class StudioAPITest(unittest.TestCase):
             with patch.object(Path, "unlink", side_effect=OSError("busy")):
                 self.assertFalse(_result_thumbnail(b"bad image", path))
             self.assertFalse(path.exists())
+
+    def test_restored_overlimit_retries_keep_each_snapshot_and_successful_bytes(self):
+        recipe = default_recipe()
+        recipe["resize_crop"].update(enabled=True, mode="percent", percent=100)
+        recipe["compression"].update(output_format="png", target_kb=10)
+        path = "/api/studio/batches"
+        created = self.client.post(path, json={"recipe": recipe, "expected_count": 3, "auto_process": False}).json()
+        batch_id = created["batch_id"]
+        path += "/" + batch_id
+        noise = Image.fromarray(np.random.default_rng(71).integers(0, 256, (128, 144, 3), dtype=np.uint8))
+        for i in (1, 2, 3):
+            data = _encode_image(_make_split_photo(128, 100) if i == 1 else noise)
+            response = self.client.put(f"{path}/items/{i}", files={"file": ("img.png", data, "image/png")},
+                                       data={"override": json.dumps({"resize_crop": {"rotate": 90},
+                                                                     "compression": {"enabled": True}})})
+            self.assertEqual(response.status_code, 200, response.text)
+        self.client.post(path + "/start")
+        first = self._wait_batch_done(batch_id)
+        self.assertEqual((first["succeeded"], first["failed"]), (1, 2), first)
+        self.assertTrue(all("体积超限" in row["error"] for row in first["items"][1:]))
+        original = self.client.get(path + "/items/1/output").content
+        for payload, code in [({"indices": [2, 1], "retry_output": "unlimited"}, 409),
+                              ({"indices": [2], "retry_output": "gif"}, 400),
+                              ({"indices": [2], "retry_output": "jpeg", "recipe": recipe}, 400)]:
+            self.assertEqual(self.client.post(path + "/retry", json=payload).status_code, code)
+        for index, mode in [(2, "unlimited"), (3, "jpeg")]:
+            retry = self.client.post(path + "/retry", json={"indices": [index], "retry_output": mode})
+            self.assertEqual(retry.status_code, 200, retry.text)
+            final = self._wait_batch_done(batch_id)
+            self.assertEqual(final["succeeded"], index, final)
+            row = final["items"][index - 1]
+            self.assertEqual((row["width"], row["height"]), (128, 144))
+            if mode == "unlimited":
+                self.assertEqual((row["format"], row["target_kb"]), ("png", None))
+                out = self.client.get(path + "/items/2/output").content
+                with Image.open(io.BytesIO(out)) as result:
+                    self.assertEqual(result.tobytes(), noise.transpose(Image.Transpose.ROTATE_270).tobytes())
+            else:
+                self.assertEqual((row["format"], row["target_kb"]), ("jpeg", 10))
+                self.assertLess(row["output_bytes"], 10000)
+        self.assertEqual(self.client.get(path + "/items/1/output").content, original)
 
     def test_bulk_retry_updates_only_failed_rows_and_recent_tasks_respect_account(self):
         recipe = default_recipe()

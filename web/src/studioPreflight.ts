@@ -1,5 +1,5 @@
 import { resolveCanvasDimensions, validateCanvasDimensions } from './studioCanvas'
-import { mergeRecipeOverride, type StudioEditState, type StudioRecipe } from './studioRecipe'
+import { mergeRecipeOverride, patchRecipeForRetry, withoutCompressionLimit, type StudioEditState, type StudioRecipe } from './studioRecipe'
 
 export interface StudioLimits {
   max_files: number
@@ -20,6 +20,7 @@ export interface PreflightResult {
   usable: number
   flattenCount?: number
   solidCount?: number
+  opaquePngCount?: number
 }
 
 const formats: Record<string, string> = {
@@ -41,7 +42,7 @@ export function importIssue(file: File, limits?: StudioLimits) {
 // VP8X stores the alpha flag at bit 4, lossless VP8L at bit 28 of its size word.
 // Read only the header for naming, never a full image or canvas pixel buffer.
 export async function webpHasAlpha(file: File): Promise<boolean> {
-  if (!/\.webp$/i.test(file.name)) return false
+  if (!isWebp(file)) return false
   const bytes = new Uint8Array(await file.slice(0, 25).arrayBuffer())
   const chunk = String.fromCharCode(...bytes.slice(12, 16))
   return chunk === 'VP8X' ? !!(bytes[20] & 16) : chunk === 'VP8L' && !!(bytes[24] & 16)
@@ -49,19 +50,20 @@ export async function webpHasAlpha(file: File): Promise<boolean> {
 
 // A channel may be fully opaque. Only the rendered file determines actual coverage.
 const alphaHeaders = new WeakMap<File, boolean>()
+const isWebp = (file: File) => file.type === 'image/webp' || /\.webp$/i.test(file.name)
+const isPng = (file: File) => file.type === 'image/png' || /\.png$/i.test(file.name)
 export async function mayHaveAlpha(file: File): Promise<boolean> {
   const cached = alphaHeaders.get(file)
   if (cached !== undefined) return cached
   let possible = false
-  if (file.type === 'image/png' || /\.png$/i.test(file.name)) {
+  if (isPng(file)) {
+    possible = true // A truncated/unknown header must never trigger a JPG suggestion.
     const view = new DataView(await file.slice(0, 65536).arrayBuffer())
     if (view.byteLength >= 33 && view.getUint32(0) === 0x89504e47) {
       const type = view.getUint8(25)
-      possible = type === 4 || type === 6
-      if (!possible) {
+      if (type === 0 || type === 2 || type === 3) {
         // Look for palette/colour-key transparency before IDAT. A long metadata
         // chunk can put tRNS beyond the bounded read, so err on the safe side.
-        possible = true
         for (let pos = 33; pos + 8 <= view.byteLength; pos += 12 + view.getUint32(pos)) {
           const tag = view.getUint32(pos + 4)
           if (tag === 0x74524e53) break // tRNS
@@ -69,9 +71,30 @@ export async function mayHaveAlpha(file: File): Promise<boolean> {
         }
       }
     }
-  } else if (/\.webp$/i.test(file.name)) possible = await webpHasAlpha(file)
+  } else if (isWebp(file)) possible = await webpHasAlpha(file)
   alphaHeaders.set(file, possible)
   return possible
+}
+
+// Hidden file-export choices must not flatten a template or change an opaque image's format.
+// Original PNG already preserves alpha. Transparent padding and WebP alpha need PNG explicitly.
+export async function workbenchSubmission(queue: QueueSource[], editor: StudioEditState, signal: AbortSignal) {
+  const unlimited = withoutCompressionLimit(editor.recipe, editor.overrides)
+  const state = patchRecipeForRetry(unlimited.recipe, unlimited.overrides, {
+    output_format: 'original', preserve_format: true,
+  })
+  for (const { uid, file } of queue) {
+    signal.throwIfAborted()
+    const override = state.overrides[uid]
+    const crop = { ...state.recipe.resize_crop, ...override?.resize_crop }
+    const padded = crop.enabled && crop.mode !== 'original' && crop.fit === 'contain' && crop.background_color === 'transparent'
+    if (padded || (isWebp(file) && await mayHaveAlpha(file).catch(() => true))) {
+      state.overrides[uid] = { ...override, compression: {
+        ...override?.compression, enabled: false, output_format: 'png', preserve_format: false,
+      } }
+    }
+  }
+  return state
 }
 
 export function sizeIssue(size: SourceSize, recipe: StudioRecipe, maxPixels: number) {
@@ -157,7 +180,7 @@ async function checkSettings(groups: Map<string, Set<string>>, compression: Stud
 export async function preflightBatch(
   queue: QueueSource[], state: StudioEditState, limits: StudioLimits, temp: Map<string, File>,
   logos: Set<string>, signal: AbortSignal, progress: (done: number) => void, defaultFontId = '',
-  checkOriginal?: (sources: QueueSource[]) => string,
+  checkOriginal?: (sources: QueueSource[]) => string, pngSuggestions: 'limited' | 'all' = 'all',
 ): Promise<PreflightResult> {
   const problems = new Map<string, string>()
   const groups = new Map<string, Set<string>>()
@@ -186,6 +209,7 @@ export async function preflightBatch(
   let bytes = 0
   let flattenCount = 0
   let solidCount = 0
+  let opaquePngCount = 0
   let cursor = 0
   let done = 0
   const worker = async () => {
@@ -218,6 +242,11 @@ export async function preflightBatch(
           const rc = recipe.resize_crop
           const padded = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain'
           const solid = padded && rc.background_color !== 'transparent'
+          const { output_format, enabled } = recipe.compression
+          if (!reason && isPng(source.file) && (output_format === 'png' || output_format === 'original')
+            && (!padded || solid) && (enabled || (pngSuggestions === 'all' && source.file.size >= 400_000)) && !await mayHaveAlpha(source.file)) {
+            opaquePngCount++
+          }
           const jpeg = recipe.compression.output_format === 'jpeg'
             || (recipe.compression.output_format === 'original' && !!recipe.compression.preserve_format
               && /\.(jpe?g|jpe|jfif)$/i.test(source.file.name))
@@ -248,5 +277,6 @@ export async function preflightBatch(
   const usable = queue.length - issues.length
   const error = usable > limits.max_files ? `每批最多 ${limits.max_files} 张，请分批处理`
     : bytes > limits.max_batch_bytes ? '整批图片与水印合计超过上传上限，请分批处理' : undefined
-  return { issues, usable, error, ...(flattenCount ? { flattenCount } : {}), ...(solidCount ? { solidCount } : {}) }
+  return { issues, usable, error, ...(flattenCount ? { flattenCount } : {}), ...(solidCount ? { solidCount } : {}),
+    ...(opaquePngCount ? { opaquePngCount } : {}) }
 }

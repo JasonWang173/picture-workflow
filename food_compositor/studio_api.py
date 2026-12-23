@@ -1683,6 +1683,13 @@ class StudioJobs:
             overrides = payload.get("overrides", {})
             if not isinstance(overrides, dict) or not set(overrides).issubset({str(i) for i in indices}):
                 raise HTTPException(status_code=400, detail="单图微调序号无效")
+            # Restored batches have no editor snapshot in the browser. Apply
+            # only this output change to each saved recipe and sparse override.
+            retry_output = payload.get("retry_output")
+            if retry_output is not None and (
+                retry_output not in ("unlimited", "jpeg") or "recipe" in payload or overrides
+            ):
+                raise HTTPException(status_code=400, detail="超限重试设置无效")
             try:
                 recipe = validate_recipe(payload["recipe"]) if "recipe" in payload else None
                 patches = {k: validate_override(v) for k, v in overrides.items()}
@@ -1692,7 +1699,7 @@ class StudioJobs:
             batch_dir, _ = self._owned_state(batch_id, request)
             with self.lock(batch_id):
                 state = self._read_state(batch_dir)
-                if state["status"] == "cancelling" or (recipe and state["status"] not in _FINISHED_STATUSES):
+                if state["status"] == "cancelling" or ((recipe or retry_output) and state["status"] not in _FINISHED_STATUSES):
                     raise HTTPException(status_code=409, detail="请等待当前批次结束后再重试")
                 versions = state.setdefault("retry_recipes", {})
                 if recipe is not None:
@@ -1705,6 +1712,14 @@ class StudioJobs:
                         raise HTTPException(status_code=404, detail="图片序号不存在")
                     if item["status"] not in {"failed", "cancelled"}:
                         raise HTTPException(status_code=409, detail="仅失败或已取消的图片支持重试")
+                    if retry_output:
+                        if item["status"] != "failed" or "体积超限" not in (item.get("error") or ""):
+                            raise HTTPException(status_code=409, detail="仅支持重做因体积超限失败的图片")
+                        updated = dict(item.get("override") or {})
+                        change = ({"enabled": False} if retry_output == "unlimited" else
+                                  {"output_format": "jpeg", "preserve_format": False})
+                        updated["compression"] = {**updated.get("compression", {}), **change}
+                        item["override"] = updated
                     if not _safe_child_path(batch_dir / "inputs", item["input_file"]).is_file():
                         raise HTTPException(status_code=410, detail="原图文件已清理，请重新上传")
                     if recipe is not None:

@@ -443,6 +443,121 @@ test('preflight checks every image using its own edits, deduplicates glyphs and 
   }
 })
 
+test('handoff and retry patch compression on copies without erasing per-image formats or edits', () => {
+  const recipe = recipeMod.createDefaultRecipe()
+  recipe.compression.preserve_format = true
+  const overrides = {
+    a: { compression: { enabled: true, target_kb: 410, strategy: 'compact', output_format: 'png', preserve_format: false } },
+    b: { resize_crop: { rotate: 90 } },
+    c: { compression: { enabled: false, output_format: 'webp' }, texts: { title: { content: '原文' } } },
+  }
+  const before = structuredClone({ recipe, overrides })
+  const unlimited = recipeMod.withoutCompressionLimit(recipe, overrides)
+  assert.deepEqual(unlimited.recipe.compression, { ...recipe.compression, enabled: false })
+  assert.deepEqual(unlimited.overrides.a.compression, { ...overrides.a.compression, enabled: false })
+  assert.deepEqual(unlimited.overrides.b, overrides.b)
+  assert.deepEqual(unlimited.overrides.c, overrides.c)
+  const patch = { output_format: 'jpeg', preserve_format: false }
+  const jpeg = recipeMod.patchRecipeForRetry(recipe, overrides, patch)
+  for (const key of Object.keys(overrides)) {
+    const original = recipeMod.mergeRecipeOverride(recipe, overrides[key])
+    assert.deepEqual(recipeMod.mergeRecipeOverride(jpeg.recipe, jpeg.overrides[key]),
+      { ...original, compression: { ...original.compression, ...patch } })
+  }
+  assert.deepEqual({ recipe, overrides }, before)
+})
+
+test('direct handoff protects transparent padding and WebP alpha independently of file export settings', async () => {
+  const recipe = recipeMod.createDefaultRecipe()
+  recipe.compression.output_format = 'jpeg'
+  const editor = { recipe, overrides: {
+    padded: { resize_crop: { enabled: true, fit: 'contain', background_color: 'transparent' } },
+    transparent: { compression: { enabled: true, target_kb: 210, output_format: 'jpeg' } },
+    opaque: { compression: { enabled: false, output_format: 'png' } },
+  } }
+  const webp = (uid, chunk, alpha) => {
+    const header = Buffer.alloc(25)
+    header.write(chunk, 12)
+    if (alpha) header[chunk === 'VP8L' ? 24 : 20] = 16
+    return { uid, file: new File([header], uid + '.webp') }
+  }
+  const queue = [
+    { uid: 'padded', file: new File(['x'], 'padded.jpg') },
+    { uid: 'plain', file: new File(['x'], 'plain.jpg') },
+    webp('opaque', 'VP8L', false), webp('transparent', 'VP8X', true), webp('lossless', 'VP8L', true),
+  ]
+  const original = structuredClone(editor)
+  const state = await checks.workbenchSubmission(queue, editor, new AbortController().signal)
+  for (const { uid } of queue) {
+    const { compression } = recipeMod.mergeRecipeOverride(state.recipe, state.overrides[uid])
+    assert.equal(compression.enabled, false)
+    const keep = uid === 'plain' || uid === 'opaque'
+    assert.equal(compression.output_format, keep ? 'original' : 'png')
+    assert.equal(compression.preserve_format, keep)
+  }
+  assert.equal(state.overrides.transparent.compression.target_kb, 210)
+  assert.deepEqual(editor, original)
+  await assert.rejects(checks.workbenchSubmission(queue, editor, AbortSignal.abort()), { name: 'AbortError' })
+})
+
+test('PNG suggestions use effective output, the 400000-byte boundary and bounded, conclusive alpha headers', async () => {
+  const recipe = recipeMod.createDefaultRecipe()
+  recipe.compression.preserve_format = true
+  const limits = { max_file_bytes: 1e6, max_pixels: 3e7, max_files: 20, max_batch_bytes: 1e7, formats: ['PNG'] }
+  const source = (uid, type, chunk, length = 400000) => {
+    const bytes = Buffer.alloc(length)
+    bytes.write('89504e470d0a1a0a0000000d49484452', 'hex')
+    bytes[25] = type
+    bytes.write(chunk, 37)
+    if (chunk === 'iTXt') {
+      bytes.writeUInt32BE(65536, 33)
+      bytes.write('tRNS', 65581)
+    }
+    const file = new File([bytes], uid + '.PNG', { type: 'image/png' })
+    const slice = file.slice.bind(file)
+    file.slice = (start, end) => { assert.deepEqual([start, end], [0, 65536]); return slice(start, end) }
+    return { uid, file, name: file.name, url: uid }
+  }
+  const queue = [source('rgb', 2, 'IDAT'), source('gray', 0, 'IDAT', 399999), source('palette', 3, 'IDAT'),
+    source('alpha', 6, 'IDAT'), source('indexed', 3, 'tRNS'), source('key', 2, 'tRNS'), source('long', 2, 'iTXt'),
+    source('unknown', 5, 'IDAT'), source('gray-alpha', 4, 'IDAT')]
+  const savedImage = globalThis.Image
+  const savedFetch = globalThis.fetch
+  const submitted = []
+  try {
+    globalThis.Image = class { set src(_) { this.naturalWidth = 1080; this.naturalHeight = 1920; this.onload() } }
+    globalThis.fetch = async (_, opts) => {
+      const { compression } = JSON.parse(opts.body)
+      submitted.push(compression)
+      return Response.json({ compression: { preserve_format: false, ...compression }, missing: {}, unavailable: [],
+        target_bytes: compression.enabled ? compression.target_kb * 1000 : null })
+    }
+    const inspect = (state, hints) => checks.preflightBatch(queue, state, limits, new Map(), new Set(),
+      new AbortController().signal, () => {}, '', undefined, hints)
+    assert.equal((await inspect({ recipe, overrides: {} })).opaquePngCount, 3)
+    const unlimited = recipeMod.withoutCompressionLimit(recipe, {})
+    assert.equal((await inspect(unlimited)).opaquePngCount, 2)
+    assert.equal((await inspect(unlimited, 'limited')).opaquePngCount, undefined)
+    assert.equal((await inspect({ ...unlimited, overrides: { gray: { compression: { enabled: true } } } }, 'limited')).opaquePngCount, 1)
+    const overrides = {
+      rgb: { resize_crop: { enabled: true, mode: 'percent', percent: 100, fit: 'contain', background_color: 'transparent' } },
+      palette: { compression: { output_format: 'jpeg', enabled: true } },
+      gray: { compression: { output_format: 'png', enabled: true } },
+    }
+    assert.equal((await inspect({ recipe, overrides })).opaquePngCount, 1)
+    submitted.length = 0
+    const result = await inspect(recipeMod.withoutCompressionLimit(recipe, overrides))
+    assert.equal(result.usable, queue.length)
+    assert.equal(result.opaquePngCount, undefined)
+    assert.equal(submitted.length, 3)
+    assert.ok(submitted.every(c => !c.enabled))
+  } finally {
+    globalThis.fetch = savedFetch
+    if (savedImage) globalThis.Image = savedImage
+    else delete globalThis.Image
+  }
+})
+
 test('PNG alpha warnings inspect the RGBA and palette header, results label actual transparency separately', async () => {
   function file(type, chunk) {
     const bytes = Buffer.alloc(64)

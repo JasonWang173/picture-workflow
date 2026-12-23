@@ -418,6 +418,22 @@ export interface StudioEditState {
   overrides: Record<string, ImageOverride>
 }
 
+/** A submission snapshot. Sparse overrides win over the recipe, so patch both. */
+export function patchRecipeForRetry(
+  recipe: StudioRecipe, overrides: Record<string, ImageOverride>, patch: Partial<CompressionConfig>,
+): StudioEditState {
+  return {
+    recipe: { ...recipe, compression: { ...recipe.compression, ...patch } },
+    overrides: Object.fromEntries(Object.entries(overrides).map(([uid, override]) => [
+      uid, override.compression ? { ...override, compression: { ...override.compression, ...patch } } : override,
+    ])),
+  }
+}
+
+export function withoutCompressionLimit(recipe: StudioRecipe, overrides: Record<string, ImageOverride>) {
+  return patchRecipeForRetry(recipe, overrides, { enabled: false })
+}
+
 function setOverride(state: StudioEditState, uid: string, value?: ImageOverride): StudioEditState {
   const overrides = { ...state.overrides }
   const clean = pruneEmptyOverride(value)

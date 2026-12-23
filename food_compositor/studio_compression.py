@@ -135,8 +135,18 @@ def _png_bytes(image: Image.Image, **options: Any) -> bytes:
     return buf.getvalue()
 
 
-def _palette_png(image: Image.Image, colors: int) -> bytes:
+def _palette_png(image: Image.Image, colors: int, *, limit: int | None = None) -> bytes:
     """Quantize color separately. Never average clear, translucent and opaque alpha."""
+    def encode(pixels: Image.Image, **options: Any) -> bytes:
+        data = _png_bytes(pixels, compress_level=4, **options)
+        # A small zlib size difference must not cost an entire palette tier.
+        # Repack the same indexed pixels, without running the quantizer again.
+        if limit is not None and limit <= len(data) < int(limit * 1.15):
+            tight = _png_bytes(pixels, compress_level=6, **options)
+            if len(tight) < len(data):
+                return tight
+        return data
+
     alpha = image.getchannel("A") if image.mode == "RGBA" else None
     rgb = image.convert("RGB") if alpha else image
     if alpha:
@@ -147,32 +157,57 @@ def _palette_png(image: Image.Image, colors: int) -> bytes:
     palette = sample.quantize(colors=colors)
     indexed = rgb.quantize(palette=palette, dither=Image.Dither.NONE)
     if alpha is None:
-        return _png_bytes(indexed)
+        return encode(indexed)
     if not any(alpha.histogram()[1:255]):
         # The palette has <=255 colors, leaving a dedicated transparent index.
         indexed.paste(255, mask=alpha.point([255] + [0] * 255))
         table = indexed.getpalette()
         indexed.putpalette(table + [0] * (768 - len(table)))
-        return _png_bytes(indexed, transparency=255)
+        return encode(indexed, transparency=255)
     # Semi-transparent edges retain their exact alpha values and unassociated RGB.
     result = indexed.convert("RGB")
     result.putalpha(alpha)
-    return _png_bytes(result)
+    return encode(result)
 
 
 def _png(image: Image.Image, compact: bool, limit: int, first: bool, last: bool) -> Encoded:
     if first:
-        lossless = _png_bytes(image, optimize=True)
+        lossless = _png_bytes(image, compress_level=1)
         if len(lossless) < limit:
             return Encoded(lossless, 100)
+        # Flat graphics and gradients can shrink by more than 3x at level 9.
+        # Keep the old lossless chance for highly compressible canvases, while
+        # skipping the expensive scan on dense, far-over-budget photographs.
+        raw_size = image.width * image.height * len(image.getbands())
+        compressible = len(lossless) <= raw_size // 8 and len(lossless) < limit * 5
+        near_limit = len(lossless) < int(limit * 1.15)
         del lossless
+        if near_limit or compressible:
+            tight = _png_bytes(image, optimize=True)
+            if len(tight) < limit:
+                return Encoded(tight, 100)
+            del tight
     # A shared 64-color probe drives reductions. Otherwise a 32-color probe
     # can produce a larger compact canvas and invert the two final file sizes.
     best = previous = None
     palette = 64
     for count in ((255, 128, 64) if first else (64, 128, 255)):
         check_cancelled()
-        data = _palette_png(image, count)
+        data = _palette_png(image, count, limit=limit)
+        if first and count == 255 and len(data) >= int(limit * 1.35):
+            # Use the same reduction estimate as the sequential search. Only
+            # spend time on 128 if the smaller palette fits at this size.
+            del data
+            check_cancelled()
+            data = _palette_png(image, 64, limit=limit)
+            if len(data) < limit:
+                best = data
+                check_cancelled()
+                richer = _palette_png(image, 128, limit=limit)
+                if len(richer) < limit:
+                    previous, best, palette = data, richer, 128
+                del richer
+            break
         if len(data) < limit:
             previous, best, palette = best if compact else None, data, count
             if first:
@@ -184,10 +219,10 @@ def _png(image: Image.Image, compact: bool, limit: int, first: bool, last: bool)
             return Encoded(data)
         best = data
     if compact:
-        # Reuse the adjacent palette on a reduced canvas. At most one new
+        # Reuse the adjacent palette if already measured. At most one new
         # candidate is needed, including for a size-locked 32-color fallback.
         del data
-        smaller = previous or _palette_png(image, (palette + 1) // 2)
+        smaller = previous or _palette_png(image, (palette + 1) // 2, limit=limit)
         if len(smaller) < len(best):
             best = smaller
     return Encoded(best)
