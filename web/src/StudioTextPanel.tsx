@@ -87,12 +87,12 @@ export function NumberBox({ label, value, min, max, change, unit }: {
   )
 }
 
-export function Slider({ label, value, min = 0, max = 100, unit, change }: {
-  label: string; value: number; min?: number; max?: number; unit?: string; change: (v: number) => void
+export function Slider({ label, caption, value, min = 0, max = 100, unit, change }: {
+  label: string; caption?: string; value: number; min?: number; max?: number; unit?: string; change: (v: number) => void
 }) {
   return (
     <div className="studio-style-row">
-      <span>{label}</span>
+      <span>{caption ?? label}</span>
       <input className="studio-range" type="range" aria-label={label + '滑杆'} min={min} max={max}
         value={value} onChange={(e) => change(e.target.valueAsNumber)} />
       <NumberBox label={label} value={value} min={min} max={max} change={change} unit={unit} />
@@ -136,10 +136,10 @@ function Effect({ label, enabled, change, children }: {
   )
 }
 
-export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryFont, width, height, update, duplicate, close }: {
+export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryFont, width, height, update, duplicate, close, remove }: {
   layer: TextLayer; fonts: StudioFontInfo[]; defaultFontId: string; width: number; height: number
   fontState?: FontState; retryFont: (font: StudioFontInfo) => void
-  update: (patch: TextOverride) => void; duplicate?: () => void; close: () => void
+  update: (patch: TextOverride) => void; duplicate?: () => void; close: () => void; remove?: () => void
 }) {
   const [libraryOpen, setLibraryOpen] = useState(false)
   const [effect, setEffect] = useState<'stroke' | 'background' | 'shadow'>('stroke')
@@ -173,6 +173,8 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
         <button type="button" className="studio-icon" aria-label="返回工具列表" onClick={close}><ArrowLeft size={17} /></button>
         <strong>文字属性</strong>
         {duplicate && <button type="button" className="studio-icon" title="复制文字" onClick={duplicate}><Copy size={16} /></button>}
+        {remove && <button type="button" className="studio-icon" title="删除图层 (Delete)" aria-label="删除图层"
+          onClick={remove}><Trash2 size={16} /></button>}
       </div>
       <div className="studio-inspector-content">
         <section className="studio-style-block">
@@ -232,6 +234,19 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
             <Slider label="投影浓度" value={Math.round(layer.shadow_opacity * 100)} unit="%" change={(n) => update({ shadow_enabled: true, shadow_opacity: n / 100 })} />
           </Effect>}
         </div>
+        <section className="studio-style-block studio-stretch">
+          <div className="studio-field-row"><strong>排版与拉伸</strong>
+            <button type="button" className="studio-reset-scale"
+              disabled={(layer.stretch_x ?? 1) === 1 && (layer.stretch_y ?? 1) === 1}
+              onClick={() => update({ stretch_x: 1, stretch_y: 1 })}>恢复比例</button>
+          </div>
+          <Slider label="最大宽度" min={10} value={layer.max_width_pct} unit="%" change={max_width_pct => update({ max_width_pct })} />
+          <Slider label="横向拉伸" min={40} max={250} value={Math.round((layer.stretch_x ?? 1) * 100)} unit="%"
+            change={n => update({ stretch_x: n / 100 })} />
+          <Slider label="纵向拉伸" min={40} max={250} value={Math.round((layer.stretch_y ?? 1) * 100)} unit="%"
+            change={n => update({ stretch_y: n / 100 })} />
+          <small>左右拖动调换行宽度，按住 Shift 拉伸字形。</small>
+        </section>
         <details className="studio-advanced">
           <summary>更多设置 · 位置、排版与水印</summary>
           <section className="studio-style-block">
@@ -243,7 +258,6 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
                 <option value="wrap">自动换行</option><option value="shrink">缩小字号</option>
               </select>
             </label>
-            <Slider label="最大宽度" min={10} value={layer.max_width_pct} unit="%" change={(max_width_pct) => update({ max_width_pct })} />
             {!layer.tile_enabled && <div className="studio-field-row">
               <div className="studio-anchor-grid studio-dots" aria-label="文字位置">
                 {ANCHOR_GRID.map(({ value, label }) => <button key={value} type="button" title={label} aria-label={label}

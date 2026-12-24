@@ -3,7 +3,7 @@ import {
   Plus, Redo2, RotateCcw, Stamp, Trash2, Type, Undo2, Upload, X,
 } from 'lucide-react'
 import {
-  useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode,
+  useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode,
 } from 'react'
 import {
   createPosterHistory, createPosterPage, deletePosterPage, duplicatePosterPage, insertPosterPage,
@@ -14,7 +14,8 @@ import {
   canRedo, canUndo, clamp, createDefaultText, createDefaultWatermark, moveStudioLayer,
   pushHistory, redoHistory, replaceHistoryPresent, undoHistory, type TextLayer, type WatermarkLayer,
 } from './studioRecipe'
-import { validateCanvasDimensions, type StudioFontInfo } from './studioCanvas'
+import { isTextEntryElement, nudgeLayer, watermarkHeight } from './studioTransform'
+import { validateCanvasDimensions, type CanvasHitBox, type StudioFontInfo } from './studioCanvas'
 import type { StudioLimits } from './studioPreflight'
 import type { FontState } from './studioFonts'
 import type { StudioLogoRecord } from './studioRequest'
@@ -110,6 +111,8 @@ export default function PosterDesigner(props: Props) {
   const index = pages.findIndex(p => p.id === activeId)
   const page = pages[index]
   const recipe = pageToStudioRecipe(page)
+  const selectedBox = useRef<CanvasHitBox | null>(null)
+  const [dropping, setDropping] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
   const text = page.texts.find(layer => layer.id === selected)
   const image = page.watermarks.find(layer => layer.id === selected)
@@ -140,6 +143,7 @@ export default function PosterDesigner(props: Props) {
   useLayoutEffect(() => {
     if (open) root.current?.focus({ preventScroll: true })
     slider.current = null
+    setDropping(false)
   }, [open])
   useEffect(() => {
     if (open && tool === '页面') activeCard.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -159,6 +163,28 @@ export default function PosterDesigner(props: Props) {
       return next.size === old.size ? old : next
     })
   }, [logos])
+  useEffect(() => {
+    // A removed thumbnail can still be needed for export, undo or redo on any page.
+    if (files.current.size <= assets.length) return
+    const keep = new Set(assets.map(asset => asset.key))
+    for (const doc of [...history.past, history.present, ...history.future]) {
+      for (const p of doc.pages) {
+        for (const wm of p.watermarks) if (wm.source_type === 'temp') keep.add(wm.asset_key)
+      }
+    }
+    const expired = [...files.current.keys()].filter(key => !keep.has(key))
+    if (!expired.length) return
+    for (const key of expired) {
+      const url = images.get('temp:' + key)?.src
+      if (url && urls.current.delete(url)) URL.revokeObjectURL(url)
+      files.current.delete(key)
+    }
+    setImages(prev => {
+      const next = new Map(prev)
+      for (const key of expired) next.delete('temp:' + key)
+      return next
+    })
+  }, [assets, history, images])
   useEffect(() => {
     const owned = urls.current
     return () => { for (const url of owned) URL.revokeObjectURL(url) }
@@ -200,12 +226,19 @@ export default function PosterDesigner(props: Props) {
     function keydown(e: KeyboardEvent) {
       const el = e.target
       if (e.isComposing || e.defaultPrevented || root.current?.querySelector('dialog[open]') ||
-        (el instanceof HTMLElement && (el.isContentEditable || el.closest('textarea,input,select,dialog')))) return
+        isTextEntryElement(el) || (el instanceof HTMLElement && el.closest('dialog'))) return
       const key = e.key.toLowerCase()
       if ((e.ctrlKey || e.metaKey) && (key === 'z' || key === 'y')) {
         travel(key === 'y' || e.shiftKey)
       } else if ((key === 'delete' || key === 'backspace') && layer && !layer.locked) {
         remove(layer.id)
+      } else if (key.startsWith('arrow') && !e.ctrlKey && !e.metaKey && !e.altKey && layer && !layer.locked) {
+        const box = selectedBox.current
+        if (!box || box.id !== layer.id) return
+        const step = e.shiftKey ? 10 : 1
+        const dx = key === 'arrowleft' ? -step : key === 'arrowright' ? step : 0
+        const dy = key === 'arrowup' ? -step : key === 'arrowdown' ? step : 0
+        change(layer.id, nudgeLayer(box, page.width, page.height, dx, dy), false)
       } else if (key === 'escape') {
         const menu = root.current?.querySelector('details[open]')
         if (menu) menu.removeAttribute('open')
@@ -247,11 +280,14 @@ export default function PosterDesigner(props: Props) {
       setError('每页最多 16 个图片或水印图层')
       return
     }
-    const added = layers.map((wm, i) => createDefaultWatermark({
-      anchor: 'center', offset_x_pct: 0, offset_y_pct: 0, opacity: 1,
-      scale_pct: wm.source_type === 'temp' ? 45 : 22,
-      ...wm, id: crypto.randomUUID(), z_index: top + i * 10,
-    }))
+    const added = layers.map((wm, i) => {
+      const offset = clamp((i - (layers.length - 1) / 2) * 4, -30, 30)
+      return createDefaultWatermark({
+        anchor: 'center', opacity: 1, scale_pct: wm.source_type === 'temp' ? 45 : 22,
+        ...wm, id: crypto.randomUUID(), z_index: top + i * 10,
+        offset_x_pct: wm.offset_x_pct ?? offset, offset_y_pct: wm.offset_y_pct ?? offset,
+      })
+    })
     patchPage({ watermarks: [...page.watermarks, ...added] })
     select(added[added.length - 1].id)
   }
@@ -262,9 +298,37 @@ export default function PosterDesigner(props: Props) {
     catch (err) { setError(err instanceof Error ? err.message : '素材操作失败') }
     finally { setLoading(false) }
   }
-  function upload(e: ChangeEvent<HTMLInputElement>, target: 'local' | 'logo' | 'replace') {
+  type UploadTarget = 'local' | 'logo' | 'replace'
+  function supported(file: File) {
+    return /\.(png|jpe?g|webp)$/i.test(file.name) && (!file.type || /^image\/(png|jpeg|webp)$/.test(file.type))
+  }
+  function upload(e: ChangeEvent<HTMLInputElement>, target: UploadTarget) {
     const inputs = Array.from(e.target.files ?? [])
     e.target.value = ''
+    addFiles(inputs, target)
+  }
+  function handleDrag(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer.types.includes('Files')) return
+    e.preventDefault()
+    const blocked = busy || !open || !!root.current?.querySelector('dialog[open]')
+    if (e.type === 'dragleave') {
+      if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setDropping(false)
+      return
+    }
+    if (e.type !== 'drop') {
+      e.dataTransfer.dropEffect = blocked ? 'none' : 'copy'
+      setDropping(!blocked)
+      return
+    }
+    setDropping(false)
+    if (blocked) return
+    const files = Array.from(e.dataTransfer.files)
+    const images = files.filter(supported)
+    if (!images.length) { setError('请拖入 PNG、JPG 或 WebP 图片'); return }
+    setTool('添加')
+    addFiles(images, 'local', files.length - images.length)
+  }
+  function addFiles(inputs: File[], target: UploadTarget, skipped = 0) {
     if (!inputs.length || busy) return
     void withLoading(async () => {
       if (target !== 'replace' && inputs.length + page.watermarks.length > POSTER_MAX_IMAGES) {
@@ -275,7 +339,7 @@ export default function PosterDesigner(props: Props) {
       const pending: string[] = []
       try {
         for (const file of inputs) {
-          if (!/\.(png|jpe?g|webp)$/i.test(file.name) || (file.type && !/^image\/(png|jpeg|webp)$/.test(file.type))) {
+          if (!supported(file)) {
             throw new Error('请选择 PNG、JPG 或 WebP 图片')
           }
           if (!file.size || file.size > Math.min(20 * 1024 * 1024, limits?.max_logo_bytes ?? Infinity)) {
@@ -313,6 +377,7 @@ export default function PosterDesigner(props: Props) {
           change(image.id, { source_type: 'temp', asset_key: additions[0].key, logo_id: '', enabled: true })
         } else {
           addImages(additions.map(a => ({ source_type: 'temp', asset_key: a.key })))
+          if (skipped) setError('已跳过 ' + skipped + ' 个不支持的文件，仅支持 PNG、JPG 和 WebP')
         }
       } catch (err) {
         for (const url of pending) URL.revokeObjectURL(url)
@@ -329,7 +394,8 @@ export default function PosterDesigner(props: Props) {
   const formats = 'image/png,image/jpeg,image/webp'
   const missing = image?.source_type === 'logo' && !logos.some(l => l.id === image.logo_id)
   const endSlide = () => { slider.current = null }
-  return <div className="poster-designer" ref={root} tabIndex={-1} hidden={!open}>
+  return <div className={'poster-designer' + (dropping ? ' is-dropping' : '')} ref={root} tabIndex={-1} hidden={!open}
+    onDragEnter={handleDrag} onDragOver={handleDrag} onDragLeave={handleDrag} onDrop={handleDrag}>
     {open && <>
       <header className="poster-top">
         <div className="studio-topbar-left">
@@ -393,10 +459,16 @@ export default function PosterDesigner(props: Props) {
             <small>支持多选 JPG、PNG、WebP，单张不超过 20 MB。</small>
             <h4>本次已添加的图片</h4>
             <div className="poster-gallery">
-              {assets.map(asset => <button type="button" key={asset.key} title={asset.name} disabled={!canImage}
-                onClick={() => addImages([{ source_type: 'temp', asset_key: asset.key }])}>
-                <img src={asset.url} alt={asset.name} loading="lazy" />
-              </button>)}
+              {assets.map(asset => <div className="poster-gallery-item" key={asset.key}>
+                <button type="button" className="poster-gallery-thumb" title={asset.name} disabled={!canImage}
+                  onClick={() => addImages([{ source_type: 'temp', asset_key: asset.key }])}>
+                  <img draggable={false} src={asset.url} alt={asset.name} loading="lazy" />
+                </button>
+                <button type="button" className="poster-gallery-delete" aria-label={'移除素材 ' + asset.name}
+                  title="从列表移除，保留画布图层" onClick={() => setAssets(prev => prev.filter(a => a.key !== asset.key))}>
+                  <X size={14} />
+                </button>
+              </div>)}
             </div>
           </>}
           {tool === '水印' && <>
@@ -405,12 +477,12 @@ export default function PosterDesigner(props: Props) {
             <h4>水印库</h4>
             {!logos.length && <small>上传后可在海报设计和图片批处理中重复使用。</small>}
             <div className="poster-gallery">
-              {logos.map(logo => <div key={logo.id}>
-                <button type="button" title={logo.name} disabled={!canImage}
+              {logos.map(logo => <div key={logo.id} className="poster-gallery-item">
+                <button type="button" className="poster-gallery-thumb" title={logo.name} disabled={!canImage}
                   onClick={e => placeLogo(logo, e.currentTarget.querySelector('img')!)}>
-                  <img src={logo.file_url} alt={logo.name} loading="lazy" />
+                  <img draggable={false} src={logo.file_url} alt={logo.name} loading="lazy" />
                 </button>
-                <button type="button" aria-label={'删除水印 ' + logo.name} title="从水印库删除"
+                <button type="button" className="poster-gallery-delete" aria-label={'删除水印 ' + logo.name} title="从水印库删除"
                   onClick={() => void withLoading(async () => { await props.removeLogo(logo) })}><Trash2 size={14} /></button>
               </div>)}
             </div>
@@ -433,7 +505,7 @@ export default function PosterDesigner(props: Props) {
               patchPage({ texts: next.texts, watermarks: next.watermarks })
             }} />}
         </aside>
-        <PosterCanvas key={page.id} page={page} resources={resources} selected={selected} select={select}
+        <PosterCanvas key={page.id} page={page} resources={resources} selected={selected} selectedBox={selectedBox} select={select}
           change={change} snap={snapping} pageNumber={index + 1} count={pages.length}
           actions={<>
             <button type="button" title="复制本页" disabled={!canPage} onClick={() => newPage(page)}><Copy size={17} /></button>
@@ -446,8 +518,9 @@ export default function PosterDesigner(props: Props) {
             <button type="button" className="studio-icon" title="关闭" onClick={close}><X size={16} /></button>
           </div> : text ? <StudioTextPanel key={text.id} layer={text} fonts={fonts} defaultFontId={defaultFontId}
             fontState={fontStates[text.font_id || defaultFontId]} retryFont={loadFont} width={page.width} height={page.height}
-            update={patch => change(text.id, patch)} duplicate={canText ? () => addText(text) : undefined} close={close} />
+            update={patch => change(text.id, patch)} remove={() => remove(text.id)} duplicate={canText ? () => addText(text) : undefined} close={close} />
           : image ? <StudioWatermarkPanel key={image.id} layer={image} missing={!!missing}
+            heightPct={watermarkHeight(image, images, page.width, page.height)} remove={() => remove(image.id)}
             update={patch => change(image.id, patch)} replace={() => replaceInput.current?.click()}
             duplicate={canImage ? () => addImages([{ ...image, offset_y_pct: shifted(image.offset_y_pct) }]) : undefined} close={close} />
           : <CanvasProperties key={page.id} page={page} update={patchPage} />}

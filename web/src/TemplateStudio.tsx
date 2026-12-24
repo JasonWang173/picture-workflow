@@ -1,6 +1,6 @@
 import {
   ArrowLeft, BookmarkPlus, Crop, Download, FileOutput, FolderOpen,
-  Grid2X2, History, ImagePlus, Images, Layers3, Minimize2, PanelRight, Redo2, RotateCw,
+  Grid2X2, History, ImagePlus, Images, Layers3, Minimize2, PanelRight, Redo2,
   ScanLine, SplitSquareHorizontal, Stamp, Trash2, Type, Undo2, ZoomIn, ZoomOut,
 } from 'lucide-react'
 import {
@@ -12,6 +12,8 @@ import { CopySettings, StudioLayers } from './StudioLayers'
 import { StudioResults } from './StudioResults'
 import { StudioRecent } from './StudioRecent'
 import PosterDesigner from './PosterDesigner.tsx'
+import { StudioHandles } from './StudioHandles'
+import { isTextEntryElement, transformLayer, watermarkHeight, type LayerHandle, type Layer } from './studioTransform'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
 import { useStudioPreview } from './useStudioPreview'
@@ -126,7 +128,6 @@ const tools = [
   ['watermarks', '水印', Stamp], ['layers', '图层', Grid2X2], ['compression', '文件', FileOutput],
 ] as const
 type CategoryTab = typeof tools[number][0]
-type TextHandle = 'nw' | 'ne' | 'sw' | 'se' | 'rotate'
 type WriteReceipt = { stage: WriteStage; original: string; target: string }
 type RenderedState = { editor: StudioEditState; recipe: StudioRecipe; override?: ImageOverride }
 
@@ -327,8 +328,8 @@ export default function TemplateStudio({
     kind: 'watermark' | 'text' | 'crop'
     id?: string
     anchor?: AnchorPoint
-    handle?: TextHandle
-    startScalePct?: number
+    handle?: LayerHandle
+    original?: { box: CanvasHitBox; layer: Layer }
     rotation?: number
     moved: boolean
     elemW: number
@@ -727,15 +728,24 @@ export default function TemplateStudio({
     setNotice('已重置当前图片的局部微调')
   }, [selectedUid, editState.overrides, commitEdit])
 
+  const removeSelected = useCallback(() => {
+    if (!selectedCanvasLayer) return
+    const { kind, id } = selectedCanvasLayer
+    const group = kind === 'text' ? 'texts' : 'watermarks'
+    const layer = effectiveRecipe[group].find(item => item.id === id)
+    if (!layer || layer.locked) return
+    commitEdit(prev => removeStudioLayer(prev, selectedUid, perImageMode, group, id))
+    setInlineEdit(null)
+    setSelectedCanvasLayer(null)
+    setLayerBox(null)
+  }, [selectedCanvasLayer, effectiveRecipe, selectedUid, perImageMode, commitEdit])
+
   // ---- Keyboard shortcuts: Undo/Redo & Prev/Next image ----
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target instanceof HTMLElement ? event.target : null
-      const isEditable =
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
-
+      const isEditable = isTextEntryElement(target)
       if (event.isComposing || overwriteOpen || resultExportOpen || folderInputs || target?.closest('dialog')) return
       if (saveAllOpen || saveRecipeOpen || recentOpen) {
         if (event.key === 'Escape' && !event.isComposing) setRecentOpen(false)
@@ -745,7 +755,13 @@ export default function TemplateStudio({
         }
         return
       }
-      if (batchViewOpen) return
+      if (batchViewOpen || copyOpen || event.defaultPrevented) return
+      if (!isEditable && selectedCanvasLayer && !batchRunning && !exportBusy &&
+          (event.key === 'Delete' || event.key === 'Backspace')) {
+        event.preventDefault()
+        removeSelected()
+        return
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z' && !isEditable) {
         event.preventDefault()
         if (event.shiftKey) setHistory((h) => redoHistory(h))
@@ -770,7 +786,8 @@ export default function TemplateStudio({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen, overwriteOpen, folderInputs, resultExportOpen, batchViewOpen])
+  }, [open, queue, selectedUid, saveAllOpen, saveRecipeOpen, recentOpen, overwriteOpen, folderInputs, resultExportOpen, batchViewOpen,
+    copyOpen, selectedCanvasLayer, batchRunning, exportBusy, removeSelected])
 
   // ---- Import / Queue management ----
   const appendFiles = (files: StudioInput[]) => {
@@ -928,16 +945,17 @@ export default function TemplateStudio({
     }
   }
 
-  const startLayerTransform = (event: ReactPointerEvent<HTMLButtonElement>, handle: TextHandle) => {
+  const startLayerTransform = (event: ReactPointerEvent<HTMLButtonElement>, handle: LayerHandle) => {
     const layer = layerBox?.kind === 'text' ? activeTxt : activeWm
     if (!layerBox || !layer || layer.locked || !canvasRef.current || !event.isPrimary || event.button !== 0) return
     event.preventDefault()
     const pt = pointerToLogical(event)
     if (!pt) return
+    canvasRef.current.focus({ preventScroll: true })
     canvasRef.current.setPointerCapture(event.pointerId)
     dragStateRef.current = {
       moved: false, handle, id: layer.id, kind: layerBox.kind, anchor: layer.anchor,
-      startScalePct: 'font_size_pct' in layer ? layer.font_size_pct : layer.scale_pct, rotation: layer.rotation,
+      original: { box: layerBox, layer }, rotation: layer.rotation,
       elemW: layerBox.w, elemH: layerBox.h, startElemX: layerBox.x, startElemY: layerBox.y,
       startPointerX: pt.x, startPointerY: pt.y, startOffsetX: 0, startOffsetY: 0,
     }
@@ -958,42 +976,15 @@ export default function TemplateStudio({
       setHistory((h) => pushHistory(h, { ...h.present }))
     }
 
-    if (drag.handle && drag.id && drag.anchor && drag.startScalePct) {
-      const cx = drag.startElemX + drag.elemW / 2
-      const cy = drag.startElemY + drag.elemH / 2
-      const angle = drag.rotation ?? 0
-      let patch: TextOverride
-      if (drag.handle === 'rotate') {
-        const delta = Math.atan2(pt.y - cy, pt.x - cx) - Math.atan2(drag.startPointerY - cy, drag.startPointerX - cx)
-        const rotation = Math.round(angle + delta * 180 / Math.PI)
-        patch = { rotation: (rotation + 540) % 360 - 180 }
-      } else {
-        // Project the pointer onto the original diagonal. Keep the opposite corner fixed.
-        const rad = angle * Math.PI / 180
-        const w = drag.handle.endsWith('e') ? drag.elemW : -drag.elemW
-        const h = drag.handle.startsWith('s') ? drag.elemH : -drag.elemH
-        const vx = Math.cos(rad) * w - Math.sin(rad) * h
-        const vy = Math.sin(rad) * w + Math.cos(rad) * h
-        const factor = 1 + (dx * vx + dy * vy) / (w * w + h * h)
-        const fontPct = drag.kind === 'watermark'
-          ? clamp(drag.startScalePct * factor, 1, 100)
-          : clamp(drag.startScalePct * factor, 0.8, 30)
-        const scale = fontPct / drag.startScalePct
-        const newW = drag.elemW * scale
-        const newH = drag.elemH * scale
-        patch = {
-          anchor: drag.anchor,
-          font_size_pct: fontPct,
-          ...inverseAnchorOffset(placement.canvasW, placement.canvasH, newW, newH, drag.anchor,
-            cx + vx * (scale - 1) / 2 - newW / 2, cy + vy * (scale - 1) / 2 - newH / 2, angle),
-        }
-      }
-      const id = drag.id
-      const { font_size_pct, ...common } = patch
+    if (drag.handle && drag.id && drag.original) {
+      const ctx = event.currentTarget.getContext('2d')
+      if (!ctx) return
+      const patch = transformLayer({ ...drag.original, handle: drag.handle, width: placement.canvasW,
+        height: placement.canvasH, ctx, startX: drag.startPointerX, startY: drag.startPointerY, dx, dy,
+        shift: event.shiftKey, fonts, defaultFontId })
       const changes: ImageOverride = drag.kind === 'watermark'
-        ? { watermarks: { [id]: { mode: 'single', ...common,
-          ...(font_size_pct && { scale_pct: font_size_pct, scale_base: activeWm?.scale_base }) } } }
-        : { texts: { [id]: { ...patch, ...(font_size_pct && { font_size_base: activeTxt?.font_size_base }) } } }
+        ? { watermarks: { [drag.id]: { mode: 'single', ...patch } } }
+        : { texts: { [drag.id]: patch } }
       setHistory(h => replaceHistoryPresent(h, edit(h.present, changes)))
       return
     }
@@ -1024,6 +1015,7 @@ export default function TemplateStudio({
         aligned.x,
         aligned.y,
         drag.rotation,
+        drag.kind,
       )
       const key = drag.kind === 'watermark' ? 'watermarks' : 'texts'
       const patch = { [key]: { [drag.id]: {
@@ -2348,7 +2340,7 @@ export default function TemplateStudio({
                   <img className="studio-server-preview-img" src={serverPreview.url} alt="成品预览" />
                 ) : (
                   <canvas
-                    key={selectedItem.uid} ref={canvasRef}
+                    key={selectedItem.uid} ref={canvasRef} tabIndex={-1}
                     style={{ cursor: showOriginal ? 'default' : 'grab' }}
                     onPointerDown={handleCanvasPointerDown}
                     onPointerMove={handleCanvasPointerMove}
@@ -2371,13 +2363,8 @@ export default function TemplateStudio({
                     width: `${100 * layerBox.w / canvasW}%`, height: `${100 * layerBox.h / canvasH}%`,
                     transform: `rotate(${layerBox.rotation ?? 0}deg)`,
                   }}>
-                    {(['nw', 'ne', 'sw', 'se', 'rotate'] as const).map((handle) => (
-                      <button type="button" key={handle} className={`studio-handle ${handle}`}
-                        aria-label={(handle === 'rotate' ? '旋转' : '缩放') + (inspectingWm ? '水印' : '文字') + (handle === 'rotate' ? '' : ' ' + handle)}
-                        onPointerDown={(event) => startLayerTransform(event, handle)}>
-                        {handle === 'rotate' && <RotateCw size={14} />}
-                      </button>
-                    ))}
+                    <StudioHandles box={layerBox} scale={zoom} label={inspectingWm ? '水印' : '文字'}
+                      start={startLayerTransform} />
                   </div>
                 )}
                 {inlineEdit && activeTxt?.id === inlineEdit.id && !serverPreview && !showOriginal && (
@@ -2512,7 +2499,8 @@ export default function TemplateStudio({
             <button type="button" className="studio-btn" onClick={closeInspector}>返回</button>
           </aside>}
         {inspectingWm && !activeWm.locked && (
-          <StudioWatermarkPanel layer={activeWm} missing={activeWmMissingLogo}
+          <StudioWatermarkPanel layer={activeWm} missing={activeWmMissingLogo} remove={removeSelected}
+            heightPct={watermarkHeight(activeWm, logoImagesRef.current, canvasW, canvasH)}
             update={patch => updateWatermarkLayer(activeWm.id, patch)}
             replace={() => openImageWatermark(activeWm.id)}
             duplicate={canAdd('watermarks') ? () => {
@@ -2522,7 +2510,7 @@ export default function TemplateStudio({
             close={closeInspector} />
         )}
         {inspecting && !activeTxt.locked && (
-          <StudioTextPanel key={activeTxt.id} layer={activeTxt} fonts={fonts} defaultFontId={defaultFontId}
+          <StudioTextPanel key={activeTxt.id} layer={activeTxt} remove={removeSelected} fonts={fonts} defaultFontId={defaultFontId}
             fontState={fontStates[activeTxt.font_id || defaultFontId]} retryFont={loadFont}
             width={canvasW} height={canvasH} update={(patch) => updateTextLayer(activeTxt.id, patch)}
             duplicate={canAdd('texts') ? duplicateText : undefined}

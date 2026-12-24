@@ -203,27 +203,51 @@
 .poster-card:hover .poster-card-actions,.poster-card:focus-within .poster-card-actions,
 .poster-thumb[aria-current] + .poster-card-actions { opacity: 1; }
 .poster-gallery { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
-.poster-gallery > div { position: relative; }
-.poster-gallery button:first-child, .poster-gallery > button {
+.poster-drawer { position: relative; overflow: auto; }
+.poster-gallery-item { position: relative; width: 100%; aspect-ratio: 1; min-height: 0; }
+.poster-designer .poster-gallery-thumb {
   display: grid;
   place-items: center;
+  width: 100%;
+  height: 100%;
   background: #f1f3f8;
   border-radius: 8px;
-  width: 100%;
-  aspect-ratio: 1;
   overflow: hidden;
 }
-.poster-gallery button:hover:enabled { outline: 2px solid var(--accent); }
-.poster-gallery img { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
-.poster-designer .poster-gallery button + button {
+.poster-gallery-thumb img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+  pointer-events: none;
+}
+.poster-gallery-thumb:hover:enabled { outline: 2px solid var(--accent); }
+.poster-designer .poster-gallery-delete {
   position: absolute;
-  right: 3px;
-  top: 3px;
+  right: 4px;
+  top: 4px;
   padding: 4px;
   display: flex;
   border-radius: 6px;
   color: #4a5363;
   background: #fffffff2;
+  box-shadow: 0 1px 4px #1f2c461c;
+}
+.poster-designer .poster-gallery-delete:hover { color: #b12a3b; background: #fff3f3; }
+.poster-designer.is-dropping .poster-stage { position: relative; }
+.poster-designer.is-dropping .poster-stage::after {
+  content: '松开即可添加图片到当前页';
+  position: absolute;
+  inset: 10px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+  background: #edf3ffdc;
+  color: #214bb7;
+  font-weight: 600;
+  pointer-events: none;
 }
 .poster-drawer .poster-text-row {
   display: flex;

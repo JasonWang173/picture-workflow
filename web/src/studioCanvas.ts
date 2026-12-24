@@ -35,6 +35,8 @@ export interface StudioFontInfo {
 
 export interface CanvasHitBox {
   overflow?: boolean
+  naturalWidth?: number
+  naturalHeight?: number
   locked?: boolean
   kind: 'watermark' | 'text'
   id: string
@@ -249,11 +251,14 @@ export function inverseAnchorOffset(
   targetX: number,
   targetY: number,
   rotation = 0,
+  kind: CanvasHitBox['kind'] = 'text',
 ): { offset_x_pct: number; offset_y_pct: number } {
   const [ax, ay] = ANCHOR_COORDS[anchor]
   const { width, height } = rotation ? computeRotatedBounds(elemW, elemH, rotation) : { width: elemW, height: elemH }
-  const x = targetX - roundPx((width - elemW) / 2)
-  const y = targetY - roundPx((height - elemH) / 2)
+  // Watermark hit boxes are centered on the stamp, while text origins are rounded.
+  const gap = (delta: number) => kind === 'watermark' ? delta / 2 : roundPx(delta / 2)
+  const x = targetX - gap(width - elemW)
+  const y = targetY - gap(height - elemH)
   const rawX = canvasW > 0 ? ((x - ax * (canvasW - width)) / canvasW) * 100 : 0
   const rawY = canvasH > 0 ? ((y - ay * (canvasH - height)) / canvasH) * 100 : 0
   return {
@@ -320,11 +325,12 @@ export function resolveWatermarkSize(
   naturalH: number,
   scalePct: number,
   scaleBase: WatermarkLayer['scale_base'],
+  scaleYPct?: number | null,
 ): { targetW: number; targetH: number } {
   const shortEdge = Math.min(canvasW, canvasH)
   const baseLen = scaleBase === 'short_edge' ? shortEdge : canvasW
   let targetW = Math.max(4, roundPx((baseLen * scalePct) / 100))
-  let targetH = Math.max(4, roundPx(naturalH * (targetW / Math.max(1, naturalW))))
+  let targetH = Math.max(4, roundPx(scaleYPct == null ? naturalH * (targetW / Math.max(1, naturalW)) : baseLen * scaleYPct / 100))
   if (targetW > MAX_OUTPUT_EDGE || targetH > MAX_OUTPUT_EDGE) {
     const ratio = Math.min(MAX_OUTPUT_EDGE / targetW, MAX_OUTPUT_EDGE / targetH)
     targetW = Math.max(4, roundPx(targetW * ratio))
@@ -509,6 +515,7 @@ function drawWatermarkLayers(
       img.naturalHeight,
       wm.scale_pct,
       wm.scale_base,
+      wm.scale_y_pct,
     )
 
     if (wm.mode === 'single') {
@@ -532,6 +539,7 @@ function drawWatermarkLayers(
       ctx.restore()
       hitBoxes.push({
         kind: 'watermark', locked: wm.locked,
+        naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight,
         overflow: x < 0 || y < 0 || x + bounds.width > canvasW || y + bounds.height > canvasH,
         id: wm.id,
         x: x + (bounds.width - targetW) / 2,
@@ -563,6 +571,83 @@ export function textStrokeRadius(layer: TextLayer, shortEdge: number, fontPx: nu
   return radius > 0 ? Math.max(1, roundPx(radius * 2)) / 2 : 0
 }
 
+export function measureStudioText(ctx: CanvasRenderingContext2D, canvasW: number, canvasH: number,
+  layer: TextLayer, fontInfo?: StudioFontInfo) {
+  const shortEdge = Math.min(canvasW, canvasH)
+  const fontWeight = fontInfo?.weight || 400
+  const familyChain = fontInfo
+    ? `"${studioFontFamilyName(fontInfo.id)}", "Noto Sans SC", "Manrope", sans-serif`
+    : '"Noto Sans SC", "Manrope", sans-serif'
+
+  const baseLen = layer.font_size_base === 'short_edge' ? shortEdge : canvasW
+  const baseFontPx = Math.max(10, roundPx((baseLen * layer.font_size_pct) / 100))
+  const padX = layer.bg_enabled ? roundPx((shortEdge * layer.bg_padding_x_pct) / 100) : 0
+  const padY = layer.bg_enabled ? roundPx((shortEdge * layer.bg_padding_y_pct) / 100) : 0
+  const radiusPx = layer.bg_enabled ? roundPx((shortEdge * layer.bg_radius_pct) / 100) : 0
+  const maxBoxW = Math.max(32, roundPx((canvasW * layer.max_width_pct) / 100))
+  const innerMaxW = Math.max(16, maxBoxW - 2 * padX)
+
+  const minPx = Math.max(10, roundPx(baseFontPx * 0.35))
+  const paragraphs = layer.content.split('\n')
+
+  const measureAt = (px: number, strokeW: number, str: string) => {
+    if (!str) return 0
+    ctx.font = `${fontWeight} ${px}px ${familyChain}`
+    return Math.ceil(ctx.measureText(str).width * 2) / 2 + strokeW * 2
+  }
+
+  let fontPx = baseFontPx
+  let strokePx = 0
+  let lines: string[] = paragraphs
+
+  if (layer.overflow_mode === 'shrink') {
+    while (true) {
+      strokePx = textStrokeRadius(layer, shortEdge, fontPx, baseFontPx)
+      const widest = Math.max(0, ...paragraphs.map((p) => measureAt(fontPx, strokePx, p)))
+      if (widest <= innerMaxW) break
+      if (fontPx <= minPx) {
+        lines = paragraphs.flatMap(para => wrapTextParagraph(para, innerMaxW, str => measureAt(fontPx, strokePx, str)))
+        break
+      }
+      const ratio = innerMaxW / Math.max(1, widest)
+      fontPx = Math.max(minPx, Math.min(fontPx - 1, Math.floor(fontPx * ratio)))
+    }
+  } else {
+    while (true) {
+      strokePx = textStrokeRadius(layer, shortEdge, fontPx, baseFontPx)
+      const wrapped: string[] = []
+      for (const para of paragraphs) {
+        wrapped.push(...wrapTextParagraph(para, innerMaxW, (s) => measureAt(fontPx, strokePx, s)))
+      }
+      const widest = Math.max(0, ...wrapped.map((l) => measureAt(fontPx, strokePx, l)))
+      lines = wrapped
+      if (widest <= innerMaxW || fontPx <= minPx) break
+      fontPx = Math.max(minPx, fontPx - Math.max(1, Math.round(fontPx * 0.1)))
+    }
+  }
+
+  ctx.font = `${fontWeight} ${fontPx}px ${familyChain}`
+  ctx.textBaseline = 'alphabetic'
+  ctx.textAlign = 'left'
+  const metrics = lines.map((line) => ctx.measureText(line))
+  const lineWidths = lines.map((line) => measureAt(fontPx, strokePx, line))
+  const blockW = Math.max(0, ...lineWidths)
+  if (blockW <= 0) return
+
+  const lineStep = roundPx(fontPx * layer.line_height * 2) / 2
+  const last = metrics[metrics.length - 1]
+  const lineHeightPx = Math.max(fontPx, last.actualBoundingBoxAscent + last.actualBoundingBoxDescent + 2 * strokePx)
+  const blockH = (lines.length - 1) * lineStep + lineHeightPx
+  const boxW = Math.min(canvasW, roundPx(blockW + 2 * padX))
+  const boxH = Math.min(canvasH, roundPx(blockH + 2 * padY))
+  const sx = layer.stretch_x ?? 1, sy = layer.stretch_y ?? 1
+  const stretched = sx !== 1 || sy !== 1
+  const finalW = stretched ? Math.max(4, roundPx(boxW * sx)) : boxW
+  const finalH = stretched ? Math.max(4, roundPx(boxH * sy)) : boxH
+  return { fontPx, padX, padY, radiusPx, strokePx, lines, lineWidths, metrics, lineStep,
+    blockW, blockH, boxW, boxH, sx, sy, stretched, finalW, finalH }
+}
+
 function drawTextLayers(
   ctx: CanvasRenderingContext2D,
   canvasW: number,
@@ -577,73 +662,11 @@ function drawTextLayers(
   for (const layer of texts) {
     if (!layer.enabled || !layer.content.trim() || layer.opacity <= 0.001) continue
     const fontInfo = fontById.get(layer.font_id) || fallbackFont
-    const fontWeight = fontInfo?.weight || 400
-    const familyChain = fontInfo
-      ? `"${studioFontFamilyName(fontInfo.id)}", "Noto Sans SC", "Manrope", sans-serif`
-      : '"Noto Sans SC", "Manrope", sans-serif'
-
-    const baseLen = layer.font_size_base === 'short_edge' ? shortEdge : canvasW
-    const baseFontPx = Math.max(10, roundPx((baseLen * layer.font_size_pct) / 100))
-    const padX = layer.bg_enabled ? roundPx((shortEdge * layer.bg_padding_x_pct) / 100) : 0
-    const padY = layer.bg_enabled ? roundPx((shortEdge * layer.bg_padding_y_pct) / 100) : 0
-    const radiusPx = layer.bg_enabled ? roundPx((shortEdge * layer.bg_radius_pct) / 100) : 0
-    const maxBoxW = Math.max(32, roundPx((canvasW * layer.max_width_pct) / 100))
-    const innerMaxW = Math.max(16, maxBoxW - 2 * padX)
-
-    const minPx = Math.max(10, roundPx(baseFontPx * 0.35))
-    const paragraphs = layer.content.split('\n')
-
-    const measureAt = (px: number, strokeW: number, str: string) => {
-      if (!str) return 0
-      ctx.font = `${fontWeight} ${px}px ${familyChain}`
-      return Math.ceil(ctx.measureText(str).width * 2) / 2 + strokeW * 2
-    }
-
-    let fontPx = baseFontPx
-    let strokePx = 0
-    let lines: string[] = paragraphs
-
-    if (layer.overflow_mode === 'shrink') {
-      while (true) {
-        strokePx = textStrokeRadius(layer, shortEdge, fontPx, baseFontPx)
-        const widest = Math.max(0, ...paragraphs.map((p) => measureAt(fontPx, strokePx, p)))
-        if (widest <= innerMaxW) break
-        if (fontPx <= minPx) {
-          lines = paragraphs.flatMap(para => wrapTextParagraph(para, innerMaxW, str => measureAt(fontPx, strokePx, str)))
-          break
-        }
-        const ratio = innerMaxW / Math.max(1, widest)
-        fontPx = Math.max(minPx, Math.min(fontPx - 1, Math.floor(fontPx * ratio)))
-      }
-    } else {
-      while (true) {
-        strokePx = textStrokeRadius(layer, shortEdge, fontPx, baseFontPx)
-        const wrapped: string[] = []
-        for (const para of paragraphs) {
-          wrapped.push(...wrapTextParagraph(para, innerMaxW, (s) => measureAt(fontPx, strokePx, s)))
-        }
-        const widest = Math.max(0, ...wrapped.map((l) => measureAt(fontPx, strokePx, l)))
-        lines = wrapped
-        if (widest <= innerMaxW || fontPx <= minPx) break
-        fontPx = Math.max(minPx, fontPx - Math.max(1, Math.round(fontPx * 0.1)))
-      }
-    }
-
-    ctx.font = `${fontWeight} ${fontPx}px ${familyChain}`
-    ctx.textBaseline = 'alphabetic'
-    ctx.textAlign = 'left'
-    const metrics = lines.map((line) => ctx.measureText(line))
-    const lineWidths = lines.map((line) => measureAt(fontPx, strokePx, line))
-    const blockW = Math.max(0, ...lineWidths)
-    if (blockW <= 0) continue
-
-    const lineStep = roundPx(fontPx * layer.line_height * 2) / 2
-    const last = metrics[metrics.length - 1]
-    const lineHeightPx = Math.max(fontPx, last.actualBoundingBoxAscent + last.actualBoundingBoxDescent + 2 * strokePx)
-    const blockH = (lines.length - 1) * lineStep + lineHeightPx
-    const boxW = Math.min(canvasW, roundPx(blockW + 2 * padX))
-    const boxH = Math.min(canvasH, roundPx(blockH + 2 * padY))
-    const bounds = computeRotatedBounds(boxW, boxH, layer.rotation)
+    const layout = measureStudioText(ctx, canvasW, canvasH, layer, fontInfo)
+    if (!layout) continue
+    const { padX, padY, radiusPx, strokePx, lines, lineWidths, metrics, lineStep,
+      blockW, blockH, boxW, boxH, sx, sy, stretched, finalW, finalH } = layout
+    const bounds = computeRotatedBounds(finalW, finalH, layer.rotation)
     const position = computeAnchorPosition(
       canvasW,
       canvasH,
@@ -654,13 +677,14 @@ function drawTextLayers(
       layer.offset_y_pct,
     )
 
-    const boxX = position.x + roundPx((bounds.width - boxW) / 2)
-    const boxY = position.y + roundPx((bounds.height - boxH) / 2)
+    const boxX = position.x + roundPx((bounds.width - finalW) / 2)
+    const boxY = position.y + roundPx((bounds.height - finalH) / 2)
     ctx.save()
 
-    ctx.translate(boxX + boxW / 2, boxY + boxH / 2)
+    ctx.translate(boxX + finalW / 2, boxY + finalH / 2)
     ctx.rotate(layer.rotation * Math.PI / 180)
-    ctx.translate(-boxW / 2, -boxH / 2)
+    ctx.translate(-finalW / 2, -finalH / 2)
+    if (stretched) ctx.scale(finalW / boxW, finalH / boxH)
     // Draw the outline under the fill before applying a single opacity to
     // the whole layer. Keep temporary surfaces local, even on large originals.
     const shadow = layer.shadow_enabled && layer.shadow_opacity > 0
@@ -681,7 +705,7 @@ function drawTextLayers(
       context.translate(margin, margin)
       return context
     }
-    const group = layer.opacity < 1 || layer.tile_enabled ? buffer() : ctx
+    const group = layer.opacity < 1 || layer.tile_enabled || stretched ? buffer() : ctx
     if (layer.bg_enabled && layer.bg_opacity > 0.001) {
       drawRoundedRectPath(group, 0, 0, boxW, boxH, radiusPx)
       group.fillStyle = hexToRgba(layer.bg_color, layer.bg_opacity)
@@ -716,7 +740,8 @@ function drawTextLayers(
       ctx.restore()
       ctx.save()
       ctx.globalAlpha = layer.opacity
-      drawTiles(ctx, canvasW, canvasH, group.canvas, w, h, layer.rotation, layer)
+      drawTiles(ctx, canvasW, canvasH, group.canvas,
+        finalW + 2 * roundPx(margin * sx), finalH + 2 * roundPx(margin * sy), layer.rotation, layer)
       ctx.restore()
       continue
     }
@@ -726,9 +751,9 @@ function drawTextLayers(
     }
     ctx.restore()
     hitBoxes.push({
-      kind: 'text', locked: layer.locked, id: layer.id, x: boxX, y: boxY, w: boxW, h: boxH,
+      kind: 'text', locked: layer.locked, id: layer.id, x: boxX, y: boxY, w: finalW, h: finalH,
       anchor: layer.anchor, rotation: layer.rotation,
-      overflow: blockW + 2 * padX > canvasW || blockH + 2 * padY > canvasH ||
+      overflow: blockW + 2 * padX > canvasW || blockH + 2 * padY > canvasH || finalW > canvasW || finalH > canvasH ||
         position.x < 0 || position.y < 0 || position.x + bounds.width > canvasW || position.y + bounds.height > canvasH,
     })
   }

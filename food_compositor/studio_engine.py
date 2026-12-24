@@ -414,7 +414,10 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
             "anchor": anchor,
             "offset_x_pct": _as_float(item.get("offset_x_pct"), -3.0, -100.0, 100.0, "水印水平偏移"),
             "offset_y_pct": _as_float(item.get("offset_y_pct"), -3.0, -100.0, 100.0, "水印垂直偏移"),
-            "scale_pct": _as_float(item.get("scale_pct"), 18.0, 1.0, 100.0, "水印缩放比例"),
+            "scale_pct": _as_float(item.get("scale_pct"), 18.0, 1.0, 200.0, "水印缩放比例"),
+            **({"scale_y_pct": None if item["scale_y_pct"] is None else
+                _as_float(item["scale_y_pct"], 18.0, 1.0, 200.0, "水印高度比例")}
+               if "scale_y_pct" in item else {}),
             "scale_base": scale_base,
             "opacity": _as_float(item.get("opacity"), 0.85, 0.0, 1.0, "水印透明度"),
             "rotation": _as_float(item.get("rotation"), 0.0, -360.0, 360.0, "水印旋转角度"),
@@ -495,6 +498,12 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
             "tile_stagger_pct": _as_float(item.get("tile_stagger_pct"), 50.0, 0.0, 100.0, "交错比例"),
             "line_height": _as_float(item.get("line_height"), 1.3, 1.0, 2.5, "行高倍数"),
         })
+
+        for key, label in (("stretch_x", "横向拉伸"), ("stretch_y", "纵向拉伸")):
+            if key in item:
+                if item[key] is None:
+                    raise ValueError(f"{label} 必须是有效数字")
+                texts[-1][key] = _as_float(item[key], 1.0, 0.4, 2.5, label)
 
         # Existing recipes use a percentage of the short edge. New strokes scale
         # with the font, with an outer radius of 0.4% em per slider step.
@@ -908,6 +917,19 @@ def _check_layer_bounds(
             warnings.append(message)
 
 
+def _watermark_size(base_len: int, width: int, height: int, wm: dict[str, Any]) -> tuple[int, int]:
+    """Use the same capped footprint for admission and the actual RGBA resize."""
+    target_w = max(4, _round_px(base_len * float(wm.get("scale_pct", 18.0)) / 100.0))
+    scale_y = wm.get("scale_y_pct")
+    target_h = max(4, _round_px(height * (target_w / max(1, width)) if scale_y is None
+                                else base_len * float(scale_y) / 100.0))
+    if max(target_w, target_h) > MAX_OUTPUT_EDGE:
+        ratio = MAX_OUTPUT_EDGE / max(target_w, target_h)
+        target_w = max(4, _round_px(target_w * ratio))
+        target_h = max(4, _round_px(target_h * ratio))
+    return target_w, target_h
+
+
 def _apply_watermarks(
     canvas: Image.Image,
     watermarks: list[dict[str, Any]],
@@ -933,13 +955,7 @@ def _apply_watermarks(
 
         logo, _, _, _ = _open_studio_source(path_str)
         base_len = short_edge if wm["scale_base"] == "short_edge" else cw
-        target_w = max(4, _round_px(base_len * float(wm["scale_pct"]) / 100.0))
-        target_h = max(4, _round_px(logo.height * (target_w / max(1, logo.width))))
-        # Bound individual stamp dimensions to keep memory safe.
-        if target_w > MAX_OUTPUT_EDGE or target_h > MAX_OUTPUT_EDGE:
-            ratio = min(MAX_OUTPUT_EDGE / target_w, MAX_OUTPUT_EDGE / target_h)
-            target_w = max(4, _round_px(target_w * ratio))
-            target_h = max(4, _round_px(target_h * ratio))
+        target_w, target_h = _watermark_size(base_len, logo.width, logo.height, wm)
         enlarged |= target_w > logo.width * 1.2 or target_h > logo.height * 1.2
         angle = float(wm["rotation"] if wm["mode"] == "single" else wm["tile_angle"])
         maximum = logo.getextrema()[3][1]
@@ -1287,6 +1303,21 @@ def _apply_texts(
         if layer_w_ss * layer_h_ss > MAX_TEXT_SS_PIXELS:
             raise ValueError("文字图层面积过大，请减小字号或拆分成多个文字图层")
 
+        logical_w = max(1, _round_px(box_w_ss / ss))
+        logical_h = max(1, _round_px(box_h_ss / ss))
+        sx, sy = layer.get("stretch_x", 1.0), layer.get("stretch_y", 1.0)
+        stretched = sx != 1 or sy != 1
+        if stretched:
+            logical_w = max(4, _round_px(logical_w * sx))
+            logical_h = max(4, _round_px(logical_h * sy))
+            if logical_w > cw or logical_h > ch:
+                raise ValueError("拉伸后的文字超出画布，请减小拉伸比例或字号")
+            left_pad, right_pad = _round_px(margin_l * sx / ss), _round_px(margin_r * sx / ss)
+            top_pad, bottom_pad = _round_px(margin_t * sy / ss), _round_px(margin_b * sy / ss)
+            final_size = (logical_w + left_pad + right_pad, logical_h + top_pad + bottom_pad)
+            if final_size[0] * final_size[1] > MAX_TEXT_SS_PIXELS:
+                raise ValueError("拉伸后的文字图层面积过大，请减小拉伸比例或拆分文字")
+
         composed_ss = Image.new("RGBA", (layer_w_ss, layer_h_ss), (0, 0, 0, 0))
 
         # 1. Rounded semi-transparent background pill drawn directly onto composed_ss (no extra full buffer).
@@ -1360,8 +1391,19 @@ def _apply_texts(
         fg_layer.close()
         del fg_layer
 
-        # Downsample 2x -> 1x with LANCZOS for crisp anti-aliased edges (no-op when ss==1).
-        if ss > 1:
+        # Resample the whole group once. Keep the old path byte-identical at 100%.
+        if stretched:
+            # Pillow resizes horizontally first. Shrink height first if that
+            # intermediate surface would exceed the same local buffer limit.
+            if final_size[0] * layer_h_ss > MAX_TEXT_SS_PIXELS:
+                reduced = composed_ss.resize((layer_w_ss, final_size[1]), Image.Resampling.LANCZOS)
+                composed_ss.close()
+                composed_ss = reduced
+            rendered = composed_ss.resize(final_size, Image.Resampling.LANCZOS)
+            composed_ss.close()
+            ss = 1
+            margin_l, margin_r, margin_t, margin_b = left_pad, right_pad, top_pad, bottom_pad
+        elif ss > 1:
             out_layer_w = max(1, _round_px(layer_w_ss / ss))
             out_layer_h = max(1, _round_px(layer_h_ss / ss))
             rendered = composed_ss.resize((out_layer_w, out_layer_h), Image.Resampling.LANCZOS)
@@ -1370,13 +1412,12 @@ def _apply_texts(
             rendered = composed_ss
 
         # Anchor using the logical box size (excluding shadow margin), then shift back by margin.
-        logical_w = max(1, _round_px(box_w_ss / ss))
-        logical_h = max(1, _round_px(box_h_ss / ss))
         if layer.get("tile_enabled"):
             # Render the letters once, including the shadow. Bound the extra
             # rotated allocation independently of the number of repetitions.
             pad = _tile_text_margin(layer, short_edge)
-            tw, th = compute_rotated_bounds(logical_w + 2 * pad, logical_h + 2 * pad, layer["rotation"])
+            pad_x, pad_y = (_round_px(pad * sx), _round_px(pad * sy)) if stretched else (pad, pad)
+            tw, th = compute_rotated_bounds(logical_w + 2 * pad_x, logical_h + 2 * pad_y, layer["rotation"])
             if tw * th > min(4_000_000, 4 * cw * ch):
                 raise ValueError("文字水印过大，请缩小字号、投影或旋转角度")
             angle = math.radians(layer["rotation"])
@@ -1672,12 +1713,7 @@ def estimate_studio_memory(
                 pass
         wm_src_pixels = min(MAX_STUDIO_INPUT_PIXELS, wm_src_w * wm_src_h)
         base_len = short_edge if wm.get("scale_base", "short_edge") == "short_edge" else out_w
-        t_w = max(4, _round_px(base_len * float(wm.get("scale_pct", 18.0)) / 100.0))
-        t_h = max(4, _round_px(wm_src_h * (t_w / max(1, wm_src_w))))
-        if t_w > MAX_OUTPUT_EDGE or t_h > MAX_OUTPUT_EDGE:
-            ratio = min(MAX_OUTPUT_EDGE / t_w, MAX_OUTPUT_EDGE / t_h)
-            t_w = max(4, _round_px(t_w * ratio))
-            t_h = max(4, _round_px(t_h * ratio))
+        t_w, t_h = _watermark_size(base_len, wm_src_w, wm_src_h, wm)
         raw_angle = float(wm.get("tile_angle", -30.0) if wm.get("mode") == "tile" else wm.get("rotation", 0.0))
         non_90_angle = (abs(raw_angle % 90.0) > 1e-3) and (abs(90.0 - (raw_angle % 90.0)) > 1e-3)
         rot_w, rot_h = compute_rotated_bounds(t_w, t_h, raw_angle)
@@ -1704,6 +1740,9 @@ def estimate_studio_memory(
     canvas_bytes = out_pixels * (28 if effective.get("compression", {}).get("enabled") else 20)
     watermark_bytes = watermark_peak + len(wms) * (2 * mib)
     text_bytes = min(out_pixels * 16, MAX_TEXT_SS_PIXELS * 12) if txts else 0
+    if any(t.get("stretch_x", 1) != 1 or t.get("stretch_y", 1) != 1 for t in txts):
+        # Source, premultiplied RGBA intermediates and destination during LANCZOS.
+        text_bytes = max(text_bytes, MAX_TEXT_SS_PIXELS * 16)
     if any(t.get("tile_enabled") for t in txts):
         text_bytes += min(4_000_000, 4 * out_pixels) * 12
     if any(t.get("rotation") for t in txts):

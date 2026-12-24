@@ -44,6 +44,7 @@ from food_compositor.studio_engine import (
     merge_recipe_override,
     render_studio_image,
     text_contains_cjk,
+    validate_override,
     validate_recipe,
 )
 from food_compositor.studio_store import BUILTIN_FONTS_DIR, LogoInUseError, StudioStore
@@ -259,6 +260,79 @@ class StudioStoreTest(unittest.TestCase):
 
 
 class StudioEngineTest(unittest.TestCase):
+    def test_free_scale_validation_and_explicit_reset(self):
+        for kind, key, low, high in (
+            ("watermarks", "scale_pct", 1, 200), ("watermarks", "scale_y_pct", 1, 200),
+            ("texts", "stretch_x", .4, 2.5), ("texts", "stretch_y", .4, 2.5),
+        ):
+            for value in (low, high):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(validate_recipe({kind: [{key: value}]})[kind][0][key], value)
+                    self.assertEqual(validate_override({kind: {"a": {key: value}}})[kind]["a"], {key: value})
+            for value in (low - .01, high + .01, True, "1", float("nan"), float("inf")):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    validate_recipe({kind: [{key: value}]})
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    validate_override({kind: {"a": {key: value}}})
+        shared = {"watermarks": [{"id": "a", "scale_pct": 123, "scale_y_pct": 74}]}
+        reset = {"watermarks": {"a": {"scale_y_pct": None}}}
+        self.assertEqual(validate_override(reset), reset)
+        self.assertIsNone(merge_recipe_override(shared, reset)["watermarks"][0]["scale_y_pct"])
+        self.assertEqual(merge_recipe_override(shared, {})["watermarks"][0]["scale_y_pct"], 74)
+
+    def test_watermark_stretch_geometry_alpha_and_budget(self):
+        source = _encode_image(Image.new("RGBA", (600, 400)))
+        logo = _encode_image(Image.new("RGBA", (120, 120), (245, 120, 12, 180)))
+        mark = dict(id="a", logo_id="shop", opacity=1, anchor="center", offset_x_pct=0, offset_y_pct=0, scale_pct=40)
+        recipe = {"compression": {"enabled": False, "output_format": "png"}, "watermarks": [mark]}
+
+        def render(**patch):
+            return render_studio_image(source, recipe, override={"watermarks": {"a": patch}},
+                                       logo_paths={"shop": logo})[0]
+
+        legacy = render()
+        self.assertEqual(Image.open(io.BytesIO(legacy)).getbbox(), (220, 120, 380, 280))
+        mark["scale_y_pct"] = 15
+        with Image.open(io.BytesIO(render())) as out:
+            self.assertEqual(out.getbbox(), (220, 170, 380, 230))
+            self.assertEqual(out.getextrema()[3], (0, 180))
+        self.assertEqual(Image.open(io.BytesIO(render(rotation=90))).getbbox(), (270, 120, 330, 280))
+        self.assertEqual(render(scale_y_pct=None), legacy)
+        with tempfile.TemporaryDirectory() as folder:
+            src, wm = Path(folder) / "s.png", Path(folder) / "w.png"
+            src.write_bytes(source)
+            wm.write_bytes(logo)
+            initial = estimate_studio_memory(src, recipe, logo_paths={"shop": str(wm)})
+            larger = estimate_studio_memory(src, recipe, logo_paths={"shop": str(wm)},
+                                            override={"watermarks": {"a": {"scale_y_pct": 200}}})
+            self.assertGreater(larger, initial)
+
+    def test_stretched_chinese_preserves_alpha_and_default_pixels(self):
+        source = _encode_image(Image.new("RGBA", (900, 600)))
+        fonts = {"test": (str(BUILTIN_FONTS_DIR / "NotoSansSC-VF.ttf"), 400)}
+        layer = dict(id="a", content="免费领券", font_id="test", font_size_pct=9, stroke_enabled=True,
+                     anchor="center", offset_y_pct=0, bg_enabled=True, shadow_enabled=True, opacity=.75)
+        recipe = {"compression": {"enabled": False, "output_format": "png"}, "texts": [layer]}
+
+        def render(**patch):
+            return render_studio_image(source, recipe, override={"texts": {"a": patch}}, font_specs=fonts)[0]
+
+        legacy = render()
+        self.assertEqual(render(stretch_x=1, stretch_y=1), legacy)
+        left, top, right, bottom = Image.open(io.BytesIO(legacy)).getbbox()
+        with Image.open(io.BytesIO(render(stretch_x=1.6, stretch_y=.6))) as out:
+            x0, y0, x1, y1 = out.getbbox()
+            self.assertGreater(x1 - x0, 1.5 * (right - left))
+            self.assertLess(y1 - y0, .75 * (bottom - top))
+            self.assertEqual(out.getextrema()[3], (0, 191))
+        for tile in (True, False):
+            self.assertIsNotNone(Image.open(io.BytesIO(render(rotation=18, stretch_y=1.8, tile_enabled=tile))).getbbox())
+        with self.assertRaisesRegex(ValueError, "超出画布"):
+            render(font_size_pct=18, stretch_x=2.5)
+        with patch("food_compositor.studio_engine.MAX_TEXT_SS_PIXELS", 50000):
+            with self.assertRaisesRegex(ValueError, "面积过大"):
+                render(stretch_x=2.5, stretch_y=2.5)
+
     def test_original_size_keeps_last_glyph_beyond_4096_and_reports_clipped_layers(self):
         fonts = {"cjk": (str(BUILTIN_FONTS_DIR / "NotoSansSC-VF.ttf"), 400)}
         layer = dict(id="title", font_id="cjk", anchor="center", offset_x_pct=0, offset_y_pct=0,

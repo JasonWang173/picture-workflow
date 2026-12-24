@@ -12,6 +12,10 @@ dependencies = ["Pillow>=10.3", "numpy>=1.26", "opencv-python-headless>=4.10"]
 [project.scripts]
 food-compositor = "food_compositor.cli:main"
 
+[tool.pytest.ini_options]
+# runtime/ can contain benchmark snapshots with duplicate copies of the test suite.
+testpaths = ["tests"]
+
 [tool.setuptools.packages.find]
 include = ["food_compositor*"]
 

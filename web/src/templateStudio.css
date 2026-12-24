@@ -318,6 +318,9 @@
 .studio-inspector-content { padding: 0 14px 8px; min-height: 0; }
 .studio-style-block { padding: 11px 0; gap: 9px; border-bottom: 1px solid var(--line); }
 .studio-effects { margin-top: 12px; }
+.studio-style-block.studio-stretch { padding: 6px 0; gap: 5px; }
+.studio-stretch .studio-number { padding-block: 3px; }
+.studio-style-row:has([aria-label="大小滑杆"]) { grid-template-columns: 62px minmax(0,1fr) 64px; }
 .studio-advanced summary, .studio-access summary { cursor: pointer; }
 .studio-advanced > summary { padding: 12px 0; color: #515c71; }
 .studio-dots { gap: 3px; grid-template-columns: repeat(3, 20px); }
@@ -526,6 +529,16 @@
   pointer-events: auto;
   touch-action: none;
 }
+.studio-text-selection .studio-handle:is(.n,.s,.w,.e) { border-radius: 4px; }
+.studio-text-selection .studio-handle:is(.n,.s) { left: 50%; width: 18px; height: 6px; }
+.studio-text-selection .studio-handle:is(.w,.e) { top: 50%; width: 6px; height: 18px; }
+.studio-text-selection .studio-handle.n { top: 0; }
+.studio-text-selection .studio-handle.s { top: 100%; }
+.studio-text-selection .studio-handle.w { left: 0; }
+.studio-text-selection .studio-handle.e { left: 100%; }
+.studio-text-selection .studio-handle:hover { background: var(--accent); color: white; }
+.studio-inspector-head .studio-icon[aria-label="删除图层"]:hover { color: #b12a3b; background: #fff3f3; }
+.studio-shell .studio-reset-scale { color: var(--accent); font-size: 12px; padding: 2px 4px; }
 .studio-handle.nw, .studio-handle.se { cursor: nwse-resize; }
 .studio-handle.ne, .studio-handle.sw { cursor: nesw-resize; }
 .studio-handle.ne, .studio-handle.se { left: 100%; }

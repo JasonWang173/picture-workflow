@@ -103,6 +103,7 @@ export interface WatermarkLayer {
   offset_x_pct: number
   offset_y_pct: number
   scale_pct: number
+  scale_y_pct?: number | null
   scale_base: ScaleBase
   opacity: number
   rotation: number
@@ -145,6 +146,8 @@ export interface TextLayer {
   offset_x_pct: number
   offset_y_pct: number
   max_width_pct: number
+  stretch_x?: number
+  stretch_y?: number
   overflow_mode: OverflowMode
   line_height: number
   tile_enabled: boolean
@@ -366,7 +369,10 @@ export function pruneEmptyOverride(override?: ImageOverride | null): ImageOverri
   if (override.watermarks) {
     const cleanWm: Record<string, WatermarkOverride> = {}
     for (const [id, patch] of Object.entries(override.watermarks)) {
-      if (patch && Object.keys(patch).length > 0) cleanWm[id] = { ...patch }
+      if (!patch || !Object.keys(patch).length) continue
+      // JSON drops undefined. An explicit reset must survive the trip to the server.
+      cleanWm[id] = 'scale_y_pct' in patch && patch.scale_y_pct == null
+        ? { ...patch, scale_y_pct: null } : { ...patch }
     }
     if (Object.keys(cleanWm).length > 0) out.watermarks = cleanWm
   }
@@ -447,6 +453,8 @@ function setOverride(state: StudioEditState, uid: string, value?: ImageOverride)
 function differences<T extends object>(base: T, values?: Partial<T>, touched?: object): Partial<T> {
   const result: Partial<T> = {}
   if (values) for (const key of Object.keys(values) as (keyof T)[]) {
+    if (key === 'scale_y_pct' && values[key] == null && base[key] == null) continue
+    if ((key === 'stretch_x' || key === 'stretch_y') && (values[key] ?? 1) === (base[key] ?? 1)) continue
     if ((!touched || !(key in touched)) && values[key] !== base[key]) result[key] = values[key]
   }
   return result
@@ -511,7 +519,9 @@ export function applyStudioRecipe(state: StudioEditState, uid: string | null, re
     for (const layer of state.recipe[kind]) layers[layer.id] = { enabled: false }
     for (const { id, ...fields } of recipe[kind]) {
       const exists = state.recipe[kind].some(layer => layer.id === id)
-      layers[id] = { locked: false, z_index: kind === 'texts' ? 1000 : 0, ...fields, ...(!exists && { added: true }) }
+      const defaults = kind === 'texts' ? { stretch_x: 1, stretch_y: 1 } : { scale_y_pct: null }
+      layers[id] = { locked: false, z_index: kind === 'texts' ? 1000 : 0,
+        ...(exists && defaults), ...fields, ...(!exists && { added: true }) }
     }
     override[kind] = layers
   }
