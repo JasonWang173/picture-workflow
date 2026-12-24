@@ -768,9 +768,24 @@ function drawSafeGuides(
   ctx.restore()
 }
 
+export interface BlankCanvasSpec {
+  width: number
+  height: number
+  background: 'transparent' | string
+}
+
+function directPlacement(width: number, height: number): ImagePlacement {
+  return {
+    transformedW: width, transformedH: height, canvasW: width, canvasH: height,
+    mode: 'direct', scaledW: width, scaledH: height,
+    drawX: 0, drawY: 0, cropLeft: 0, cropTop: 0, slackX: 0, slackY: 0,
+  }
+}
+
 export interface RenderPreviewOptions {
   canvas: HTMLCanvasElement
-  source: HTMLImageElement
+  source: HTMLImageElement | null
+  blankCanvas?: BlankCanvasSpec
   recipe: StudioRecipe
   logoImages: Map<string, HTMLImageElement>
   fonts: StudioFontInfo[]
@@ -800,10 +815,11 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
     maxRenderEdge = 1600,
   } = options
 
-  const srcW = source.naturalWidth || 1
-  const srcH = source.naturalHeight || 1
+  const blank = options.blankCanvas
+  const srcW = source?.naturalWidth || 1
+  const srcH = source?.naturalHeight || 1
 
-  if (showOriginal) {
+  if (showOriginal && source) {
     const scale = previewScale(srcW, srcH, maxRenderEdge)
     const rw = Math.max(1, Math.round(srcW * scale))
     const rh = Math.max(1, Math.round(srcH * scale))
@@ -818,27 +834,14 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
       ctx.drawImage(source, 0, 0, srcW, srcH)
     }
     return {
-      placement: {
-        transformedW: srcW,
-        transformedH: srcH,
-        canvasW: srcW,
-        canvasH: srcH,
-        mode: 'direct',
-        scaledW: srcW,
-        scaledH: srcH,
-        drawX: 0,
-        drawY: 0,
-        cropLeft: 0,
-        cropTop: 0,
-        slackX: 0,
-        slackY: 0,
-      },
+      placement: directPlacement(srcW, srcH),
       hitBoxes: [],
       renderScale: scale,
     }
   }
 
-  const placement = computeImagePlacement(srcW, srcH, recipe.resize_crop)
+  const placement = blank ? directPlacement(blank.width, blank.height)
+    : computeImagePlacement(srcW, srcH, recipe.resize_crop)
   const { canvasW, canvasH } = placement
   const renderScale = previewScale(canvasW, canvasH, maxRenderEdge)
   const pixelW = Math.max(1, Math.round(canvasW * renderScale))
@@ -854,19 +857,24 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0)
   ctx.clearRect(0, 0, canvasW, canvasH)
 
-  // CSS shows transparency behind both the canvas and the actual server output.
-  const bg = recipe.resize_crop.background_color
-  const format = recipe.compression.output_format
-  const rc = recipe.resize_crop
-  const transparentPadding = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' && bg === 'transparent'
-  const supportsAlpha = format === 'png' || format === 'webp' || (format === 'original' && (transparentPadding || options.sourceType !== 'image/jpeg'))
-  if (!supportsAlpha || (placement.mode === 'contain' && bg !== 'transparent')) {
-    ctx.fillStyle = bg === 'transparent' ? '#FFFFFF' : bg
-    ctx.fillRect(0, 0, canvasW, canvasH)
+  if (blank) {
+    if (blank.background !== 'transparent') {
+      ctx.fillStyle = blank.background
+      ctx.fillRect(0, 0, canvasW, canvasH)
+    }
+  } else if (source) {
+    // CSS shows transparency behind both the canvas and the actual server output.
+    const rc = recipe.resize_crop
+    const bg = rc.background_color
+    const format = recipe.compression.output_format
+    const transparentPadding = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' && bg === 'transparent'
+    const supportsAlpha = format === 'png' || format === 'webp' || (format === 'original' && (transparentPadding || options.sourceType !== 'image/jpeg'))
+    if (!supportsAlpha || (placement.mode === 'contain' && bg !== 'transparent')) {
+      ctx.fillStyle = bg === 'transparent' ? '#FFFFFF' : bg
+      ctx.fillRect(0, 0, canvasW, canvasH)
+    }
+    drawTransformedSource(ctx, source, placement, rc)
   }
-
-  // Stage 1: Geometry + Source photo
-  drawTransformedSource(ctx, source, placement, recipe.resize_crop)
 
   const fontById = new Map<string, StudioFontInfo>()
   for (const f of fonts) fontById.set(f.id, f)

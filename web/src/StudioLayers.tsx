@@ -9,8 +9,8 @@ type Stack = 'texts' | 'watermarks'
 type ImageRef = { uid: string; url: string; name: string }
 const categories = [['resize_crop', '裁剪与尺寸'], ['texts', '文字'], ['watermarks', '图片水印'], ['compression', '压缩与格式']] as const
 
-export function StudioLayers({ recipe, override, local, snap, toggle, select, lock, move, toggleVisible, remove }: {
-  recipe: StudioRecipe; override?: ImageOverride; local: boolean; snap: boolean; toggle: () => void
+export function StudioLayers({ recipe, override, local, poster, snap, toggle, select, lock, move, toggleVisible, remove }: {
+  recipe: StudioRecipe; override?: ImageOverride; local: boolean; poster?: boolean; snap: boolean; toggle: () => void
   select: (kind: Stack, id: string) => void
   lock: (kind: Stack, id: string, on: boolean) => void
   move: (kind: Stack, id: string, step: 1 | -1) => void
@@ -22,18 +22,20 @@ export function StudioLayers({ recipe, override, local, snap, toggle, select, lo
     <div className="studio-field-row"><strong>图层 · {layers.length}</strong>
       <label><input type="checkbox" checked={snap} onChange={toggle} />自动吸附</label></div>
     <small>上方图层在前。拖动时按住 Alt 可暂停对齐。</small>
-    <small>{local ? '排序只对本张生效。' : '排序应用到全部图片。编辑仅本张的图层会将该层应用到整批。'}</small>
+    {!poster && <small>{local ? '排序只对本张生效。' : '排序应用到全部图片。编辑仅本张的图层会将该层应用到整批。'}</small>}
     {layers.length === 0 && <p>添加文字或水印后，可以在这里调整顺序和锁定图层。</p>}
     {layers.map((entry, i) => {
       const { kind, layer } = entry
       const id = layer.id
       const changes = override?.[kind]?.[id]
-      const label = entry.kind === 'texts' ? entry.layer.content || '空文字' : '水印 ' + (recipe.watermarks.indexOf(entry.layer) + 1)
+      const label = entry.kind === 'texts' ? entry.layer.content || '空文字' :
+        (poster && entry.layer.source_type === 'temp' ? '图片 ' : '水印 ') + (recipe.watermarks.indexOf(entry.layer) + 1)
       const Icon = kind === 'texts' ? Type : Stamp
       return <div className="studio-stack-row" key={kind + id}>
         <button type="button" onClick={() => select(kind, id)} title={label}>
           <Icon size={15}/><span>{label}</span>
-          <small>{changes?.added ? '仅本张' : changes ? '本张微调' : '批量'}{!layer.enabled && ' · 隐藏'}</small>
+          {poster ? !layer.enabled && <small>隐藏</small> :
+            <small>{changes?.added ? '仅本张' : changes ? '本张微调' : '批量'}{!layer.enabled && ' · 隐藏'}</small>}
         </button>
         <button type="button" className="studio-icon" disabled={layer.locked}
           aria-label={(layer.enabled ? '隐藏' : '显示') + label} title={layer.enabled ? '隐藏' : '显示'}

@@ -11,6 +11,7 @@ import {
 import { CopySettings, StudioLayers } from './StudioLayers'
 import { StudioResults } from './StudioResults'
 import { StudioRecent } from './StudioRecent'
+import PosterDesigner from './PosterDesigner.tsx'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
 import { useStudioPreview } from './useStudioPreview'
@@ -161,8 +162,11 @@ function editorRecipe(recipe: StudioRecipe) {
 }
 
 export default function TemplateStudio({
-  open = true, onClose, workbenchBusy = false, workbenchProductCount = 0, workbenchTemplateCount = 0, onImportFromStudio,
+  open: studioOpen = true, onClose, workbenchBusy = false, workbenchProductCount = 0, workbenchTemplateCount = 0, onImportFromStudio,
 }: TemplateStudioProps) {
+  const [studioMode, setStudioMode] = useState<'batch' | 'poster'>('batch')
+  const [posterMounted, setPosterMounted] = useState(false)
+  const open = studioOpen && studioMode === 'batch'
   // ---- Catalogs from backend ----
   const [fonts, setFonts] = useState<StudioFontInfo[]>([])
   const [defaultFontId, setDefaultFontId] = useState('')
@@ -492,18 +496,20 @@ export default function TemplateStudio({
     })
   }, [])
   useEffect(() => {
+    if (!open) return
     for (const layer of effectiveRecipe.texts) {
       if (!layer.enabled) continue
       const info = fonts.find(font => font.id === layer.font_id) || fonts.find(font => font.id === defaultFontId)
       if (!info || requestedFonts.current.has(info.id)) continue
       loadFont(info)
     }
-  }, [effectiveRecipe.texts, fonts, defaultFontId, loadFont])
+  }, [open, effectiveRecipe.texts, fonts, defaultFontId, loadFont])
   const failedFont = fonts.find(font => fontStates[font.id] === 'failed'
     && effectiveRecipe.texts.some(layer => layer.enabled && (layer.font_id || defaultFontId) === font.id))
 
   // Ensure any referenced public logo image is loaded for canvas compositing
   useEffect(() => {
+    if (!open) return
     let cancelled = false
     for (const wm of effectiveRecipe.watermarks) {
       if (wm.source_type === 'logo' && wm.logo_id) {
@@ -525,7 +531,7 @@ export default function TemplateStudio({
     return () => {
       cancelled = true
     }
-  }, [effectiveRecipe.watermarks, logos])
+  }, [open, effectiveRecipe.watermarks, logos])
 
   // Load selected queue image into HTMLImageElement
   const selectedItem = useMemo(
@@ -725,7 +731,7 @@ export default function TemplateStudio({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null
+      const target = event.target instanceof HTMLElement ? event.target : null
       const isEditable =
         target &&
         (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
@@ -1045,14 +1051,18 @@ export default function TemplateStudio({
   }
 
   // ---- Logo & Temp Watermark Actions ----
+  const savePublicLogo = async (file: File) => {
+    const created = await uploadStudioLogo(file, { name: file.name.replace(/\.[^.]+$/, '') })
+    setLogos(prev => [created, ...prev])
+    return created
+  }
   const handleUploadPublicLogo = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
     setError('')
     try {
-      const created = await uploadStudioLogo(file, { name: file.name.replace(/\.[^.]+$/, '') })
-      setLogos((prev) => [created, ...prev])
+      const created = await savePublicLogo(file)
       // Auto-select on active watermark layer or add one if none exists
       if (activeWm) {
         selectWatermark(activeWm.id)
@@ -1106,32 +1116,28 @@ export default function TemplateStudio({
     }
   }
 
-  const handleDeletePublicLogo = async (logo: StudioLogoRecord) => {
+  const removePublicLogo = async (logo: StudioLogoRecord) => {
     if (!window.confirm(`确定从公共 Logo 库删除「${logo.name}」吗？`)) return
-    setError('')
+    let forced = false
     try {
       await deleteStudioLogo(logo.id)
-      setLogos((prev) => prev.filter((l) => l.id !== logo.id))
-      logoImagesRef.current.delete(`logo:${logo.id}`)
-      setLogoImagesTick((v) => v + 1)
-      setNotice(`已删除 Logo「${logo.name}」`)
     } catch (err) {
-      if (err instanceof StudioApiError && err.status === 409) {
-        const confirmForce = window.confirm(
-          `${err.message}\n\n确定仍要强制删除公共 Logo「${logo.name}」吗？（引用该 Logo 的配方在编辑时将提示重新选择水印）`,
-        )
-        if (!confirmForce) return
-        try {
-          await deleteStudioLogo(logo.id, { force: true })
-          setLogos((prev) => prev.filter((l) => l.id !== logo.id))
-          logoImagesRef.current.delete(`logo:${logo.id}`)
-          setLogoImagesTick((v) => v + 1)
-          setNotice(`已强制删除 Logo「${logo.name}」`)
-        } catch (forceErr) {
-          setError(forceErr instanceof Error ? forceErr.message : '强制删除 Logo 失败')
-        }
-        return
-      }
+      if (!(err instanceof StudioApiError && err.status === 409)) throw err
+      if (!window.confirm(`${err.message}\n\n确定仍要强制删除公共 Logo「${logo.name}」吗？（引用该 Logo 的配方在编辑时将提示重新选择水印）`)) return
+      await deleteStudioLogo(logo.id, { force: true })
+      forced = true
+    }
+    setLogos(prev => prev.filter(l => l.id !== logo.id))
+    logoImagesRef.current.delete(`logo:${logo.id}`)
+    setLogoImagesTick(v => v + 1)
+    return forced ? '已强制删除' : '已删除'
+  }
+  const handleDeletePublicLogo = async (logo: StudioLogoRecord) => {
+    setError('')
+    try {
+      const result = await removePublicLogo(logo)
+      if (result) setNotice(`${result} Logo「${logo.name}」`)
+    } catch (err) {
       setError(err instanceof Error ? err.message : '删除 Logo 失败')
     }
   }
@@ -1890,8 +1896,17 @@ export default function TemplateStudio({
     changeCompression({ output_format, preserve_format: output_format === 'original' })
   const formatControls = <StudioFormat config={compression}
     mixed={!perImageMode && varies('output_format')} change={changeFormat} />
+  const modes = (busy: boolean) => (
+    <div className="studio-mode-switch" role="group" aria-label="工坊模式">
+      <button type="button" aria-pressed={studioMode === 'batch'} disabled={busy}
+        onClick={() => setStudioMode('batch')}>图片批处理</button>
+      <button type="button" aria-pressed={studioMode === 'poster'} disabled={busy}
+        onClick={() => { setPosterMounted(true); setStudioMode('poster') }}>海报设计</button>
+    </div>
+  )
   return (
-    <div ref={shellRef} className="studio-shell studio-overlay" hidden={!open} aria-hidden={!open} tabIndex={-1} role="region" aria-label="模板工坊工作台"
+    <div ref={shellRef} className="studio-shell studio-overlay" hidden={!studioOpen} aria-hidden={!studioOpen} tabIndex={-1} role="region" aria-label="模板工坊工作台">
+    <div className="studio-batch-workspace" hidden={!open}
       onPointerDownCapture={e => {
         sliderDrag.current = e.target instanceof HTMLInputElement && e.target.type === 'range' ? 'start' : null
       }}
@@ -1921,6 +1936,7 @@ export default function TemplateStudio({
           <h2 className="studio-title">
             模板工坊
           </h2>
+          {open && modes(batchRunning || !!exportBusy || importBusy)}
           {activeRecipeName && (
             <span className="studio-active-recipe-chip" title={`当前配方：${activeRecipeName}`}>
               配方：{activeRecipeName}
@@ -2779,6 +2795,12 @@ export default function TemplateStudio({
           {error && <div className="studio-warning-box" role="alert">{error}</div>}
         </StudioExport>
       )}
+    </div>
+    {posterMounted && <PosterDesigner open={studioOpen && studioMode === 'poster'} modes={modes} onClose={onClose}
+      fonts={fonts} defaultFontId={defaultFontId} fontStates={fontStates} loadFont={loadFont}
+      logos={logos} saveLogo={savePublicLogo} removeLogo={removePublicLogo} limits={limits}
+      workbenchBusy={workbenchBusy} workbenchProductCount={workbenchProductCount}
+      workbenchTemplateCount={workbenchTemplateCount} onImportFromStudio={onImportFromStudio} />}
     </div>
   )
 }

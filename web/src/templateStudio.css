@@ -1,3 +1,5 @@
+@import './posterDesigner.css';
+
 /* The editor owns its light palette, including dialogs inside the dark workbench. */
 .studio-overlay[hidden] { display: none !important; }
 .studio-overlay:focus { outline: none; }

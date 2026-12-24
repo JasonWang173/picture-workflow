@@ -76,12 +76,12 @@ export async function runStudioBrowser(t, exercise, widths, withApp = false) {
   })
   const editorCode = result.output[0].code
   const cssFiles = Object.fromEntries(
-    ['styles', 'idleHistoryWall', 'naming', 'templateStudio'].map(name => [
+    ['styles', 'idleHistoryWall', 'naming', 'templateStudio', 'posterDesigner'].map(name => [
       `/css/${name}.css`,
       readFileSync(fileURLToPath(new URL(`../src/${name}.css`, import.meta.url)), 'utf8'),
     ]),
   )
-  const styles = Object.keys(cssFiles).map(href => `<link rel="stylesheet" href="${href}">`).join('')
+  const styles = Object.keys(cssFiles).filter(href => href !== '/css/posterDesigner.css').map(href => `<link rel="stylesheet" href="${href}">`).join('')
   const editorHtml = `<!doctype html><meta charset="utf-8">${styles}<body><div id="root"></div>
     <script>window.onerror = status => parent.postMessage({ width: innerWidth, status }, '*')</script><script src="/editor.js"></script>`
   const runnerHtml = `<!doctype html><meta charset="utf-8"><body><script>
