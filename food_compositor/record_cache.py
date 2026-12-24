@@ -103,23 +103,31 @@ class RecordCache:
     def _refresh(self, key, entry, loader, event, disk, snapshot, old, old_versions):
         try:
             records, versions = loader(old, old_versions)
+            merged = {item["id"]: item for item in records}
             with self.lock:
-                merged = {item["id"]: item for item in records}
                 for record_id, item in entry["changes"].items():
                     if item is None:
                         merged.pop(record_id, None)
                     else:
                         merged[record_id] = item
                     versions.pop(record_id, None)
+                records_changed = merged != entry["records"]
                 if snapshot is not None:
+                    had_disk_error = entry.get("disk_error", False)
                     try:
-                        snapshot.save(merged, versions, changed=merged != entry["records"] or versions != entry["versions"]
-                                      or entry.get("disk_error", False))
+                        snapshot.save(
+                            merged,
+                            versions,
+                            changed=records_changed or versions != entry["versions"] or had_disk_error,
+                            previous_records=None if had_disk_error else entry["records"],
+                            previous_versions=None if had_disk_error else entry["versions"],
+                            full_sync=had_disk_error,
+                        )
                         entry["disk_error"] = False
                     except (OSError, sqlite3.Error):
                         entry["disk_error"] = True
                         LOGGER.warning("空间站本地目录保存失败", exc_info=True)
-                if merged != entry['records']:
+                if records_changed:
                     entry.update(version=uuid4().hex, expires=self._next_expiry(merged))
                 entry.update(records=merged, versions=versions, at=time.monotonic(), error=False)
                 if disk is not None:

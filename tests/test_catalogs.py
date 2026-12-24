@@ -5,7 +5,8 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 
 import server
 from food_compositor import composition_archive, oss_rest
+from food_compositor.archive_snapshot import ArchiveSnapshot
 from food_compositor.composition_archive import CompositionArchive, history_day
 from food_compositor.record_cache import CatalogPending, RecordCache, read_records
 
@@ -39,6 +41,169 @@ class FakeStorage:
 
     def list(self, bucket, prefix):
         return [SimpleNamespace(key=key, etag=str(hash(data))) for key, data in self.objects.items() if key.startswith(prefix)]
+
+
+@contextmanager
+def trace_snapshot_writes():
+    changes, statements = [], []
+
+    class TracedConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.set_trace_callback(statements.append)
+
+        def close(self):
+            changes.append(self.total_changes)
+            super().close()
+
+    with patch('sqlite3.connect', TracedConnection):
+        yield changes, statements
+
+
+class ArchiveSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.snapshot = ArchiveSnapshot(Path(directory.name) / 'archive.sqlite3')
+        self.cache = RecordCache()
+
+    def refresh(self, records, versions):
+        result, stale = self.cache.get('key', lambda *_: (list(records.values()), versions.copy()),
+                                       snapshot=self.snapshot, force=True)
+        self.assertFalse(stale)
+        self.assertEqual({row['id']: row for row in result}, records)
+
+    def assert_snapshot(self, records, versions):
+        _, rows, etags = self.snapshot.load()
+        self.assertEqual({row['id']: row for row in rows}, records)
+        self.assertEqual(etags, versions)
+
+    def test_refresh_writes_only_the_delta_and_skips_unchanged_records(self):
+        records = {str(i): {'id': str(i)} for i in range(2000)}
+        versions = dict.fromkeys(records, 'v1')
+        self.refresh(records, versions)
+        with closing(sqlite3.connect(self.snapshot.path)) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+        with closing(self.snapshot._connect()) as db:
+            self.assertEqual(db.execute('PRAGMA busy_timeout').fetchone()[0], 5000)
+            self.assertEqual(db.execute('PRAGMA synchronous').fetchone()[0], 1)
+
+        del records['0'], versions['0']
+        records['1'] = {'id': '1', 'name': '变化'}
+        versions['2'] = 'etag-only'
+        for i in ('new1', 'new2', 'new3'):
+            records[i] = {'id': i}
+            versions[i] = 'v2'
+        with trace_snapshot_writes() as (changes, sql), patch('json.dumps', wraps=json.dumps) as dumps:
+            self.refresh(records, versions)
+        self.assertEqual(dumps.call_count, 5)
+        self.assertEqual(changes, [7])  # Five upserts, one deletion and the timestamp.
+        self.assertFalse(any('FROM records' in s and s.startswith('SELECT') for s in sql))
+        self.assert_snapshot(records, versions)
+
+        with trace_snapshot_writes() as (changes, sql):
+            self.refresh(records, versions)
+        self.assertEqual(changes, [1])
+        self.assertFalse(any('records' in s or 'CREATE' in s for s in sql))
+
+    def test_failed_update_and_save_force_reconciliation_without_rewriting_unchanged_rows(self):
+        records = {str(i): {'id': str(i)} for i in range(20)}
+        versions = dict.fromkeys(records, 'v1')
+        self.refresh(records, versions)
+        with self.assertLogs('food_compositor.record_cache', level='WARNING'), \
+                patch.object(self.snapshot, 'update', side_effect=sqlite3.OperationalError('disk full')):
+            self.cache.update('key', '0', None, snapshot=self.snapshot)
+        del records['0'], versions['0']
+        for failure in ('update', 'save'):
+            with self.subTest(failure=failure):
+                if failure == 'save':
+                    records['1'] = {'id': '1', 'name': 'changed'}
+                    with self.assertLogs('food_compositor.record_cache', level='WARNING'), \
+                            patch.object(self.snapshot, 'save', side_effect=OSError('unavailable')):
+                        self.refresh(records, versions)
+                with patch.object(self.snapshot, 'save', wraps=self.snapshot.save) as save, \
+                        trace_snapshot_writes() as (changes, _):
+                    self.refresh(records, versions)
+                self.assertTrue(save.call_args.kwargs['full_sync'])
+                self.assertIsNone(save.call_args.kwargs['previous_records'])
+                self.assertIsNone(save.call_args.kwargs['previous_versions'])
+                self.assertEqual(changes, [2])
+                self.assert_snapshot(records, versions)
+                self.assertFalse(self.cache.entries['key']['disk_error'])
+
+    def test_rebuild_after_external_truncation_even_if_memory_is_unchanged(self):
+        self.snapshot.update('a', {'id': 'a'})
+        self.assertFalse(self.snapshot.path.exists())
+        records, versions = {'a': {'id': 'a'}}, {'a': 'v1'}
+        self.refresh(records, versions)
+        self.snapshot.path.write_bytes(b'')
+        self.refresh(records, versions)
+        self.assert_snapshot(records, versions)
+        with closing(sqlite3.connect(self.snapshot.path)) as db:
+            db.execute('DROP TABLE records')
+        self.refresh(records, versions)
+        self.assert_snapshot(records, versions)
+
+    def test_refresh_preserves_concurrent_updates_in_memory_and_on_disk(self):
+        self.refresh({'old': {'id': 'old'}, 'edit': {'id': 'edit'}}, {'old': 'v1', 'edit': 'v1'})
+        started, finish = threading.Event(), threading.Event()
+
+        def slow(old, versions):
+            started.set()
+            finish.wait(5)
+            return old + [{'id': 'remote'}], {**versions, 'remote': 'v2'}
+
+        edited = {'id': 'edit', 'name': 'local'}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.cache.get, 'key', slow, snapshot=self.snapshot, force=True)
+            try:
+                self.assertTrue(started.wait(5))
+                self.cache.update('key', 'old', None, snapshot=self.snapshot)
+                self.cache.update('key', 'edit', edited, snapshot=self.snapshot)
+                self.cache.update('key', 'new', {'id': 'new'}, snapshot=self.snapshot)
+            finally:
+                finish.set()
+            rows, stale = result.result(timeout=5)
+        expected = {'edit': edited, 'new': {'id': 'new'}, 'remote': {'id': 'remote'}}
+        self.assertFalse(stale)
+        self.assertEqual({row['id']: row for row in rows}, expected)
+        self.assert_snapshot(expected, {'remote': 'v2'})
+
+    def test_direct_save_reconciles_legacy_database_and_checkpoints_after_large_deletion(self):
+        records = {str(i): {'id': str(i)} for i in range(503)}
+        self.snapshot.save(records, {}, changed=True)
+        with closing(sqlite3.connect(self.snapshot.path)) as db:
+            db.execute('PRAGMA journal_mode = DELETE')
+        self.assert_snapshot(records, {})
+        with closing(sqlite3.connect(self.snapshot.path)) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
+        kept = {'0': records['0'], '1': records['1']}
+        with trace_snapshot_writes() as (changes, sql):
+            self.snapshot.save(kept, {'1': 'changed'}, changed=True)
+        self.assertEqual(changes, [503])  # 501 deletions, one etag change and the timestamp.
+        self.assertLess(sql.index('COMMIT'), sql.index('PRAGMA wal_checkpoint(PASSIVE)'))
+        self.assert_snapshot(kept, {'1': 'changed'})
+        with closing(sqlite3.connect(self.snapshot.path)) as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+
+    def test_concurrent_load_update_and_save_publish_consistent_snapshots(self):
+        self.snapshot.save({'a': {'id': 'a', 'value': '0'}}, {'a': '0'}, changed=True)
+        start = threading.Barrier(6)
+
+        def worker(index):
+            start.wait(timeout=5)
+            for i in range(12):
+                value = str(i)
+                if index < 2:
+                    self.snapshot.save({'a': {'id': 'a', 'value': value}}, {'a': value}, changed=True)
+                elif index < 4:
+                    self.snapshot.update('b', {'id': 'b'} if i % 2 else None)
+                else:
+                    _, rows, versions = self.snapshot.load()
+                    self.assertEqual({r['id']: r['value'] for r in rows if r['id'] == 'a'}, {'a': versions['a']})
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(worker, range(6)))
 
 
 class CatalogCacheTest(unittest.TestCase):

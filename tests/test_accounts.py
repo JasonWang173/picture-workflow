@@ -1,7 +1,9 @@
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +18,68 @@ SITE = 'https://workbench.test'
 COOKIE = '__Host-workflow_session'
 DEVICE = COOKIE + '_device'
 PASSWORD = 'only a test password 25'
+
+
+class AccountSchemaTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / 'accounts.sqlite3'
+        self.store = AccountStore(self.path)
+
+    def test_missing_database_stays_missing_for_session_operations(self):
+        token = 'a' * 64
+        self.assertIsNone(self.store.session(token))
+        self.assertIsNone(self.store.remembered_account(token))
+        self.assertFalse(self.store.change_password(token, 'alice', PASSWORD, 'new'))
+        self.assertIsNone(self.store.resume(token, 'alice', token))
+        self.store.sign_out(token, device=token)
+        self.assertFalse(self.path.exists())
+
+    def test_wal_and_cached_schema_keep_session_reads_free_of_ddl_and_write_transactions(self):
+        device = 'a' * 64
+        statements = []
+
+        def connect(*args, **kwargs):
+            db = sqlite3.Connection(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(self.store, '_initialize_schema', wraps=self.store._initialize_schema) as initialize:
+            account, token = self.store.create('Alice', '小李', PASSWORD, previous_token='', new_device=device)
+            with patch('sqlite3.connect', connect):
+                for _ in range(4):
+                    self.assertEqual(self.store.session(token), account)
+                    self.assertEqual(self.store.remembered_account(device), account)
+            initialize.assert_called_once()
+        self.assertEqual(statements.count('PRAGMA schema_version'), 8)
+        self.assertFalse(any(sql.strip().upper().startswith(('CREATE', 'ALTER', 'PRAGMA TABLE_INFO', 'BEGIN'))
+                             for sql in statements))
+        with self.store._connect() as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+            self.assertEqual(db.execute('PRAGMA synchronous').fetchone()[0], 1)
+            self.assertEqual(db.execute('PRAGMA busy_timeout').fetchone()[0], 5000)
+            self.assertEqual(db.execute('PRAGMA foreign_keys').fetchone()[0], 1)
+
+    def test_concurrent_session_checks_and_sign_ins(self):
+        account, token = self.store.create('Alice', '小李', PASSWORD, previous_token='')
+        store = AccountStore(self.path)
+        start = threading.Barrier(6)
+
+        def worker(i):
+            start.wait(timeout=5)
+            if i < 2:
+                signed_in, issued = store.sign_in('alice', PASSWORD)
+                self.assertEqual(signed_in, account)
+                self.assertEqual(store.session(issued), account)
+            else:
+                for _ in range(12):
+                    self.assertEqual(store.session(token), account)
+
+        with patch.object(store, '_initialize_schema', wraps=store._initialize_schema) as initialize, \
+                ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(worker, range(6)))
+            initialize.assert_called_once()
 
 
 class AccountTest(unittest.TestCase):

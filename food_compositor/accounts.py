@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -54,6 +55,13 @@ def _new_password(password: str) -> tuple[bytes, bytes]:
 class AccountStore:
     def __init__(self, path: Path):
         self.path = path
+        self._init_lock = threading.Lock()
+        self._schema_key: tuple[int, int, int] | None = None
+
+    def _current_schema_key(self, database: sqlite3.Connection) -> tuple[int, int, int]:
+        stat = os.stat(self.path)
+        version = database.execute("PRAGMA schema_version").fetchone()[0]
+        return stat.st_dev, stat.st_ino, version
 
     @contextmanager
     def _connect(self):
@@ -64,10 +72,24 @@ class AccountStore:
             pass
         else:
             os.close(descriptor)
-        with closing(sqlite3.connect(self.path, timeout=5)) as database:
+        with closing(sqlite3.connect(self.path, timeout=10.0)) as database:
             database.row_factory = sqlite3.Row
+            database.execute("PRAGMA busy_timeout = 5000")
             database.execute("PRAGMA foreign_keys = ON")
-            database.executescript("""
+            # WAL persists on disk, but synchronous is local to each connection.
+            database.execute("PRAGMA synchronous = NORMAL")
+            if self._schema_key != self._current_schema_key(database):
+                with self._init_lock:
+                    if self._schema_key != self._current_schema_key(database):
+                        self._initialize_schema(database)
+            with database:
+                yield database
+
+    def _initialize_schema(self, database: sqlite3.Connection) -> None:
+        database.execute("PRAGMA journal_mode = WAL")
+        with database:
+            database.execute("BEGIN IMMEDIATE")
+            database.execute("""
                 CREATE TABLE IF NOT EXISTS accounts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     username TEXT NOT NULL UNIQUE,
@@ -75,28 +97,32 @@ class AccountStore:
                     salt BLOB NOT NULL,
                     password_hash BLOB NOT NULL,
                     enabled INTEGER NOT NULL DEFAULT 1
-                );
+                )
+            """)
+            database.execute("""
                 CREATE TABLE IF NOT EXISTS remembered_devices (
                     token_hash TEXT PRIMARY KEY,
                     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                     expires_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS remembered_expiry ON remembered_devices(expires_at);
+                )
+            """)
+            database.execute("CREATE INDEX IF NOT EXISTS remembered_expiry ON remembered_devices(expires_at)")
+            database.execute("""
                 CREATE TABLE IF NOT EXISTS account_sessions (
                     token_hash TEXT PRIMARY KEY,
                     account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                     expires_at INTEGER NOT NULL,
                     device_hash TEXT REFERENCES remembered_devices(token_hash) ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS account_session_expiry ON account_sessions(expires_at);
+                )
             """)
-            with database:
-                if "device_hash" not in {r["name"] for r in database.execute("PRAGMA table_info(account_sessions)")}:
-                    database.execute("BEGIN IMMEDIATE")
-                    if "device_hash" not in {r["name"] for r in database.execute("PRAGMA table_info(account_sessions)")}:
-                        database.execute("ALTER TABLE account_sessions ADD COLUMN device_hash TEXT REFERENCES remembered_devices(token_hash) ON DELETE CASCADE")
-                    database.commit()
-                yield database
+            database.execute("CREATE INDEX IF NOT EXISTS account_session_expiry ON account_sessions(expires_at)")
+            if "device_hash" not in {r["name"] for r in database.execute("PRAGMA table_info(account_sessions)")}:
+                database.execute("""
+                    ALTER TABLE account_sessions ADD COLUMN device_hash TEXT
+                    REFERENCES remembered_devices(token_hash) ON DELETE CASCADE
+                """)
+            key = self._current_schema_key(database)
+        self._schema_key = key
 
     def create(self, username: str, display_name: str, password: str, *,
                previous_token: str | None = None, previous_device: str = "", new_device: str = "") -> tuple[dict, str] | None:
