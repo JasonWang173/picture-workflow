@@ -1,12 +1,14 @@
 import io
+import multiprocessing
+import os
 import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -334,7 +336,16 @@ class GreenSlotDetectionTest(unittest.TestCase):
                 self.assertEqual(result.tobytes(), expected.tobytes())
 
 
+def _exit_test_worker():
+    if multiprocessing.parent_process() is None:
+        raise AssertionError('expected a spawned worker')
+    os._exit(1)
+
+
 class SharedExecutionTest(unittest.TestCase):
+    def setUp(self):
+        execution.shutdown_executor()
+
     def tearDown(self):
         execution.shutdown_executor()
 
@@ -363,21 +374,93 @@ class SharedExecutionTest(unittest.TestCase):
                 self.assertEqual(execution._active, 0)
                 self.assertEqual(execution._reserved, 0)
 
-    def test_broken_pool_releases_admission_and_can_be_recreated(self):
-        class Broken:
-            def submit(self, *args, **kwargs):
-                raise BrokenProcessPool('worker terminated')
-            def shutdown(self, **kwargs):
-                pass
+    def test_broken_pool_rebuilds_on_submit_and_releases_admission(self):
+        bad = Mock()
+        bad.submit.side_effect = BrokenProcessPool('worker terminated')
         good = ThreadPoolExecutor(max_workers=1)
-        try:
-            with patch.object(execution, 'ProcessPoolExecutor', side_effect=[Broken(), good]), patch.object(execution, 'worker_count', return_value=1), patch.object(execution, 'memory_budget', return_value=1024):
-                with self.assertRaises(BrokenProcessPool):
-                    execution.submit_composition(str, 'first', estimated_bytes=512)
-                self.assertEqual(execution._active, 0)
-                self.assertEqual(execution.submit_composition(str, 'second', estimated_bytes=512).result(), 'second')
-        finally:
-            execution.shutdown_executor()
+        with patch.object(execution, 'ProcessPoolExecutor', side_effect=[bad, good]) as create:
+            self.assertEqual(execution.submit_composition(str, 'first', estimated_bytes=512).result(3), 'first')
+            self.assertEqual(execution.submit_composition(str, 'second', estimated_bytes=512).result(3), 'second')
+        with execution._condition:
+            self.assertTrue(execution._condition.wait_for(lambda: execution._active == 0, timeout=3))
+        self.assertIs(execution._pool, good)
+        self.assertEqual(create.call_count, 2)
+        bad.shutdown.assert_called_once_with(wait=False)
+        self.assertEqual((execution._active, execution._reserved), (0, 0))
+
+    def test_two_broken_submissions_stop_and_clear_the_pool(self):
+        pools = [Mock(), Mock()]
+        for pool in pools:
+            pool.submit.side_effect = BrokenProcessPool('broken')
+        with patch.object(execution, 'ProcessPoolExecutor', side_effect=pools) as create:
+            with self.assertRaises(BrokenProcessPool):
+                execution.submit_composition(str, 1)
+        self.assertEqual(create.call_count, 2)
+        for pool in pools:
+            pool.shutdown.assert_called_once_with(wait=False)
+        self.assertIsNone(execution._pool)
+        self.assertEqual((execution._active, execution._reserved), (0, 0))
+
+    def test_late_broken_future_cannot_reset_replacement_or_leak_capacity(self):
+        old, new = Mock(), Mock()
+        first, late, current = Future(), Future(), Future()
+        old.submit.side_effect = [first, late]
+        new.submit.return_value = current
+        closed = threading.Event()
+        old.shutdown.side_effect = lambda wait: closed.set()
+        with patch.object(execution, 'ProcessPoolExecutor', side_effect=[old, new]), \
+             patch.object(execution, 'worker_count', return_value=2):
+            for _ in range(2):
+                execution.submit_composition(str, estimated_bytes=1)
+            first.set_exception(BrokenProcessPool('worker lost'))
+            self.assertTrue(closed.wait(3))
+            execution.submit_composition(str, estimated_bytes=1)
+            late.set_exception(BrokenProcessPool('same pool'))
+            current.cancel()
+        old.shutdown.assert_called_once_with(wait=False)
+        self.assertIs(execution._pool, new)
+        new.shutdown.assert_not_called()
+        self.assertEqual((execution._active, execution._reserved), (0, 0))
+
+    def test_result_before_release_callback_retries_on_fresh_pool(self):
+        old, new = Mock(), Mock()
+        failed, ready = Future(), Future()
+        old.submit.return_value = failed
+        new.submit.return_value = ready
+        ready.set_result('ok')
+        callback_started, resume = threading.Event(), threading.Event()
+
+        def pause_callbacks(_):
+            callback_started.set()
+            resume.wait(5)
+
+        failed.add_done_callback(pause_callbacks)
+        with patch.object(execution, 'ProcessPoolExecutor', side_effect=[old, new]), \
+             patch.object(execution, 'worker_count', return_value=2):
+            original = execution.submit_composition(str, estimated_bytes=1)
+            with ThreadPoolExecutor(max_workers=1) as manager:
+                manager.submit(failed.set_exception, BrokenProcessPool('lost'))
+                try:
+                    self.assertTrue(callback_started.wait(3))
+                    with self.assertRaises(BrokenProcessPool):
+                        execution.composition_result(original)
+                    retry = execution.submit_composition(str, estimated_bytes=1)
+                    self.assertEqual(execution.composition_result(retry), 'ok')
+                finally:
+                    resume.set()
+        self.assertIs(execution._pool, new)
+        self.assertFalse(execution._inflight)
+
+    def test_spawn_worker_exit_releases_slot_without_deadlocking_manager(self):
+        with patch.object(execution, 'worker_count', return_value=1):
+            future = execution.submit_composition(_exit_test_worker)
+            with self.assertRaises(BrokenProcessPool):
+                future.result(timeout=15)
+            with execution._condition:
+                self.assertTrue(execution._condition.wait_for(lambda: execution._active == 0, timeout=5))
+            self.assertIsNone(execution._pool)
+            self.assertEqual(execution._reserved, 0)
+            self.assertEqual(execution.submit_composition(str, 42).result(timeout=15), '42')
 
     def test_invalid_worker_override_uses_safe_hardware_limit(self):
         with patch.object(execution, 'cpu_limit', return_value=2), patch.object(execution, 'memory_budget', return_value=2048*execution.MIB):

@@ -64,7 +64,8 @@ test('handoff skips unusable rows before fetching, distinguishes missing and unr
   }
   assert.deepEqual(await fetchStudioResultsAsFiles({ items }, [], { fetch }), { files: [], skipped: [] })
   const { files, skipped } = await fetchStudioResultsAsFiles({ items }, [5, 4, 3, 6, 2, 1, 7, 8, 9, 99, 99], { fetch })
-  assert.deepEqual(calls, [5, 6, 7, 8, 9].map(n => '/items/' + n))
+  // Only page 6 has a transient network failure. Invalid content and 404s are final.
+  assert.deepEqual(calls, [5, 6, 7, 8, 9, 6, 6].map(n => '/items/' + n))
   assert.deepEqual(files.map(f => f.name), ['9.jpg'])
   assert.deepEqual(skipped.map(s => s.index), [5, 4, 3, 6, 2, 1, 7, 8, 99])
   assert.deepEqual(skipped.map(s => s.reason), ['成品已过期或不存在', '格式不支持主页面合成', '体积超限',

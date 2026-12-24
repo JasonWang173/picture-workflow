@@ -9,6 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
+LOGGER = logging.getLogger('uvicorn.error')
 MIB = 1024 * 1024
 
 
@@ -93,13 +94,45 @@ def _init_worker():
 _lock = threading.Lock()
 _condition = threading.Condition()
 _pool = None
+_inflight = {}
 _active = 0
 _reserved = 0
 _budget = None
 _workers = None
 
 
-def submit_composition(function, *args, estimated_bytes=1024 * MIB, cancel_check=None, **kwargs):
+def _reset_pool(failed_pool, *, defer_shutdown=False):
+    global _pool
+    with _lock:
+        if _pool is not failed_pool:
+            return
+        _pool = None
+    # CPython may run failure callbacks while holding the executor's non-reentrant
+    # shutdown lock. Detach immediately, then close once outside that callback.
+    if defer_shutdown:
+        threading.Thread(target=failed_pool.shutdown, kwargs={'wait': False},
+                         name='broken-pool-cleanup', daemon=True).start()
+    else:
+        failed_pool.shutdown(wait=False)
+
+
+def composition_result(future):
+    """Detach a broken pool before a caller can replay a failed job."""
+    try:
+        return future.result()
+    except BrokenProcessPool:
+        # Future.set_exception wakes result()/wait() before invoking callbacks.
+        # The waiter may win that race and otherwise retry on the same dead pool.
+        with _condition:
+            pool = _inflight.get(future)
+        if pool is not None:
+            _reset_pool(pool, defer_shutdown=True)
+        raise
+
+
+def submit_composition(function, *args, estimated_bytes=1024 * MIB, cancel_check=None,
+                       retry_broken_pool=True, **kwargs):
+    """Callers that replay the entire job own the one retry across submit and result."""
     global _pool, _active, _reserved, _budget, _workers
     with _condition:
         if _budget is None:
@@ -113,26 +146,43 @@ def submit_composition(function, *args, estimated_bytes=1024 * MIB, cancel_check
             cancel_check()
         _active += 1
         _reserved += reservation
-    def release(_future=None):
+
+    def release(future=None):
         global _active, _reserved
-        with _condition:
-            _active -= 1
-            _reserved -= reservation
-            _condition.notify_all()
+        try:
+            if future is not None and not future.cancelled() and isinstance(future.exception(), BrokenProcessPool):
+                _reset_pool(pool, defer_shutdown=True)
+        finally:
+            with _condition:
+                _inflight.pop(future, None)
+                _active -= 1
+                _reserved -= reservation
+                _condition.notify_all()
+
     try:
-        with _lock:
-            if _pool is None:
-                _pool = ProcessPoolExecutor(max_workers=_workers, mp_context=multiprocessing.get_context('spawn'), initializer=_init_worker)
-                logging.getLogger('uvicorn.error').info('合成进程池启动：workers=%s，内存预算=%s MiB', _workers, _budget // MIB)
+        for attempt in range(2):
+            if attempt and cancel_check is not None:
+                cancel_check()
+            with _lock:
+                if _pool is None:
+                    _pool = ProcessPoolExecutor(max_workers=_workers, mp_context=multiprocessing.get_context('spawn'),
+                                                initializer=_init_worker)
+                    LOGGER.info('合成进程池启动：workers=%s，内存预算=%s MiB', _workers, _budget // MIB)
+                pool = _pool
+            # Never hold _lock across submit: a completion callback may need it.
             try:
-                future = _pool.submit(function, *args, **kwargs)
+                future = pool.submit(function, *args, **kwargs)
+                break
             except BrokenProcessPool:
-                _pool.shutdown(wait=False)
-                _pool = None
-                raise
+                LOGGER.warning('合成进程池提交中断，第 %s 次尝试', attempt + 1, exc_info=True)
+                _reset_pool(pool)
+                if attempt or not retry_broken_pool:
+                    raise
     except BaseException:
         release()
         raise
+    with _condition:
+        _inflight[future] = pool
     future.add_done_callback(release)
     return future
 

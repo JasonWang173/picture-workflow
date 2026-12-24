@@ -20,6 +20,7 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
@@ -33,7 +34,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .activity import foreground_work
 from .cancellation import CompositionCancelled, cancellation_scope
-from .execution import submit_composition, worker_count
+from .execution import composition_result, submit_composition, worker_count
 from .image_conversion import capabilities as image_capabilities
 from .storage_guard import StorageFull, ensure_space
 from .studio_compression import EXTENSIONS, check_output_size, target_kb
@@ -54,6 +55,7 @@ from .studio_engine import (
 from .studio_store import LogoInUseError, RecipeConflictError, StudioStore
 
 LOGGER = logging.getLogger(__name__)
+_POOL_INTERRUPTED = "服务端图片渲染进程意外中断，请重试"
 
 _BATCH_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _ASSET_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -630,6 +632,7 @@ class StudioJobs:
         batch_dir = self.root / batch_id
         cancel_marker = batch_dir / "cancel.requested"
         futures: dict[Future[dict[str, Any]], int] = {}
+        pool_retried: set[int] = set()
 
         def check_cancel() -> None:
             if cancel_marker.exists():
@@ -680,7 +683,16 @@ class StudioJobs:
                             item["error"] = None
                         else:
                             try:
-                                meta = future.result()
+                                meta = composition_result(future)
+                            except BrokenProcessPool:
+                                LOGGER.warning("渲染进程池中断：批次 %s，第 %s 项", batch_id, idx, exc_info=True)
+                                if cancel_marker.exists() or state["status"] in {"cancelled", "cancelling"}:
+                                    item.update(status="cancelled", error=None)
+                                elif idx in pool_retried or state["status"] in _FINISHED_STATUSES:
+                                    item.update(status="failed", error=_POOL_INTERRUPTED)
+                                else:
+                                    pool_retried.add(idx)
+                                    item.update(status="queued", error=None)
                             except CompositionCancelled:
                                 item["status"] = "cancelled"
                                 item["error"] = None
@@ -761,8 +773,14 @@ class StudioJobs:
                                 str(cancel_marker),
                                 estimated_bytes=est_bytes,
                                 cancel_check=check_cancel,
+                                retry_broken_pool=False,  # share one retry with result() failures
                             )
                             futures[fut] = idx
+                        except BrokenProcessPool as exc:
+                            # Use the same ownership, cancellation and per-index checks as result().
+                            failed = Future()
+                            failed.set_exception(exc)
+                            record_completions([(idx, failed)])
                         except CompositionCancelled:
                             with self.lock(batch_id):
                                 state = self._read_state(batch_dir)
@@ -1243,20 +1261,32 @@ class StudioJobs:
                         temp_assets=temp_assets,
                     )
                     check_studio_memory_limit(est_bytes)
-                    data, meta = await run_in_threadpool(
-                        lambda: submit_composition(
-                            _render_studio_preview_worker,
-                            str(source_path),
-                            parsed_recipe,
-                            parsed_override,
-                            logo_paths,
-                            temp_assets,
-                            font_specs,
-                            fallback_font,
-                            estimated_bytes=est_bytes,
-                        ).result()
-                    )
+
+                    def render_preview():
+                        for attempt in range(2):
+                            try:
+                                future = submit_composition(
+                                    _render_studio_preview_worker,
+                                    str(source_path),
+                                    parsed_recipe,
+                                    parsed_override,
+                                    logo_paths,
+                                    temp_assets,
+                                    font_specs,
+                                    fallback_font,
+                                    estimated_bytes=est_bytes,
+                                    retry_broken_pool=False,
+                                )
+                                return composition_result(future)
+                            except BrokenProcessPool:
+                                LOGGER.warning("精准预览渲染进程池中断，第 %s 次尝试", attempt + 1, exc_info=True)
+                                if attempt:
+                                    raise
+
+                    data, meta = await run_in_threadpool(render_preview)
                     check_output_size(len(data), _item_target_kb(parsed_recipe, parsed_override), meta.get("bytes"))
+                except BrokenProcessPool:
+                    raise HTTPException(status_code=503, detail=_POOL_INTERRUPTED) from None
                 except StudioMemoryBudgetError as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from None
                 except ValueError as exc:

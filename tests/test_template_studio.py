@@ -11,7 +11,8 @@ import threading
 import time
 import unittest
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1130,7 +1131,7 @@ class StudioAPITest(unittest.TestCase):
         )
         self.executor = ThreadPoolExecutor(max_workers=2)
 
-        def submit(function, *args, estimated_bytes=None, cancel_check=None, **kwargs):
+        def submit(function, *args, estimated_bytes=None, cancel_check=None, retry_broken_pool=True, **kwargs):
             if cancel_check is not None:
                 cancel_check()
             return self.executor.submit(function, *args, **kwargs)
@@ -1530,6 +1531,107 @@ class StudioAPITest(unittest.TestCase):
             self.assertEqual(loaded["output_format"], "jpeg")
         loaded["enabled"] = False
         self.assertIsNone(self.client.post(path, json={"glyphs": {}, "compression": loaded}).json()["target_bytes"])
+
+    def _pool_test_upload(self, count):
+        recipe = {"compression": {"enabled": False, "output_format": "png"}}
+        batch_id = self.client.post("/api/studio/batches", json={
+            "recipe": recipe, "expected_count": count, "auto_process": False,
+        }).json()["batch_id"]
+        path = "/api/studio/batches/" + batch_id
+        pixels = _encode_image(Image.new("RGBA", (96, 128), (72, 140, 180, 117)))
+        for idx in range(1, count + 1):
+            self.client.put(f"{path}/items/{idx}", files={"file": (f"{idx}.png", pixels, "image/png")}).raise_for_status()
+        return batch_id, path
+
+    def test_broken_pool_submit_and_result_recover_in_same_batch(self):
+        batch_id, path = self._pool_test_upload(4)
+        attempts = [0] * 4
+
+        def submit(fn, *args, **kwargs):
+            idx = int(args[2].split("-")[-1])
+            attempts[idx - 1] += 1
+            if idx == 2 and attempts[1] == 1:
+                future = Future()
+                future.set_exception(BrokenProcessPool("terminated abruptly"))
+                return future
+            if idx == 3 and attempts[2] == 1:
+                raise BrokenProcessPool("the process pool is not usable anymore")
+            return self.executor.submit(fn, *args)
+
+        with patch("food_compositor.studio_api.submit_composition", side_effect=submit):
+            self.client.post(path + "/start").raise_for_status()
+            done = self._wait_batch_done(batch_id)
+        self.assertEqual(attempts, [1, 2, 2, 1])
+        self.assertEqual((done["succeeded"], done["failed"]), (4, 0))
+        for item in done["items"]:
+            self.assertEqual(item["status"], "done")
+            self.assertIsNone(item["error"])
+            with Image.open(io.BytesIO(self.client.get(item["output_url"]).content)) as png:
+                self.assertEqual((png.format, png.size, png.mode), ("PNG", (96, 128), "RGBA"))
+                self.assertEqual(png.getextrema()[3], (117, 117))
+
+    def test_broken_pool_retry_limit_is_shared_and_validation_is_not_retried(self):
+        batch_id, path = self._pool_test_upload(2)
+        attempts = [0, 0]
+
+        def submit(fn, *args, **kwargs):
+            i = int(args[2].split("-")[-1]) - 1
+            attempts[i] += 1
+            if i == 1:
+                raise ValueError("图片超限")
+            if attempts[i] == 1:
+                raise BrokenProcessPool("worker lost")
+            failed = Future()
+            failed.set_exception(BrokenProcessPool("A process in the process pool was terminated abruptly"))
+            return failed
+
+        with patch("food_compositor.studio_api.submit_composition", side_effect=submit):
+            self.client.post(path + "/start").raise_for_status()
+            result = self._wait_batch_done(batch_id)
+        self.assertEqual(attempts, [2, 1])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual([it["error"] for it in result["items"]], ["服务端图片渲染进程意外中断，请重试", "图片超限"])
+
+    def test_cancel_during_pool_failure_cannot_requeue_page(self):
+        batch_id, path = self._pool_test_upload(1)
+        started = threading.Event()
+        pending = Future()
+        pending.set_running_or_notify_cancel()
+
+        def submit(*args, **kwargs):
+            started.set()
+            return pending
+
+        with patch("food_compositor.studio_api.submit_composition", side_effect=submit) as call:
+            self.client.post(path + "/start").raise_for_status()
+            try:
+                self.assertTrue(started.wait(3))
+                self.client.post(path + "/cancel").raise_for_status()
+            finally:
+                pending.set_exception(BrokenProcessPool("worker lost"))
+            result = self._wait_batch_done(batch_id)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual((result["status"], result["items"][0]["status"]), ("cancelled", "cancelled"))
+
+    def test_preview_broken_pool_recovers_once_then_returns_localized_503(self):
+        file = ("test.png", _encode_image(Image.new("RGBA", (96, 96))), "image/png")
+        recipe = {"compression": {"enabled": False, "output_format": "png"}}
+
+        def preview():
+            return self.client.post("/api/studio/preview", files={"image": file}, data={"recipe": json.dumps(recipe)})
+
+        failed = Future()
+        failed.set_exception(BrokenProcessPool("terminated abruptly"))
+        with patch("food_compositor.studio_api.submit_composition") as call:
+            call.side_effect = lambda fn, *args, **kw: failed if call.call_count == 1 else self.executor.submit(fn, *args)
+            response = preview()
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(call.call_count, 2)
+        with patch("food_compositor.studio_api.submit_composition", side_effect=[failed, BrokenProcessPool("broken")]) as call:
+            response = preview()
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["detail"], "服务端图片渲染进程意外中断，请重试")
+            self.assertEqual(call.call_count, 2)
 
     def test_four_images_share_preview_and_export_pixels_after_batch_edits(self):
         logo = self.client.post("/api/studio/logos", data={"name": "Red"},

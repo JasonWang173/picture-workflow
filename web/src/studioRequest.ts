@@ -199,10 +199,15 @@ export async function fetchStudioResultsAsFiles(
       check()
       const { item, url, name, type, position } = eligible[cursor++]
       try {
-        const response = await request(url, { signal, credentials: 'same-origin', mode: 'same-origin', cache: 'no-store' })
-        check()
-        if (!response.ok) throw new Error(response.status === 404 ? '成品已过期或不存在' : `读取失败（HTTP ${response.status}）`)
-        const blob = await response.blob()
+        const blob = await withTransientRetry(async () => {
+          const response = await request(url, { signal, credentials: 'same-origin', mode: 'same-origin', cache: 'no-store' })
+          check()
+          if (!response.ok) {
+            const reason = response.status === 404 ? '成品已过期或不存在' : `读取失败（HTTP ${response.status}）`
+            throw new StudioApiError(response.status, reason, retryAfterSeconds(response))
+          }
+          return response.blob()
+        }, signal)
         check()
         if (!blob.size) throw new Error('成品为空')
         if (item.output_bytes != null && blob.size !== item.output_bytes) throw new Error('成品大小与记录不符')
@@ -252,6 +257,37 @@ export class StudioApiError extends Error {
   }
 }
 
+function retryAfterSeconds(response: Response) {
+  const raw = response.headers?.get('Retry-After')?.trim()
+  if (!raw) return undefined
+  const seconds = Number.isFinite(Number(raw)) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined
+}
+
+function transient(error: unknown) {
+  return error instanceof TypeError ||
+    (error instanceof StudioApiError && [429, 502, 503, 504].includes(error.status))
+}
+
+const backoff = [500, 1200]
+function waitForRetry(error: unknown, attempt: number, signal?: AbortSignal) {
+  const seconds = error instanceof StudioApiError ? error.retryAfterSec : undefined
+  return sleep(seconds == null ? backoff[attempt] : Math.min(3000, seconds * 1000), signal)
+}
+
+async function withTransientRetry<T>(send: () => Promise<T>, signal?: AbortSignal, retries = backoff.length): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      return await send()
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (!transient(error) || attempt >= retries) throw error
+      await waitForRetry(error, attempt, signal)
+    }
+  }
+}
+
 async function parseError(response: Response, fallback: string): Promise<StudioApiError> {
   let detail = fallback
   try {
@@ -262,13 +298,7 @@ async function parseError(response: Response, fallback: string): Promise<StudioA
   } catch {
     // response may not be JSON (e.g. proxy 502 HTML)
   }
-  const retryRaw = response.headers.get('Retry-After')
-  const retryParsed = retryRaw ? Number(retryRaw) : NaN
-  return new StudioApiError(
-    response.status,
-    detail,
-    Number.isFinite(retryParsed) && retryParsed > 0 ? retryParsed : undefined,
-  )
+  return new StudioApiError(response.status, detail, retryAfterSeconds(response))
 }
 
 async function readJson<T>(response: Response, fallbackError: string): Promise<T> {
@@ -469,20 +499,20 @@ export async function createStudioBatch(params: {
   autoProcess?: boolean
   signal?: AbortSignal
 }): Promise<StudioBatchStatus> {
-  const response = await fetch('/api/studio/batches', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      recipe: params.recipe,
-      expected_count: params.expectedCount,
-      name_prefix: params.namePrefix || '',
-      naming_mode: params.namingMode || 'original',
-      sequence_start: params.sequenceStart ?? 1,
-      auto_process: params.autoProcess ?? true,
-    }),
-    signal: params.signal,
+  const body = JSON.stringify({
+    recipe: params.recipe,
+    expected_count: params.expectedCount,
+    name_prefix: params.namePrefix || '',
+    naming_mode: params.namingMode || 'original',
+    sequence_start: params.sequenceStart ?? 1,
+    auto_process: params.autoProcess ?? true,
   })
-  return readJson(response, '创建批处理任务失败')
+  return withTransientRetry(async () => {
+    const response = await fetch('/api/studio/batches', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: params.signal,
+    })
+    return readJson<StudioBatchStatus>(response, '创建批处理任务失败')
+  }, params.signal, 1)
 }
 
 export async function uploadStudioBatchAsset(
@@ -495,12 +525,11 @@ export async function uploadStudioBatchAsset(
   const body = new FormData()
   body.append('file', file)
   body.append('asset_key', assetKey)
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/assets${retry ? '?retry=1' : ''}`, {
-    method: 'POST',
-    body,
-    signal,
-  })
-  await readJson(response, '上传临时水印失败')
+  const url = `/api/studio/batches/${encodeURIComponent(batchId)}/assets${retry ? '?retry=1' : ''}`
+  await withTransientRetry(async () => {
+    const response = await fetch(url, { method: 'POST', body, signal })
+    await readJson(response, '上传临时水印失败')
+  }, signal)
 }
 
 export async function uploadStudioBatchItem(
@@ -526,11 +555,10 @@ export async function uploadStudioBatchItem(
 }
 
 export async function startStudioBatch(batchId: string, signal?: AbortSignal): Promise<StudioBatchStatus> {
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/start`, {
-    method: 'POST',
-    signal,
-  })
-  return readJson(response, '启动批处理任务失败')
+  return withTransientRetry(async () => {
+    const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/start`, { method: 'POST', signal })
+    return readJson<StudioBatchStatus>(response, '启动批处理任务失败')
+  }, signal)
 }
 
 export function mergeProgress(previous: StudioBatchStatus | undefined, update: StudioBatchStatus) {
@@ -623,28 +651,20 @@ export async function pollStudioBatchUntilFinished(
   onUpdate: (status: StudioBatchStatus) => void,
   signal?: AbortSignal,
 ): Promise<StudioBatchStatus> {
-  let transientFailures = 0
   let previous: StudioBatchStatus | undefined
   let delay = 600
   while (true) {
     if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
-    try {
-      const status = await fetchStudioBatchStatus(batchId, signal, previous)
-      transientFailures = 0
-      if (!previous || !status.revision || previous.revision !== status.revision) {
-        onUpdate(status)
-        delay = status.total > 100 ? 1200 : 600
-      } else delay = Math.min(3000, delay + 400)
-      previous = status
-      if (['done', 'failed', 'cancelled'].includes(status.status)) {
-        return status
-      }
-    } catch (error) {
-      if (signal?.aborted) throw error
-      if (error instanceof StudioApiError && error.status < 500) throw error
-      transientFailures += 1
-      if (transientFailures > 8) throw error
-    }
+    const status: StudioBatchStatus = await withTransientRetry(
+      () => fetchStudioBatchStatus(batchId, signal, previous), signal,
+    )
+    signal?.throwIfAborted()
+    if (!previous || !status.revision || previous.revision !== status.revision) {
+      onUpdate(status)
+      delay = status.total > 100 ? 1200 : 600
+    } else delay = Math.min(3000, delay + 400)
+    previous = status
+    if (['done', 'failed', 'cancelled'].includes(status.status)) return status
     await sleep(typeof document !== 'undefined' && document.hidden ? 5000 : delay, signal)
   }
 }
@@ -666,6 +686,7 @@ export async function runStreamingStudioBatch(params: {
   concurrency?: number
   signal?: AbortSignal
   onBatchCreated?: (batchId: string) => void
+  onAssetProgress?: (uploaded: number, total: number) => void
   onUploadProgress?: (uploaded: number, total: number) => void
   onStatusUpdate?: (status: StudioBatchStatus) => void
 }): Promise<StudioBatchStatus> {
@@ -697,28 +718,33 @@ export async function runStreamingStudioBatch(params: {
     }
   }
 
-  try {
+  // Share the same two lanes and abort signal across both upload phases.
+  const concurrency = Math.max(1, Math.min(2, Math.floor(params.concurrency ?? 2) || 1))
+  const uploadAbort = new AbortController()
+  const onExternalAbort = () => uploadAbort.abort()
+  signal?.addEventListener('abort', onExternalAbort, { once: true })
+  if (signal?.aborted) onExternalAbort()
+
+  const uploadAssets = async () => {
     const needed = new Set<string>()
     for (const item of items) {
       const effective = item.override ? mergeRecipeOverride(recipe, item.override) : recipe
       for (const key of usedAssetKeys(effective)) needed.add(key)
     }
-    for (const key of needed) {
-      const file = tempWatermarks?.get(key)
-      if (!file) throw new Error('请重新选择临时水印')
-      await uploadStudioBatchAsset(batchId, key, file, signal)
+    const keys = needed.values()
+    let uploaded = 0
+    const lane = async () => {
+      for (const key of keys) {
+        uploadAbort.signal.throwIfAborted()
+        const file = tempWatermarks?.get(key)
+        if (!file) throw new Error('请重新选择临时水印')
+        await uploadStudioBatchAsset(batchId, key, file, uploadAbort.signal)
+        uploadAbort.signal.throwIfAborted()
+        params.onAssetProgress?.(++uploaded, needed.size)
+      }
     }
-  } catch (err) {
-    await stopIncompleteBatch()
-    throw err
+    await Promise.all(Array.from({ length: Math.min(concurrency, needed.size) }, lane))
   }
-
-  // Upload images in bounded concurrency (default 2) so the server processes smoothly while receiving.
-  // Link an internal AbortController so any lane error cancels sibling lanes cleanly and avoids half-batches.
-  const concurrency = Math.max(1, Math.min(2, params.concurrency ?? 2))
-  const uploadAbort = new AbortController()
-  const onExternalAbort = () => uploadAbort.abort()
-  signal?.addEventListener('abort', onExternalAbort, { once: true })
 
   let nextCursor = 0
   let uploadedCount = 0
@@ -733,19 +759,18 @@ export async function runStreamingStudioBatch(params: {
       } catch (err) {
         if (uploadAbort.signal.aborted || signal?.aborted) throw err
         const status = err instanceof StudioApiError ? err.status : 0
-        const transient = [429, 502, 503, 504].includes(status) || err instanceof TypeError
-        if ((transient && status !== 429) || (attempt > 0 && status === 409)) {
+        const retryable = transient(err)
+        if ((retryable && status !== 429) || (attempt > 0 && status === 409)) {
           // A proxy can lose the response after the server committed this file.
           const live = await fetchStudioBatchStatus(batchId, uploadAbort.signal).catch(() => undefined)
           const row = live?.items.find(item => item.index === idx + 1)
           if (row && row.original_bytes === entry.file.size && row.original_name === entry.file.name) return
           if (row || live?.upload_complete || uploadAbort.signal.aborted) throw err
         }
-        if (!transient || attempt >= 2) {
+        if (!retryable || attempt >= backoff.length) {
           throw new Error(`第 ${idx + 1} 张「${entry.file.name}」上传失败。\n${err instanceof Error ? err.message : '请检查网络连接'}`)
         }
-        const seconds = err instanceof StudioApiError ? err.retryAfterSec : undefined
-        await sleep(Math.min(3000, Math.max(300, seconds ? seconds * 1000 : 700 * 2 ** attempt)), uploadAbort.signal)
+        await waitForRetry(err, attempt, uploadAbort.signal)
       }
     }
   }
@@ -783,7 +808,8 @@ export async function runStreamingStudioBatch(params: {
   }
 
   try {
-    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()))
+    await uploadAssets()
+    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
   } catch (err) {
     uploadAbort.abort()
     await stopIncompleteBatch()
