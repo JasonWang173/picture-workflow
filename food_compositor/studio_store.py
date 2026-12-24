@@ -13,7 +13,7 @@ import shutil
 import sqlite3
 import uuid
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable
@@ -21,7 +21,10 @@ from typing import Any, Callable
 from PIL import Image, UnidentifiedImageError
 
 from .storage_guard import ensure_space
-from .studio_engine import DISPLAY_FONTS, MAX_STUDIO_INPUT_PIXELS, default_starter_recipes, font_supports_cjk, validate_recipe
+from .studio_engine import (
+    DISPLAY_FONTS, MAX_STUDIO_INPUT_PIXELS, _validate_canvas_dims, default_starter_recipes,
+    font_supports_cjk, validate_recipe,
+)
 
 
 class RecipeConflictError(ValueError):
@@ -29,13 +32,18 @@ class RecipeConflictError(ValueError):
 
 
 class LogoInUseError(ValueError):
-    """Raised when deleting a public logo still referenced by team recipes."""
+    """A shared image is still used in a recipe or a poster preset."""
 
-    def __init__(self, recipes: list[dict[str, str]]):
+    def __init__(self, recipes: list[dict[str, str]], presets: list[str] | None = None):
         self.recipes = recipes
-        names = "、".join(r["name"] for r in recipes[:5])
-        suffix = f" 等 {len(recipes)} 个配方" if len(recipes) > 5 else ""
-        super().__init__(f"该 Logo 正在被团队配方使用（{names}{suffix}），请先调整配方或确认强制删除")
+        self.presets = presets or []
+        refs = []
+        if self.presets:
+            refs.append("海报预设「" + "、".join(self.presets) + "」")
+        if recipes:
+            refs.append("团队配方「" + "、".join(r["name"] for r in recipes) + "」")
+        super().__init__("该图片正在被" + "和".join(refs) + "使用，请先调整或确认强制删除")
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -269,6 +277,28 @@ class StudioStore:
                     conn.execute(
                         "INSERT INTO studio_schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                         (1, "001_initial_studio_tables", _utc_now()),
+                    )
+                if not conn.execute("SELECT 1 FROM studio_schema_migrations WHERE version = 3").fetchone():
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS studio_poster_presets (
+                            id TEXT PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            description TEXT NOT NULL DEFAULT '',
+                            width INTEGER NOT NULL,
+                            height INTEGER NOT NULL,
+                            background TEXT NOT NULL DEFAULT 'transparent',
+                            watermarks_json TEXT NOT NULL DEFAULT '[]',
+                            texts_json TEXT NOT NULL DEFAULT '[]',
+                            created_by TEXT NOT NULL DEFAULT '',
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                    """)
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_studio_poster_presets_updated "
+                                 "ON studio_poster_presets(updated_at DESC)")
+                    conn.execute(
+                        "INSERT INTO studio_schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (3, "003_poster_presets", _utc_now()),
                     )
                 conn.execute("COMMIT")
             except BaseException:
@@ -753,8 +783,12 @@ class StudioStore:
                 return False
             if not force:
                 refs = self._recipes_referencing_logo_in_conn(conn, logo_id)
-                if refs:
-                    raise LogoInUseError(refs)
+                presets = [
+                    preset["name"] for preset in conn.execute("SELECT name, watermarks_json FROM studio_poster_presets")
+                    if any(wm["logo_id"] == logo_id for wm in json.loads(preset["watermarks_json"]))
+                ]
+                if refs or presets:
+                    raise LogoInUseError(refs, presets)
             storage_key = str(row["storage_key"])
             conn.execute("DELETE FROM studio_logos WHERE id = ?", (logo_id,))
         if storage_key.startswith("local:"):
@@ -774,6 +808,95 @@ class StudioStore:
                 except Exception:
                     LOGGER.warning("删除 OSS Logo 失败：%s", oss_key, exc_info=True)
         return True
+
+    # Poster presets store editable layers, never browser-local files or preview images.
+    @staticmethod
+    def _poster_record(row: sqlite3.Row) -> dict[str, Any]:
+        record = dict(row)
+        for key in ("watermarks", "texts"):
+            record[key] = json.loads(record.pop(key + "_json"))
+        return record
+
+    @staticmethod
+    def _poster_values(conn: sqlite3.Connection, data: dict[str, Any]) -> tuple:
+        name = data.get("name")
+        description = data.get("description", "")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+            raise ValueError("预设名称不能为空且不能超过 80 个字符")
+        if not isinstance(description, str) or len(description) > 300:
+            raise ValueError("预设说明须为不超过 300 个字符的文本")
+        width, height = data.get("width"), data.get("height")
+        if type(width) is not int or type(height) is not int:
+            raise ValueError("画布宽高必须为整数")
+        _validate_canvas_dims(width, height)
+        background = data.get("background", "transparent")
+        if background != "transparent":
+            if not isinstance(background, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", background):
+                raise ValueError("画布背景必须是透明底或六位十六进制颜色")
+            background = background.upper()
+        layers = {key: data.get(key, []) for key in ("watermarks", "texts")}
+        if not all(isinstance(items, list) for items in layers.values()):
+            raise ValueError("图片与文字图层必须是数组")
+        recipe = validate_recipe(layers)
+        ids = set()
+        for wm in recipe["watermarks"]:
+            if wm["source_type"] != "logo" or not wm["logo_id"]:
+                raise ValueError("海报预设只能使用图片库或水印库中已保存的图片，请先入库")
+            wm["asset_key"] = ""
+            ids.add(wm["logo_id"])
+        for logo_id in ids:
+            if not conn.execute("SELECT 1 FROM studio_logos WHERE id = ?", (logo_id,)).fetchone():
+                raise ValueError("预设引用的图片已不存在，请重新选择图片")
+        return (name.strip(), description.strip(), width, height, background,
+                json.dumps(recipe["watermarks"], ensure_ascii=False),
+                json.dumps(recipe["texts"], ensure_ascii=False))
+
+    def list_poster_presets(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM studio_poster_presets ORDER BY updated_at DESC, rowid DESC")
+            return [self._poster_record(row) for row in rows]
+
+    def get_poster_preset(self, preset_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
+            return self._poster_record(row) if row else None
+
+    def create_poster_preset(self, *, created_by: str = "", **fields: Any) -> dict[str, Any]:
+        with self._connect() as conn:
+            # Serialize reference validation and persistence with delete_logo.
+            conn.execute("BEGIN IMMEDIATE")
+            values = self._poster_values(conn, fields)
+            preset_id, now = uuid.uuid4().hex[:16], _utc_now()
+            conn.execute("""
+                INSERT INTO studio_poster_presets
+                    (id, name, description, width, height, background, watermarks_json, texts_json,
+                     created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (preset_id, *values, created_by.strip()[:64], now, now))
+            row = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
+            return self._poster_record(row)
+
+    def update_poster_preset(self, preset_id: str, *, expected_updated_at: str | None = None,
+                             **fields: Any) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
+            if not row:
+                return None
+            if expected_updated_at is not None and expected_updated_at != row["updated_at"]:
+                raise RecipeConflictError("预设已被其他人修改，请刷新后重新套用或另存为新预设")
+            values = self._poster_values(conn, {**self._poster_record(row), **fields})
+            next_version = datetime.fromisoformat(row["updated_at"]) + timedelta(microseconds=1)
+            now = max(datetime.now(timezone.utc), next_version)
+            conn.execute("""
+                UPDATE studio_poster_presets SET name = ?, description = ?, width = ?, height = ?, background = ?,
+                    watermarks_json = ?, texts_json = ?, updated_at = ? WHERE id = ?
+            """, (*values, now.isoformat(), preset_id))
+            updated = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
+            return self._poster_record(updated)
+
+    def delete_poster_preset(self, preset_id: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM studio_poster_presets WHERE id = ?", (preset_id,)).rowcount > 0
 
     # ------------------------------------------------------------------
     # Team Recipe Library (studio_recipes)

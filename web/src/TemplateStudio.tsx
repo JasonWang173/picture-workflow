@@ -173,6 +173,7 @@ export default function TemplateStudio({
   const [defaultFontId, setDefaultFontId] = useState('')
   const [fontStates, setFontStates] = useState<Record<string, FontState>>({})
   const [logos, setLogos] = useState<StudioLogoRecord[]>([])
+  const watermarkLogos = useMemo(() => logos.filter(l => l.category !== 'poster_asset'), [logos])
   const [recipeQuery, setRecipeQuery] = useState('')
   const [recipes, setRecipes] = useState<StudioRecipeRecord[]>([])
   const [logoImagesTick, setLogoImagesTick] = useState(0)
@@ -475,7 +476,7 @@ export default function TemplateStudio({
         if (controller.signal.aborted) return
         setFonts(fontData.fonts)
         setDefaultFontId(fontData.default_font_id)
-        setLogos(logoList)
+        setLogos(prev => [...prev, ...logoList.filter(l => !prev.some(item => item.id === l.id))])
         setRecipes(recipeList)
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -1043,8 +1044,8 @@ export default function TemplateStudio({
   }
 
   // ---- Logo & Temp Watermark Actions ----
-  const savePublicLogo = async (file: File) => {
-    const created = await uploadStudioLogo(file, { name: file.name.replace(/\.[^.]+$/, '') })
+  const savePublicLogo = async (file: File, category = 'general') => {
+    const created = await uploadStudioLogo(file, { category, name: file.name.replace(/\.[^.]+$/, '') })
     setLogos(prev => [created, ...prev])
     return created
   }
@@ -1109,13 +1110,13 @@ export default function TemplateStudio({
   }
 
   const removePublicLogo = async (logo: StudioLogoRecord) => {
-    if (!window.confirm(`确定从公共 Logo 库删除「${logo.name}」吗？`)) return
+    if (!window.confirm(`确定从${logo.category === 'poster_asset' ? '图片库' : '公共 Logo 库'}删除「${logo.name}」吗？`)) return
     let forced = false
     try {
       await deleteStudioLogo(logo.id)
     } catch (err) {
       if (!(err instanceof StudioApiError && err.status === 409)) throw err
-      if (!window.confirm(`${err.message}\n\n确定仍要强制删除公共 Logo「${logo.name}」吗？（引用该 Logo 的配方在编辑时将提示重新选择水印）`)) return
+      if (!window.confirm(`${err.message}\n\n仍要强制删除「${logo.name}」吗？相关预设和配方将缺少此图片，需要重新选择。`)) return
       await deleteStudioLogo(logo.id, { force: true })
       forced = true
     }
@@ -2124,9 +2125,9 @@ export default function TemplateStudio({
                         </button>
                       </div>
                     </div>
-                    {logos.length > 0 ? (
+                    {watermarkLogos.length > 0 ? (
                       <div className="studio-logo-grid">
-                        {logos.map((logo) => (
+                        {watermarkLogos.map((logo) => (
                           <div
                             key={logo.id}
                             className={`studio-logo-tile ${activeWm?.source_type === 'logo' && activeWm.logo_id === logo.id ? 'is-active' : ''}`}

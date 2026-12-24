@@ -15,14 +15,15 @@ export interface PosterResources {
   defaultFontId: string
 }
 
-export const PosterThumbnail = memo(function PosterThumbnail({ page, resources }: {
+export const PosterThumbnail = memo(function PosterThumbnail({ page, resources, backdropImage }: {
+  backdropImage?: HTMLImageElement
   page: PosterPage; resources: PosterResources
 }) {
   const ref = useRef<HTMLCanvasElement>(null)
   useLayoutEffect(() => {
-    renderStudioPreviewCanvas({ canvas: ref.current!, source: null, blankCanvas: page,
+    renderStudioPreviewCanvas({ canvas: ref.current!, source: null, blankCanvas: page, backdropImage,
       recipe: pageToStudioRecipe(page), ...resources, maxRenderEdge: 280 })
-  }, [page, resources])
+  }, [page, resources, backdropImage])
   return <canvas className={page.background === 'transparent' ? 'poster-checker' : ''} ref={ref} />
 })
 
@@ -30,10 +31,11 @@ type Drag = {
   pointer: number; box: CanvasHitBox; x: number; y: number; handle?: LayerHandle; layer: Layer; moved: boolean
 }
 
-export function PosterCanvas({ page, resources, selected, selectedBox, select, change, snap, actions, pageNumber, count }: {
+export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, selected, selectedBox, select, change, snap, actions, pageNumber, count }: {
   page: PosterPage; resources: PosterResources; selected: string | null; select: (id: string | null) => void
   change: (id: string, patch: Partial<TextLayer & WatermarkLayer>, merge: boolean) => void
   selectedBox: RefObject<CanvasHitBox | null>
+  backdropImage?: HTMLImageElement; toggleBackdrop?: () => void
   snap: boolean; actions: ReactNode; pageNumber: number; count: number
 }) {
   const viewport = useRef<HTMLDivElement>(null)
@@ -68,10 +70,10 @@ export function PosterCanvas({ page, resources, selected, selectedBox, select, c
     }
   }, [])
   useLayoutEffect(() => {
-    const result = renderStudioPreviewCanvas({ canvas: canvas.current!, source: null, blankCanvas: page,
+    const result = renderStudioPreviewCanvas({ canvas: canvas.current!, source: null, blankCanvas: page, backdropImage,
       recipe: pageToStudioRecipe(page), ...resources, maxRenderEdge: edge })
     setBoxes(result.hitBoxes)
-  }, [page, resources, edge])
+  }, [page, resources, edge, backdropImage])
 
   const point = (e: Pick<PointerEvent, 'clientX' | 'clientY'>) => {
     const rect = canvas.current!.getBoundingClientRect()
@@ -166,6 +168,9 @@ export function PosterCanvas({ page, resources, selected, selectedBox, select, c
     </div>
     <footer className="poster-zoom">
       <span>第 {pageNumber} / {count} 页</span><span>{width} × {height} px</span>
+      {toggleBackdrop && <button className="poster-photo-chip" type="button" aria-pressed={!!backdropImage}
+        onClick={toggleBackdrop}>{backdropImage ? '预览底图已开 · 点此隐藏' : '预览底图已关 · 点此显示'}</button>}
+      {page.backgroundImage && <strong className="poster-photo-warning">本页将导出背景图</strong>}
       <button type="button" title="缩小" onClick={() => magnify(0.8)}><Minus size={15} /></button>
       <output>{Math.round(scale * 100)}%</output>
       <button type="button" title="放大" onClick={() => magnify(1.25)}><Plus size={15} /></button>

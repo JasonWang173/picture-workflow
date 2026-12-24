@@ -7,7 +7,7 @@ import { usedAssetKeys } from './studioPreflight'
 import { fetchStudioOutput, fileError, overTarget, outputFileFormat, withStudioWriteLock, writeStudioFile } from './studioFiles'
 import { fingerprint } from './namingFiles'
 import type { StudioFontInfo } from './studioCanvas'
-import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe } from './studioRecipe'
+import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe, type TextLayer, type WatermarkLayer } from './studioRecipe'
 
 export interface StudioLogoRecord {
   id: string
@@ -355,6 +355,48 @@ export async function deleteStudioLogo(logoId: string, options?: { force?: boole
   const query = options?.force ? '?force=true' : ''
   const response = await fetch(`/api/studio/logos/${encodeURIComponent(logoId)}${query}`, { method: 'DELETE' })
   await readJson(response, '删除 Logo 失败')
+}
+
+export interface PosterPresetRecord {
+  id: string
+  name: string
+  description: string
+  width: number
+  height: number
+  background: 'transparent' | string
+  watermarks: WatermarkLayer[]
+  texts: TextLayer[]
+  created_by: string
+  created_at: string
+  updated_at: string
+}
+
+type PresetFields = Pick<PosterPresetRecord, 'name' | 'width' | 'height'>
+  & Partial<Pick<PosterPresetRecord, 'description' | 'background' | 'watermarks' | 'texts'>>
+
+const presetPath = '/api/studio/poster-presets'
+
+export async function fetchPosterPresets(signal?: AbortSignal): Promise<PosterPresetRecord[]> {
+  const data = await readJson<{ presets: PosterPresetRecord[] }>(await fetch(presetPath, { signal }), '读取海报预设失败')
+  return data.presets || []
+}
+
+export async function createPosterPreset(payload: PresetFields): Promise<PosterPresetRecord> {
+  return readJson(await fetch(presetPath, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  }), '保存海报预设失败')
+}
+
+export async function updatePosterPreset(id: string, payload: Partial<PresetFields> & {
+  expected_updated_at?: string
+}): Promise<PosterPresetRecord> {
+  return readJson(await fetch(presetPath + '/' + encodeURIComponent(id), {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  }), '更新海报预设失败')
+}
+
+export async function deletePosterPreset(id: string): Promise<void> {
+  await readJson(await fetch(presetPath + '/' + encodeURIComponent(id), { method: 'DELETE' }), '删除海报预设失败')
 }
 
 export async function fetchStudioRecipes(businessTag?: string, signal?: AbortSignal): Promise<StudioRecipeRecord[]> {

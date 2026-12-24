@@ -127,6 +127,9 @@ export function PosterExport(props: Options) {
         batch = await pollStudioBatchUntilFinished(retry.batchId, onStatusUpdate, signal)
       } else {
         for (const page of subset) {
+          if (page.backgroundImage?.sourceType === 'logo' && !props.logos.some(l => l.id === page.backgroundImage?.logoId)) {
+            throw new Error('背景图已从图片库删除，请重新选择图片')
+          }
           if (page.watermarks.some(w => w.enabled && w.source_type === 'logo' && !props.logos.some(l => l.id === w.logo_id))) {
             throw new Error('水印库中的图片已删除，请替换或隐藏对应图层')
           }
@@ -136,7 +139,7 @@ export function PosterExport(props: Options) {
           + [...submission.tempWatermarks.values()].reduce((sum, file) => sum + file.size, 0)
         if (limits && bytes > limits.max_batch_bytes) throw new Error('贴图与页面总大小超过上限，请分批导出')
         guard()
-        names = submission.items.map(item => item.file.name)
+        names = submission.items.map(item => item.file.name.replace(/\.[^.]+$/, '.png'))
         batch = await runStreamingStudioBatch({
           ...submission, signal, onStatusUpdate,
           onBatchCreated: id => {

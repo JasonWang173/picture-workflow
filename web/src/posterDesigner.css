@@ -222,7 +222,7 @@
   pointer-events: none;
 }
 .poster-gallery-thumb:hover:enabled { outline: 2px solid var(--accent); }
-.poster-designer .poster-gallery-delete {
+.poster-designer .poster-gallery-delete, .poster-designer .poster-gallery-save {
   position: absolute;
   right: 4px;
   top: 4px;
@@ -234,6 +234,90 @@
   box-shadow: 0 1px 4px #1f2c461c;
 }
 .poster-designer .poster-gallery-delete:hover { color: #b12a3b; background: #fff3f3; }
+.poster-designer .poster-gallery-save { left: 4px; right: auto; color: var(--accent); }
+.poster-designer .poster-gallery-save:disabled { background: var(--soft); opacity: 1; }
+.poster-designer .poster-gallery-save:hover:enabled { background: var(--soft); }
+.poster-preset-dialog fieldset { min-width: 0; }
+.poster-preset-dialog label { display: grid; gap: 6px; margin: 8px 0; }
+.poster-preset-dialog input, .poster-search {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.poster-preset-dialog small, .poster-preset-card small { display: block; line-height: 1.6; }
+.poster-preset-card {
+  border-radius: 10px;
+  padding: 9px;
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.poster-preset-sample {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  height: 132px;
+  background: var(--surface);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.poster-preset-sample canvas { max-width: 100%; max-height: 122px; box-shadow: 0 1px 5px #28334421; }
+.poster-preset-title, .poster-inline-actions, .poster-search, .poster-photo-row,
+.poster-photo label, .poster-photo button { display: flex; align-items: center; gap: 6px; }
+.poster-preset-title, .poster-preset-card .poster-inline-actions { margin-top: 7px; }
+.poster-preset-title, .poster-photo-row { justify-content: space-between; }
+.poster-preset-title strong, .poster-photo-row span, .poster-preset-card small {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.poster-preset-title strong { color: var(--ink); }
+.poster-designer .poster-inline-actions button, .poster-designer .poster-photo-row button {
+  color: var(--accent);
+  font-size: 12px;
+  gap: 3px;
+  padding: 7px 3px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.poster-designer .poster-inline-actions button {
+  flex: 1 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--soft);
+}
+.poster-inline-actions button:hover:enabled, .poster-photo-row button:hover:enabled { background: #dce9ff; }
+.poster-search input { flex: 1; width: 0; min-width: 0; background: transparent; border: 0; color: inherit; }
+.poster-search:focus-within { border-color: var(--accent); }
+.poster-color-panel { margin-top: 12px; }
+.poster-photo { margin-top: 12px; display: flex; flex-direction: column; gap: 12px; font-size: 12px; }
+.poster-photo label { cursor: pointer; }
+.poster-photo input { accent-color: var(--accent); margin: 0; }
+.poster-photo-row img { width: 40px; height: 40px; object-fit: cover; border-radius: 6px; }
+.poster-photo-row span { flex: 1; }
+.poster-photo small { border-radius: 7px; padding: 9px; line-height: 1.6; background: var(--soft); color: #265495; }
+.poster-designer .poster-photo-warning { color: #a4450b; background: #fff1dc; padding: 7px; border-radius: 7px; }
+.poster-zoom:has(.poster-photo-chip, .poster-photo-warning) { flex: none; flex-wrap: wrap; padding: 4px; }
+.poster-designer .poster-zoom .poster-photo-chip {
+  background: #e0eaff;
+  font-weight: 550;
+  font-size: 12px;
+  color: #234cae;
+  padding: 5px 9px;
+  border-radius: 14px;
+  white-space: nowrap;
+}
+.poster-designer .poster-photo-chip[aria-pressed=false] { background: #e6e9ef; color: #45526a; }
+@container (max-width: 535px) {
+  .poster-zoom:has(.poster-photo-chip, .poster-photo-warning) span { display: none; }
+}
+@container (max-width: 358px) {
+  .poster-zoom :is(.poster-photo-chip, .poster-photo-warning) { flex-basis: 100%; text-align: center; }
+}
 .poster-designer.is-dropping .poster-stage { position: relative; }
 .poster-designer.is-dropping .poster-stage::after {
   content: '松开即可添加图片到当前页';

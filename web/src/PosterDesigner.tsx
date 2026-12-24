@@ -1,12 +1,12 @@
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Check, Copy, Files, ImagePlus, Layers3, LockKeyhole,
+  ArrowDown, ArrowLeft, ArrowUp, Bookmark, BookmarkPlus, Check, Copy, Files, ImagePlus, Layers3, LockKeyhole,
   Plus, Redo2, RotateCcw, Stamp, Trash2, Type, Undo2, Upload, X,
 } from 'lucide-react'
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode,
 } from 'react'
 import {
-  createPosterHistory, createPosterPage, deletePosterPage, duplicatePosterPage, insertPosterPage,
+  applyPresetToPage, createPageFromPreset, createPosterHistory, createPosterPage, deletePosterPage, duplicatePosterPage, insertPosterPage,
   movePosterPage, pageToStudioRecipe, POSTER_COLORS, POSTER_MAX_IMAGES, POSTER_MAX_TEXTS, POSTER_SIZE_PRESETS,
   updatePosterPage, type PosterDocument, type PosterPage, type PosterPatch,
 } from './posterDesigner.ts'
@@ -18,13 +18,15 @@ import { isTextEntryElement, nudgeLayer, watermarkHeight } from './studioTransfo
 import { validateCanvasDimensions, type CanvasHitBox, type StudioFontInfo } from './studioCanvas'
 import type { StudioLimits } from './studioPreflight'
 import type { FontState } from './studioFonts'
-import type { StudioLogoRecord } from './studioRequest'
+import type { PosterPresetRecord, StudioLogoRecord } from './studioRequest'
 import type { TemplateStudioProps } from './TemplateStudio'
 import { StudioLayers } from './StudioLayers'
 import { StudioTextPanel } from './StudioTextPanel'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { PosterCanvas, PosterThumbnail } from './PosterCanvas'
 import { PosterExport } from './PosterExport'
+import { ImageLibrary, PhotoPanel, PresetDialog, PresetPanel, SwitchTabs, type BackgroundImage, type ReferencePhoto } from './PosterLibrary'
+import { usePosterImages, usePosterPresets } from './usePosterPresets'
 
 interface Props extends TemplateStudioProps {
   modes: (busy: boolean) => ReactNode
@@ -34,17 +36,20 @@ interface Props extends TemplateStudioProps {
   loadFont: (font: StudioFontInfo) => void
   fontStates: Record<string, FontState>
   logos: StudioLogoRecord[]
-  saveLogo: (file: File) => Promise<StudioLogoRecord>
+  saveLogo: (file: File, category?: string) => Promise<StudioLogoRecord>
   removeLogo: (logo: StudioLogoRecord) => Promise<string | undefined>
 }
 
 const tools = [
-  ['页面', Files], ['添加', ImagePlus], ['水印', Stamp], ['文字', Type], ['图层', Layers3],
+  ['页面', Files], ['预设', Bookmark], ['添加', ImagePlus], ['水印', Stamp], ['文字', Type], ['图层', Layers3],
 ] as const
 type Tool = typeof tools[number][0]
 type LocalAsset = { key: string; url: string; name: string }
 
-function CanvasProperties({ page, update }: { page: PosterPage; update: (patch: PosterPatch) => void }) {
+function CanvasProperties({ page, update, photo, onColor }: {
+  page: PosterPage; update: (patch: PosterPatch) => void; photo: ReactNode; onColor: (background: string) => void
+}) {
+  const [tab, setTab] = useState(page.backgroundImage ? 1 : 0)
   const [draft, setDraft] = useState({ width: String(page.width), height: String(page.height) })
   const [issue, setIssue] = useState('')
   useLayoutEffect(() => {
@@ -84,22 +89,25 @@ function CanvasProperties({ page, update }: { page: PosterPage; update: (patch: 
     </section>
     <section>
       <h4>画布背景</h4>
-      <div className="studio-field-row"><span>当前背景色</span>
-        <button type="button" className="poster-reset" onClick={() => update({ background: '#FFFFFF' })}>
-          <RotateCcw size={13} />恢复默认白底</button>
-      </div>
-      <div className="poster-background">
-        <i className={transparent ? 'poster-checker' : ''} style={{ backgroundColor: page.background }} />
-        {transparent ? '透明底' : page.background}
-      </div>
-      <span>推荐颜色</span>
-      <div className="poster-colors">
-        {POSTER_COLORS.map(({ value, label }) => <button type="button" key={value} aria-label={label}
-          title={label} aria-pressed={value === page.background} onClick={() => update({ background: value })}
-          className={value === 'transparent' ? 'poster-checker' : ''} style={{ backgroundColor: value }}>
-          {value === page.background && <Check size={16} strokeWidth={3} />}
-        </button>)}
-      </div>
+      <SwitchTabs labels={['颜色', '图片']} active={tab} choose={setTab} />
+      {tab ? photo : <div className="poster-color-panel">
+        <div className="studio-field-row"><span>当前背景色</span>
+          <button type="button" className="poster-reset" onClick={() => onColor('#FFFFFF')}>
+            <RotateCcw size={13} />恢复默认白底</button>
+        </div>
+        <div className="poster-background">
+          <i className={transparent ? 'poster-checker' : ''} style={{ backgroundColor: page.background }} />
+          {transparent ? '透明底' : page.background}
+        </div>
+        <span>推荐颜色</span>
+        <div className="poster-colors">
+          {POSTER_COLORS.map(({ value, label }) => <button type="button" key={value} aria-label={label}
+            title={label} aria-pressed={value === page.background} onClick={() => onColor(value)}
+            className={value === 'transparent' ? 'poster-checker' : ''} style={{ backgroundColor: value }}>
+            {value === page.background && <Check size={16} strokeWidth={3} />}
+          </button>)}
+        </div>
+      </div>}
     </section>
   </aside>
 }
@@ -124,10 +132,19 @@ export default function PosterDesigner(props: Props) {
   const [loading, setLoading] = useState(false)
   const busy = loading || exporting
   const [error, setError] = useState('')
+  const [library, setLibrary] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [reference, setReference] = useState<ReferencePhoto>()
   const [assets, setAssets] = useState<LocalAsset[]>([])
   const files = useRef(new Map<string, File>())
   const urls = useRef(new Set<string>())
   const [images, setImages] = useState(new Map<string, HTMLImageElement>())
+  const libraryInput = useRef<HTMLInputElement>(null)
+  const referenceInput = useRef<HTMLInputElement>(null)
+  const { presets, issue, savedId, storeImage, savePreset, removePreset } = usePosterPresets(open, logos, files.current, props.saveLogo)
+  usePosterImages(open, pages, presets, logos, images, setImages, reference?.image.logoId)
+  const watermarks = useMemo(() => logos.filter(logo => logo.category !== 'poster_asset'), [logos])
   const resources = useMemo(() => ({ logoImages: images, fonts, defaultFontId }), [images, fonts, defaultFontId, fontStates])
   const root = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
@@ -140,6 +157,11 @@ export default function PosterDesigner(props: Props) {
   const canPage = pages.length < (limits?.max_files ?? 1000)
   const top = Math.max(0, ...page.texts.map(l => l.z_index ?? 1000), ...page.watermarks.map(l => l.z_index ?? 0)) + 10
 
+  useEffect(() => {
+    if (!notice) return
+    const timer = window.setTimeout(() => setNotice(''), 2600)
+    return () => window.clearTimeout(timer)
+  }, [notice])
   useLayoutEffect(() => {
     if (open) root.current?.focus({ preventScroll: true })
     slider.current = null
@@ -150,14 +172,15 @@ export default function PosterDesigner(props: Props) {
   }, [open, tool, activeId, index])
   useEffect(() => {
     if (!open) return
-    const needed = new Set(pages.flatMap(p => p.texts.filter(t => t.enabled).map(t => t.font_id || defaultFontId)))
+    const needed = new Set([...pages, ...presets].flatMap(p => p.texts.filter(t => t.enabled).map(t => t.font_id || defaultFontId)))
     for (const font of fonts) {
       if (needed.has(font.id) && !fontStates[font.id]) loadFont(font)
     }
-  }, [open, pages, fonts, defaultFontId, fontStates, loadFont])
+  }, [open, pages, presets, fonts, defaultFontId, fontStates, loadFont])
   useEffect(() => {
     // A deleted cloud logo must not remain visible from the preview cache.
     const ids = new Set(logos.map(l => 'logo:' + l.id))
+    setReference(prev => prev?.image.logoId && !ids.has('logo:' + prev.image.logoId) ? undefined : prev)
     setImages(old => {
       const next = new Map([...old].filter(([key]) => key.startsWith('temp:') || ids.has(key)))
       return next.size === old.size ? old : next
@@ -167,8 +190,10 @@ export default function PosterDesigner(props: Props) {
     // A removed thumbnail can still be needed for export, undo or redo on any page.
     if (files.current.size <= assets.length) return
     const keep = new Set(assets.map(asset => asset.key))
+    if (reference?.image.assetKey) keep.add(reference.image.assetKey)
     for (const doc of [...history.past, history.present, ...history.future]) {
       for (const p of doc.pages) {
+        if (p.backgroundImage?.assetKey) keep.add(p.backgroundImage.assetKey)
         for (const wm of p.watermarks) if (wm.source_type === 'temp') keep.add(wm.asset_key)
       }
     }
@@ -184,7 +209,7 @@ export default function PosterDesigner(props: Props) {
       for (const key of expired) next.delete('temp:' + key)
       return next
     })
-  }, [assets, history, images])
+  }, [assets, history, images, reference])
   useEffect(() => {
     const owned = urls.current
     return () => { for (const url of owned) URL.revokeObjectURL(url) }
@@ -298,7 +323,7 @@ export default function PosterDesigner(props: Props) {
     catch (err) { setError(err instanceof Error ? err.message : '素材操作失败') }
     finally { setLoading(false) }
   }
-  type UploadTarget = 'local' | 'logo' | 'replace'
+  type UploadTarget = 'local' | 'logo' | 'replace' | 'library' | 'reference'
   function supported(file: File) {
     return /\.(png|jpe?g|webp)$/i.test(file.name) && (!file.type || /^image\/(png|jpeg|webp)$/.test(file.type))
   }
@@ -325,13 +350,14 @@ export default function PosterDesigner(props: Props) {
     const files = Array.from(e.dataTransfer.files)
     const images = files.filter(supported)
     if (!images.length) { setError('请拖入 PNG、JPG 或 WebP 图片'); return }
+    setLibrary(false)
     setTool('添加')
     addFiles(images, 'local', files.length - images.length)
   }
   function addFiles(inputs: File[], target: UploadTarget, skipped = 0) {
     if (!inputs.length || busy) return
     void withLoading(async () => {
-      if (target !== 'replace' && inputs.length + page.watermarks.length > POSTER_MAX_IMAGES) {
+      if ((target === 'logo' || target === 'local') && inputs.length + page.watermarks.length > POSTER_MAX_IMAGES) {
         throw new Error('每页最多 16 个图片或水印图层，请减少选择数量')
       }
       const additions: LocalAsset[] = []
@@ -342,7 +368,8 @@ export default function PosterDesigner(props: Props) {
           if (!supported(file)) {
             throw new Error('请选择 PNG、JPG 或 WebP 图片')
           }
-          if (!file.size || file.size > Math.min(20 * 1024 * 1024, limits?.max_logo_bytes ?? Infinity)) {
+          const limit = target === 'reference' ? limits?.max_file_bytes : limits?.max_logo_bytes
+          if (!file.size || file.size > Math.min(20 * 1024 * 1024, limit ?? Infinity)) {
             throw new Error('请上传非空图片，单张不超过 20 MB')
           }
           const url = URL.createObjectURL(file)
@@ -358,7 +385,10 @@ export default function PosterDesigner(props: Props) {
             throw new Error('单张图片不能超过 ' + maxPixels / 10000 + ' 万像素')
           }
           try { await img.decode() } catch { throw new Error('无法读取图片，请检查文件是否损坏') }
-          if (target === 'logo') {
+          if (target === 'library') {
+            await props.saveLogo(file, 'poster_asset')
+            URL.revokeObjectURL(pending.pop()!)
+          } else if (target === 'logo') {
             const logo = await props.saveLogo(file)
             loaded.set('logo:' + logo.id, img)
             addImages([{ source_type: 'logo', logo_id: logo.id }])
@@ -372,6 +402,14 @@ export default function PosterDesigner(props: Props) {
         for (const [i, asset] of additions.entries()) files.current.set(asset.key, inputs[i])
         setImages(prev => new Map([...prev, ...loaded]))
         if (target === 'logo') return
+        if (target === 'library') {
+          setNotice('已存入图片库 ' + inputs.length + ' 张')
+          return
+        }
+        if (target === 'reference') {
+          choosePhoto({ sourceType: 'temp', assetKey: additions[0].key })
+          return
+        }
         setAssets(prev => [...prev, ...additions])
         if (target === 'replace' && image) {
           change(image.id, { source_type: 'temp', asset_key: additions[0].key, logo_id: '', enabled: true })
@@ -385,10 +423,47 @@ export default function PosterDesigner(props: Props) {
       }
     })
   }
-  function placeLogo(logo: StudioLogoRecord, img: HTMLImageElement) {
+  function placeLogo(logo: StudioLogoRecord, img: HTMLImageElement, scale = 22) {
     if (!img.naturalWidth) { setError('水印图片尚未就绪，请稍后重试'); return }
     setImages(prev => new Map(prev).set('logo:' + logo.id, img))
-    addImages([{ source_type: 'logo', logo_id: logo.id }])
+    addImages([{ source_type: 'logo', logo_id: logo.id, scale_pct: scale }])
+  }
+
+  // Reference photos live outside the document and never flow into exports unless explicitly included.
+  function matchesReference(src: BackgroundImage) {
+    return reference && src.sourceType === reference.image.sourceType &&
+      src.logoId === reference.image.logoId && src.assetKey === reference.image.assetKey
+  }
+  function currentPhoto(p: PosterPage): ReferencePhoto | undefined {
+    if (p.backgroundImage) return { image: p.backgroundImage, pageId: p.id, visible: true,
+      all: !!reference?.all && !!matchesReference(p.backgroundImage) }
+    if (reference?.all || reference?.pageId === p.id) return reference
+  }
+  function resolvePhoto(photo?: ReferencePhoto) {
+    const src = photo?.image
+    if (src) return images.get(src.sourceType === 'logo' ? 'logo:' + src.logoId : 'temp:' + src.assetKey)
+  }
+  function visibleBackdrop(p: PosterPage) {
+    const photo = currentPhoto(p)
+    return photo?.visible ? resolvePhoto(photo) : undefined
+  }
+  function choosePhoto(image: BackgroundImage) {
+    setReference({ image, pageId: activeId, visible: true, all: reference?.all ?? true })
+    if (page.backgroundImage) patchPage({ backgroundImage: undefined })
+  }
+  const photo = currentPhoto(page)
+  const photoName = photo?.image.assetKey ? files.current.get(photo.image.assetKey)?.name
+    : logos.find(l => l.id === photo?.image.logoId)?.name
+  const togglePhoto = () => { if (photo) setReference({ ...photo, visible: !photo.visible }) }
+  function applyPreset(p: PosterPresetRecord, insert: boolean) {
+    if (insert && !canPage) return
+    commit(insert ? insertPosterPage(pages, activeId, createPageFromPreset(p, pages.length + 1))
+      : { pages: pages.map(item => item === page ? applyPresetToPage(page, p) : item), activeId })
+    setSelected(null)
+  }
+  function deletePreset(p: PosterPresetRecord) {
+    if (!window.confirm('确定删除海报预设「' + p.name + '」吗？已创建的页面会保留。')) return
+    void withLoading(async () => { await removePreset(p.id); setNotice('已删除预设') })
   }
   const close = () => select(null)
   const formats = 'image/png,image/jpeg,image/webp'
@@ -412,14 +487,23 @@ export default function PosterDesigner(props: Props) {
             onClick={() => travel(true)}><Redo2 size={17} /></button>
         </div>
         <PosterExport {...props} pages={pages} index={index} files={files.current} busy={busy} setExporting={setExporting} />
+        {notice && !loading && !error && <div className="poster-notice" role="status">{notice}</div>}
         {loading && <div className="poster-notice" role="status">正在处理素材…</div>}
         {error && <div className="poster-notice" role="alert">{error}
           <button type="button" aria-label="关闭错误" onClick={() => setError('')}><X size={16} /></button>
         </div>}
       </header>
+      {saving && <PresetDialog page={page} original={presets.find(p => p.id === page.presetId)}
+        close={() => setSaving(false)} save={async (name, description, overwrite) => {
+          const patch = await savePreset(page, name, description, overwrite)
+          patchPage(patch, true)
+          setNotice(overwrite ? '预设已更新' : '预设已保存')
+        }} />}
       <div className={'poster-body' + (properties ? ' show-properties' : '')} inert={busy}
         onPointerDownCapture={e => { slider.current = e.target instanceof HTMLInputElement && e.target.type === 'range' ? 'start' : null }}
         onPointerUpCapture={endSlide} onPointerCancelCapture={endSlide} onLostPointerCapture={endSlide}>
+        <input hidden type="file" ref={libraryInput} accept={formats} multiple aria-label="上传到图片库" onChange={e => upload(e, 'library')} />
+        <input hidden type="file" ref={referenceInput} accept={formats} aria-label="上传示例商品图" onChange={e => upload(e, 'reference')} />
         <input hidden type="file" ref={fileInput} accept={formats} multiple aria-label="本地图片" onChange={e => upload(e, 'local')} />
         <input hidden type="file" ref={logoInput} accept={formats} aria-label="保存水印" onChange={e => upload(e, 'logo')} />
         <input hidden type="file" ref={replaceInput} accept={formats} aria-label="替换图层图片" onChange={e => upload(e, 'replace')} />
@@ -439,7 +523,8 @@ export default function PosterDesigner(props: Props) {
                     setHistory(h => replaceHistoryPresent(h, { pages, activeId: item.id }))
                     select(null)
                   }}>
-                  <PosterThumbnail page={item} resources={resources} />
+                  <PosterThumbnail page={item} resources={resources}
+                    backdropImage={visibleBackdrop(item)} />
                   <span>{i + 1}</span>
                 </button>
                 <div className="poster-card-actions">
@@ -453,31 +538,49 @@ export default function PosterDesigner(props: Props) {
               </div>)}
             </div>
           </>}
-          {tool === '添加' && <>
+          {tool === '预设' && <PresetPanel presets={presets} issue={issue} logos={logos} resources={resources}
+            canPage={canPage} save={() => setSaving(true)} apply={applyPreset} remove={deletePreset} />}
+          {tool === '添加' && <SwitchTabs labels={['上传图片', '图片库']} active={Number(library)} choose={n => setLibrary(!!n)} />}
+          {tool === '添加' && library && <>
+            <button type="button" className="poster-add" onClick={() => libraryInput.current?.click()}>
+              <Upload size={16} />上传到图片库</button>
+            <ImageLibrary logos={logos} disabled={!canImage} pick={(l, img) => placeLogo(l, img, 45)}
+              remove={logo => void withLoading(async () => { await props.removeLogo(logo) })} />
+          </>}
+          {tool === '添加' && !library && <>
             <button type="button" className="poster-add" disabled={!canImage} onClick={() => fileInput.current?.click()}>
               <Upload size={16} />上传本地图片</button>
             <small>支持多选 JPG、PNG、WebP，单张不超过 20 MB。</small>
-            <h4>本次已添加的图片</h4>
+            <h4>本次已上传</h4>
             <div className="poster-gallery">
-              {assets.map(asset => <div className="poster-gallery-item" key={asset.key}>
-                <button type="button" className="poster-gallery-thumb" title={asset.name} disabled={!canImage}
-                  onClick={() => addImages([{ source_type: 'temp', asset_key: asset.key }])}>
-                  <img draggable={false} src={asset.url} alt={asset.name} loading="lazy" />
-                </button>
-                <button type="button" className="poster-gallery-delete" aria-label={'移除素材 ' + asset.name}
-                  title="从列表移除，保留画布图层" onClick={() => setAssets(prev => prev.filter(a => a.key !== asset.key))}>
-                  <X size={14} />
-                </button>
-              </div>)}
+              {assets.map(asset => {
+                const saved = !!savedId(asset.key)
+                return <div className="poster-gallery-item" key={asset.key}>
+                  <button type="button" className="poster-gallery-thumb" title={asset.name} disabled={!canImage}
+                    onClick={() => addImages([{ source_type: 'temp', asset_key: asset.key }])}>
+                    <img draggable={false} src={asset.url} alt={asset.name} loading="lazy" />
+                  </button>
+                  <button type="button" className="poster-gallery-save" disabled={saved}
+                    title={saved ? '已入库' : '存入图片库'}
+                    aria-label={(saved ? '已入库 ' : '存入图片库 ') + asset.name}
+                    onClick={() => void withLoading(async () => { await storeImage(asset.key); setNotice('已存入图片库') })}>
+                    {saved ? <Check size={14} /> : <BookmarkPlus size={14} />}
+                  </button>
+                  <button type="button" className="poster-gallery-delete" aria-label={'移除素材 ' + asset.name}
+                    title="从列表移除，保留画布图层" onClick={() => setAssets(prev => prev.filter(a => a.key !== asset.key))}>
+                    <X size={14} />
+                  </button>
+                </div>
+              })}
             </div>
           </>}
           {tool === '水印' && <>
             <button type="button" className="poster-add" disabled={!canImage} onClick={() => logoInput.current?.click()}>
               <Upload size={16} />上传保存到水印库</button>
             <h4>水印库</h4>
-            {!logos.length && <small>上传后可在海报设计和图片批处理中重复使用。</small>}
+            {!watermarks.length && <small>上传后可在海报设计和图片批处理中重复使用。</small>}
             <div className="poster-gallery">
-              {logos.map(logo => <div key={logo.id} className="poster-gallery-item">
+              {watermarks.map(logo => <div key={logo.id} className="poster-gallery-item">
                 <button type="button" className="poster-gallery-thumb" title={logo.name} disabled={!canImage}
                   onClick={e => placeLogo(logo, e.currentTarget.querySelector('img')!)}>
                   <img draggable={false} src={logo.file_url} alt={logo.name} loading="lazy" />
@@ -506,6 +609,8 @@ export default function PosterDesigner(props: Props) {
             }} />}
         </aside>
         <PosterCanvas key={page.id} page={page} resources={resources} selected={selected} selectedBox={selectedBox} select={select}
+          backdropImage={visibleBackdrop(page)}
+          toggleBackdrop={photo && !page.backgroundImage ? togglePhoto : undefined}
           change={change} snap={snapping} pageNumber={index + 1} count={pages.length}
           actions={<>
             <button type="button" title="复制本页" disabled={!canPage} onClick={() => newPage(page)}><Copy size={17} /></button>
@@ -523,7 +628,25 @@ export default function PosterDesigner(props: Props) {
             heightPct={watermarkHeight(image, images, page.width, page.height)} remove={() => remove(image.id)}
             update={patch => change(image.id, patch)} replace={() => replaceInput.current?.click()}
             duplicate={canImage ? () => addImages([{ ...image, offset_y_pct: shifted(image.offset_y_pct) }]) : undefined} close={close} />
-          : <CanvasProperties key={page.id} page={page} update={patchPage} />}
+          : <CanvasProperties key={page.id} page={page} update={patchPage} onColor={background => {
+            if (photo) setReference({ ...photo, visible: false })
+            patchPage(page.backgroundImage ? { background, backgroundImage: undefined } : { background })
+          }} photo={<PhotoPanel page={page} reference={photo} name={photoName ?? '图片已失效'} image={resolvePhoto(photo)}
+            logos={logos} upload={() => referenceInput.current?.click()} toggle={togglePhoto} change={setReference}
+            pick={(logo, img) => {
+              if (!img.naturalWidth) { setError('图片尚未就绪，请稍后重试'); return }
+              setImages(prev => new Map(prev).set('logo:' + logo.id, img))
+              choosePhoto({ sourceType: 'logo', logoId: logo.id })
+            }}
+            clear={() => {
+              if (photo && matchesReference(photo.image)) setReference(undefined)
+              if (page.backgroundImage) patchPage({ backgroundImage: undefined })
+            }}
+            include={enabled => {
+              if (!photo) return
+              setReference({ ...photo, visible: true })
+              patchPage({ backgroundImage: enabled ? photo.image : undefined })
+            }} />} />}
         </div>
       </div>
     </>}

@@ -1125,6 +1125,52 @@ class StudioJobs:
                 raise HTTPException(status_code=404, detail="Logo 不存在")
             return {"status": "deleted", "id": logo_id}
 
+        # -------------------- Poster presets --------------------
+        def preset_fields(payload: dict[str, Any]) -> dict[str, Any]:
+            keys = ("name", "description", "width", "height", "background", "watermarks", "texts")
+            return {key: payload[key] for key in keys if key in payload}
+
+        @router.get("/poster-presets")
+        def list_poster_presets() -> JSONResponse:
+            return JSONResponse(
+                {"presets": self.store.list_poster_presets()},
+                headers={"Cache-Control": "private, no-store"},
+            )
+
+        @router.post("/poster-presets", status_code=201)
+        async def create_poster_preset(request: Request) -> dict[str, Any]:
+            fields = preset_fields(await _read_json_body(request))
+            username = (await run_in_threadpool(self.get_username, request)) if self.get_username else None
+            try:
+                return await run_in_threadpool(self.store.create_poster_preset, created_by=username or "", **fields)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        @router.put("/poster-presets/{preset_id}")
+        async def update_poster_preset(preset_id: str, request: Request) -> dict[str, Any]:
+            payload = await _read_json_body(request)
+            expected = payload.get("expected_updated_at")
+            if expected is not None and not isinstance(expected, str):
+                raise HTTPException(status_code=400, detail="预设版本格式不正确")
+            try:
+                updated = await run_in_threadpool(
+                    self.store.update_poster_preset, preset_id,
+                    expected_updated_at=expected, **preset_fields(payload),
+                )
+            except RecipeConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if updated is None:
+                raise HTTPException(status_code=404, detail="预设不存在")
+            return updated
+
+        @router.delete("/poster-presets/{preset_id}")
+        def delete_poster_preset(preset_id: str) -> dict[str, str]:
+            if not self.store.delete_poster_preset(preset_id):
+                raise HTTPException(status_code=404, detail="预设不存在")
+            return {"status": "deleted", "id": preset_id}
+
         # -------------------- Team Recipe Library --------------------
         @router.get("/recipes")
         def list_recipes(business_tag: str | None = None) -> JSONResponse:

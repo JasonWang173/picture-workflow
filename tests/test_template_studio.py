@@ -48,7 +48,7 @@ from food_compositor.studio_engine import (
     validate_override,
     validate_recipe,
 )
-from food_compositor.studio_store import BUILTIN_FONTS_DIR, LogoInUseError, StudioStore
+from food_compositor.studio_store import BUILTIN_FONTS_DIR, LogoInUseError, RecipeConflictError, StudioStore
 
 
 def _encode_image(image: Image.Image, fmt: str = "PNG", **kwargs) -> bytes:
@@ -126,7 +126,8 @@ class StudioStoreTest(unittest.TestCase):
         self.assertEqual(mode.lower(), "wal")
 
         versions = store.schema_versions()
-        self.assertEqual([v["version"] for v in versions], [1, 2])
+        self.assertEqual([v["version"] for v in versions], [1, 2, 3])
+        self.assertEqual(versions[-1]["name"], "003_poster_presets")
 
         starter = store.list_recipes()
         self.assertGreaterEqual(len(starter), 3)
@@ -138,6 +139,48 @@ class StudioStoreTest(unittest.TestCase):
 
         reopened = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
         self.assertEqual(reopened.list_recipes(), [])
+        self.assertEqual(reopened.schema_versions(), versions)
+
+    def test_poster_preset_concurrent_writers_and_logo_removal(self):
+        store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+        initial = store.create_poster_preset(name="初稿", width=1080, height=1920)
+        preset_id = initial["id"]
+        gate = threading.Barrier(2, timeout=10)
+
+        def rename(name):
+            gate.wait()
+            try:
+                return store.update_poster_preset(preset_id, name=name, expected_updated_at=initial["updated_at"])
+            except RecipeConflictError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(rename, ("修改一", "修改二")))
+            self.assertEqual(results.count(None), 1)
+            self.assertIn(store.get_poster_preset(preset_id), results)
+
+            source = self.root / "asset.png"
+            _make_transparent_logo(96).save(source, "PNG")
+            logo_id = store.create_logo(source, name="贴纸", category="poster_asset", original_filename="asset.png")["id"]
+
+            def bind_image():
+                gate.wait()
+                try:
+                    store.update_poster_preset(preset_id, watermarks=[{"logo_id": logo_id}])
+                except ValueError as exc:
+                    self.assertIn("已不存在", str(exc))
+                    return False
+                return True
+
+            pending = pool.submit(bind_image)
+            gate.wait()
+            try:
+                removed = store.delete_logo(logo_id)
+            except LogoInUseError:
+                removed = False
+            self.assertNotEqual(removed, pending.result())
+            self.assertEqual(bool(store.get_poster_preset(preset_id)["watermarks"]), not removed)
+            self.assertEqual(store.get_logo(logo_id) is None, removed)
 
     def test_logo_and_recipe_crud_and_validation(self):
         store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
@@ -1260,6 +1303,82 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(len(samples), 12)
         self.assertEqual(len(etags), 12)
         self.assertEqual(self.client.get("/api/studio/fonts/unknown/sample").status_code, 404)
+
+    def _poster_asset(self):
+        response = self.client.post(
+            "/api/studio/logos", data={"category": "poster_asset"},
+            files={"file": ("贴纸.png", _encode_image(_make_transparent_logo(140)), "image/png")},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["category"], "poster_asset")
+        return response.json()["id"]
+
+    def test_poster_preset_crud_and_conflict(self):
+        url = "/api/studio/poster-presets"
+        base = {"name": " 竖版 ", "width": 1080, "height": 1920, "created_by": "spoof"}
+        first = self.client.post(url, json={
+            **base, "description": "底部提示",
+            "watermarks": [{"logo_id": self._poster_asset(), "scale_y_pct": 12.5, "locked": True}],
+            "texts": [{"content": "活动须知", "stretch_x": 1.3, "stretch_y": 0.9, "stroke_size": 4, "z_index": 5}],
+        })
+        self.assertEqual(first.status_code, 201, first.text)
+        preset = first.json()
+        self.assertEqual((preset["name"], preset["background"], preset["created_by"]), ("竖版", "transparent", "tester"))
+        self.assertEqual(preset["watermarks"][0]["scale_y_pct"], 12.5)
+        self.assertTrue(preset["watermarks"][0]["locked"])
+        self.assertEqual(preset["texts"][0]["content"], "活动须知")
+        self.assertEqual([preset["texts"][0][k] for k in ("stretch_x", "stretch_y", "stroke_size", "z_index")],
+                         [1.3, 0.9, 4, 5])
+        second = self.client.post(url, json={**base, "background": "#aAbB09"}).json()
+        self.assertEqual(second["background"], "#AABB09")
+        result = self.client.get(url)
+        self.assertEqual(result.headers["cache-control"], "private, no-store")
+        self.assertEqual(result.json()["presets"], [second, preset])
+        path = f"{url}/{preset['id']}"
+        patch = {"name": "新版", "expected_updated_at": preset["updated_at"]}
+        updated = self.client.put(path, json=patch).json()
+        self.assertEqual(updated, {**preset, "name": "新版", "updated_at": updated["updated_at"]})
+        self.assertNotEqual(updated["updated_at"], preset["updated_at"])
+        self.assertEqual(self.client.put(path, json=patch).status_code, 409)
+        self.assertEqual(self.client.put(path, json={"width": 20}).status_code, 400)
+        self.assertEqual(self.store.get_poster_preset(preset["id"]), updated)
+        self.assertEqual(self.client.get(url).json()["presets"], [updated, second])
+        self.assertEqual(self.client.delete(path).status_code, 200)
+        self.assertIsNone(self.store.get_poster_preset(preset["id"]))
+        self.assertEqual(self.client.delete(path).status_code, 404)
+        self.assertEqual(self.client.put(path, json=patch).status_code, 404)
+
+    def test_poster_preset_rejects_invalid_fields_or_temporary_images(self):
+        base = {"name": "示例", "width": 1080, "height": 1920}
+        for invalid in (
+            {"name": "  "}, {"name": "a" * 81}, {"description": "x" * 301},
+            {"width": 63}, {"height": 4097}, {"width": 3000, "height": 3000},
+            {"height": 1080.5}, {"width": "800"}, {"background": "#fff"}, {"background": "red"},
+            {"watermarks": None}, {"texts": [{"stretch_x": 10}]},
+            {"watermarks": [{"source_type": "temp", "asset_key": "tmp", "enabled": False}]},
+            {"watermarks": [{"source_type": "logo", "logo_id": ""}]},
+            {"watermarks": [{"source_type": "logo", "logo_id": "missing"}]},
+        ):
+            with self.subTest(invalid=invalid):
+                response = self.client.post("/api/studio/poster-presets", json={**base, **invalid})
+                self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(self.store.list_poster_presets(), [])
+
+    def test_poster_preset_protects_assets_alongside_recipes(self):
+        logo = self._poster_asset()
+        path = f"/api/studio/logos/{logo}"
+        layers = {"watermarks": [{"source_type": "logo", "logo_id": logo}]}
+        self.store.create_poster_preset(name="品牌竖版", width=800, height=1200, **layers)
+        blocked = self.client.delete(path)
+        self.assertEqual(blocked.status_code, 409)
+        self.assertIn("品牌竖版", blocked.json()["detail"])
+        self.client.post("/api/studio/recipes", json={"name": "品牌配方", "recipe": layers})
+        detail = self.client.delete(path).json()["detail"]
+        self.assertIn("品牌竖版", detail)
+        self.assertIn("品牌配方", detail)
+        self.assertEqual(self.client.get(path + "/file").status_code, 200)
+        self.assertEqual(self.client.delete(path + "?force=true").status_code, 200)
+        self.assertEqual(self.client.get(path + "/file").status_code, 404)
 
     def test_fonts_logos_recipes_and_precision_preview_api(self):
         # 1. Fonts list + cached binary fetch with ETag / 304

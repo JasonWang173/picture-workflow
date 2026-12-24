@@ -797,6 +797,7 @@ export interface BlankCanvasSpec {
   width: number
   height: number
   background: 'transparent' | string
+  backgroundImage?: { sourceType: 'temp' | 'logo'; assetKey?: string; logoId?: string }
 }
 
 function directPlacement(width: number, height: number): ImagePlacement {
@@ -811,6 +812,7 @@ export interface RenderPreviewOptions {
   canvas: HTMLCanvasElement
   source: HTMLImageElement | null
   blankCanvas?: BlankCanvasSpec
+  backdropImage?: HTMLImageElement | null
   recipe: StudioRecipe
   logoImages: Map<string, HTMLImageElement>
   fonts: StudioFontInfo[]
@@ -886,6 +888,14 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
     if (blank.background !== 'transparent') {
       ctx.fillStyle = blank.background
       ctx.fillRect(0, 0, canvasW, canvasH)
+    }
+    const img = options.backdropImage
+    if (img?.naturalWidth && img.naturalHeight) {
+      const scale = Math.max(canvasW / img.naturalWidth, canvasH / img.naturalHeight)
+      const w = img.naturalWidth * scale, h = img.naturalHeight * scale
+      ctx.imageSmoothingEnabled = true
+      ctx.imageSmoothingQuality = 'high'
+      ctx.drawImage(img, (canvasW - w) / 2, (canvasH - h) / 2, w, h)
     }
   } else if (source) {
     // CSS shows transparency behind both the canvas and the actual server output.

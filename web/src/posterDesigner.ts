@@ -1,3 +1,4 @@
+import type { PosterPresetRecord } from './studioRequest'
 import { validateCanvasDimensions, type BlankCanvasSpec } from './studioCanvas'
 import {
   createDefaultRecipe, createHistory, type ImageOverride, type StudioRecipe, type TextLayer, type WatermarkLayer,
@@ -28,6 +29,8 @@ export type PosterBackground = BlankCanvasSpec['background']
 export interface PosterPage extends BlankCanvasSpec {
   id: string
   name: string
+  presetId?: string
+  presetUpdatedAt?: string
   texts: TextLayer[]
   watermarks: WatermarkLayer[]
 }
@@ -54,7 +57,23 @@ export function createPosterPage(options: Partial<BlankCanvasSpec> & { index?: n
   const { width = 1080, height = 1920, background = '#FFFFFF', index = 1 } = options
   checkCanvas({ width, height, background })
   return { id: crypto.randomUUID(), name: '海报设计-' + String(index).padStart(2, '0'),
+    ...(options.backgroundImage && { backgroundImage: { ...options.backgroundImage } }),
     width, height, background, texts: [], watermarks: [] }
+}
+
+function copyLayers<T extends TextLayer | WatermarkLayer>(layers: T[]) {
+  return structuredClone(layers).map(layer => ({ ...layer, id: crypto.randomUUID() }))
+}
+
+export function createPageFromPreset(preset: PosterPresetRecord, index: number): PosterPage {
+  const { width, height, background } = preset
+  const page = createPosterPage({ width, height, background, index })
+  return { ...page, presetId: preset.id, presetUpdatedAt: preset.updated_at,
+    texts: copyLayers(preset.texts), watermarks: copyLayers(preset.watermarks) }
+}
+
+export function applyPresetToPage(page: PosterPage, preset: PosterPresetRecord): PosterPage {
+  return { ...createPageFromPreset(preset, 1), id: page.id, name: page.name }
 }
 
 export function createPosterHistory() {
@@ -64,8 +83,8 @@ export function createPosterHistory() {
 
 export function duplicatePosterPage(page: PosterPage): PosterPage {
   return { ...page, id: crypto.randomUUID(), name: page.name + ' 副本',
-    texts: page.texts.map(layer => ({ ...layer, id: crypto.randomUUID() })),
-    watermarks: page.watermarks.map(layer => ({ ...layer, id: crypto.randomUUID() })) }
+    ...(page.backgroundImage && { backgroundImage: { ...page.backgroundImage } }),
+    texts: copyLayers(page.texts), watermarks: copyLayers(page.watermarks) }
 }
 
 export function insertPosterPage(pages: PosterPage[], after: string, page: PosterPage): PosterDocument {
@@ -156,10 +175,35 @@ export async function buildPosterBatchSubmission(pages: PosterPage[], tempFiles:
   })
   const items: { file: File; override: ImageOverride }[] = []
   const blanks = new Map<string, File>()
-  for (const [i, { width, height, background }] of pages.entries()) {
+  const downloaded = new Map<string, Blob>()
+  for (const [i, { width, height, background, backgroundImage }] of pages.entries()) {
     signal?.throwIfAborted()
+    const basename = '海报设计-' + String(firstIndex + i).padStart(2, '0')
+    if (backgroundImage) {
+      const { sourceType, assetKey, logoId } = backgroundImage
+      let original: Blob | undefined
+      if (sourceType === 'logo' && logoId) {
+        original = downloaded.get(logoId)
+        if (!original) {
+          const response = await fetch('/api/studio/logos/' + encodeURIComponent(logoId) + '/file', { signal })
+          if (!response.ok) throw new Error('读取图片库背景失败，请重新选择图片')
+          original = await response.blob()
+          downloaded.set(logoId, original)
+        }
+      } else if (sourceType === 'temp' && assetKey) {
+        original = tempFiles.get(assetKey)
+      }
+      if (!original?.size) throw new Error('背景图已失效，请重新选择图片')
+      const ext = original.type === 'image/jpeg' ? 'jpg' : original.type === 'image/webp' ? 'webp'
+        : original.type === 'image/png' ? 'png' : original instanceof File && original.name.split('.').pop()
+      if (!ext || !/^(png|jpe?g|webp)$/i.test(ext)) throw new Error('背景图格式无效，请重新选择图片')
+      const file = new File([original], basename + '.' + ext, { type: original.type })
+      overrides[i].resize_crop = { enabled: true, mode: 'custom', width, height, fit: 'cover', offset_x_pct: 0, offset_y_pct: 0 }
+      items.push({ file, override: overrides[i] })
+      continue
+    }
     const key = [width, height, background].join('/')
-    const name = '海报设计-' + String(firstIndex + i).padStart(2, '0') + '.png'
+    const name = basename + '.png'
     const previous = blanks.get(key)
     const file = previous ? new File([previous], name, { type: 'image/png' })
       : await createBlankCanvasPng(width, height, background, name)
