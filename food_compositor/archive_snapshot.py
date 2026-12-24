@@ -1,4 +1,6 @@
 """Local metadata for one OSS archive namespace. Photos stay in OSS."""
+from __future__ import annotations
+
 import json
 import sqlite3
 import threading
