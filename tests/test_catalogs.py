@@ -245,7 +245,8 @@ class CatalogCacheTest(unittest.TestCase):
                 patch.object(storage.bucket, 'get_object', side_effect=AssertionError('no OSS')):
             response = client.get('/api/composition-archive/version')
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertEqual(response.headers['Cache-Control'], 'private, no-store')
+            self.assertIn('Cookie', response.headers['Vary'])
             self.assertEqual(response.json(), {'version': archive.version()})
             self.assertLess(len(response.content), 100)
 

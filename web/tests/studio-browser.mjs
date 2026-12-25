@@ -56,6 +56,7 @@ export async function runStudioBrowser(t, exercise, widths, withApp = false) {
   const entry = fileURLToPath(new URL('../src/studio-browser-test.ts', import.meta.url))
   const result = await build({
     input: entry, platform: 'browser', write: false, output: { format: 'iife', codeSplitting: false },
+    moduleTypes: { '.css': 'empty' }, // CSS is served by the test server below.
     transform: { define: { 'process.env.NODE_ENV': '"production"' } },
     onLog(level, log, fallback) { if (log.code !== 'MODULE_LEVEL_DIRECTIVE') fallback(level, log) },
     plugins: [{
@@ -77,7 +78,7 @@ export async function runStudioBrowser(t, exercise, widths, withApp = false) {
   })
   const editorCode = result.output[0].code
   const cssFiles = Object.fromEntries(
-    ['styles', 'loginScreen', 'idleHistoryWall', 'naming', 'templateStudio', 'posterDesigner'].map(name => [
+    ['styles', 'loginScreen', 'idleHistoryWall', 'naming', 'templateStudio', 'posterDesigner', 'styles/liquidGlass'].map(name => [
       `/css/${name}.css`,
       readFileSync(fileURLToPath(new URL(`../src/${name}.css`, import.meta.url)), 'utf8'),
     ]),
@@ -116,6 +117,14 @@ export async function runStudioBrowser(t, exercise, widths, withApp = false) {
     if (path === '/viewports.html') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(runnerHtml)
     if (path === '/editor.html') return res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(editorHtml)
     if (path === '/editor.js') return res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(editorCode)
+    if (path.startsWith('/api/composition-archive/') && path.endsWith('/image')) {
+      const width = req.url.includes('thumb=1') ? 270 : 1080
+      const tone = ['#9a5425', '#21514a', '#b44326', '#254867'][Number(path.match(/(\d)\/image$/)?.[1] || 0) % 4]
+      return res.writeHead(200, { 'Content-Type': 'image/svg+xml' }).end(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${width * 14 / 9}" viewBox="0 0 270 420">
+          <rect width="270" height="420" fill="${tone}"/><circle cx="135" cy="230" r="112" fill="#ffcf92"/>
+          <text x="24" y="70" fill="white" font-size="34">新品上市</text></svg>`)
+    }
     if (cssFiles[path]) return res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' }).end(cssFiles[path])
     res.writeHead(404).end()
   })

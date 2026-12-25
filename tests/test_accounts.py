@@ -44,6 +44,8 @@ class MandatoryLoginTest(unittest.TestCase):
             ('POST', 'compose-batch'), ('POST', 'batches/reserve'), ('GET', 'batches/abc/status'),
             ('GET', 'batches/abc/downloads/xyz'), ('PUT', 'batches/abc/files/product/1'),
             ('GET', 'composition-archive'), ('GET', 'composition-archive/version'),
+            ('POST', 'composition-archive/batch/trash'), ('POST', 'composition-archive/batch/restore'),
+            ('POST', 'composition-archive/export-zip'), ('GET', 'composition-archive/abc/image?thumb=1'),
             ('DELETE', 'composition-archive/abc'), ('GET', 'idle-gallery'), ('GET', 'idle-gallery/version'),
             ('GET', 'convert/jobs'), ('POST', 'converter/reserve'), ('GET', 'converter/capabilities'),
             ('GET', 'studio/logos'), ('GET', 'studio/poster-presets'), ('GET', 'studio/recipes'),
@@ -54,7 +56,11 @@ class MandatoryLoginTest(unittest.TestCase):
                 response = self.client.request(method, '/api/' + path)
                 self.assertEqual(response.status_code, 401)
                 self.assertEqual(response.json(), {'detail': '请先登录账号'})
-                self.assertEqual(response.headers['cache-control'], 'no-store')
+                if path.startswith('composition-archive'):
+                    self.assertEqual(response.headers['cache-control'], 'private, no-store')
+                    self.assertIn('Cookie', response.headers['vary'])
+                else:
+                    self.assertEqual(response.headers['cache-control'], 'no-store')
                 self.assertNotIn('set-cookie', response.headers)
         (self.root / 'assets').mkdir()
         (self.root / 'index.html').write_text('login', encoding='utf-8')

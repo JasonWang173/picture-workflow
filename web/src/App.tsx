@@ -7,7 +7,6 @@ import { TemplateStop } from './TemplateStop'
 import { IdleHistoryWall } from './IdleHistoryWall'
 import { ProductSelection } from './productSelection'
 import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
-import { CompositionArchive } from './CompositionArchive'
 import { PhotoConverter } from './PhotoConverter'
 import { AccountControls } from './AccountControls'
 import { LoginScreen, SessionLoading } from './LoginScreen'
@@ -21,6 +20,7 @@ import { ExportProgress, type ExportState } from './ExportProgress'
 
 const NamingTool = lazy(() => import('./NamingTool'))
 const TemplateStudio = lazy(() => import('./TemplateStudio'))
+const CompositionArchive = lazy(() => import('./CompositionArchive'))
 
 type Mode = 'auto' | 'overlay' | 'cutout' | 'template_replace'
 type TemplateMode = 'auto' | 'overlay' | 'cutout'
@@ -573,7 +573,7 @@ function App() {
     revision.current++
     if (username.current !== next.account?.username) {
       setWorkspaceActive(!!next.account)
-      clearArchiveQueries(false)
+      clearArchiveQueries(true)
     }
     username.current = next.account?.username
     setSession(next)
@@ -643,7 +643,8 @@ function WorkbenchApp({ account, session, onChange }: {
   const [resultUrl, setResultUrl] = useState<string | null>(null)
   const [singleResult, setSingleResult] = useState<BatchImage | null>(null)
   const [resultBatchId, setResultBatchId] = useState<string | null>(null)
-  const [archiveOpen, setArchiveOpen] = useState(false)
+  const [archiveOpen, setArchiveOpen] = useState(() => window.location.hash === '#space-station')
+  const archiveEntry = useRef<HTMLButtonElement>(null)
   const [accountOpen, setAccountOpen] = useState(false)
   const [converterOpen, setConverterOpen] = useState(false)
   const [studioOpen, setStudioOpen] = useState<boolean | null>(() =>
@@ -651,10 +652,20 @@ function WorkbenchApp({ account, session, onChange }: {
   const studioEntry = useRef<HTMLButtonElement>(null)
   const pendingStudioNotice = useRef('')
   useEffect(() => {
-    const syncStudio = () => setStudioOpen(current => window.location.hash === '#template-studio' ? true : current === null ? null : false)
-    window.addEventListener('hashchange', syncStudio)
-    return () => window.removeEventListener('hashchange', syncStudio)
+    const syncHash = () => {
+      setStudioOpen(current => window.location.hash === '#template-studio' ? true : current === null ? null : false)
+      setArchiveOpen(window.location.hash === '#space-station')
+    }
+    window.addEventListener('hashchange', syncHash)
+    return () => window.removeEventListener('hashchange', syncHash)
   }, [])
+  const closeArchive = () => {
+    setArchiveOpen(false)
+    if (window.location.hash === '#space-station') {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    }
+    requestAnimationFrame(() => archiveEntry.current?.focus({ preventScroll: true }))
+  }
   const closeStudio = () => {
     setStudioOpen(false)
     if (window.location.hash === '#template-studio') {
@@ -756,11 +767,10 @@ function WorkbenchApp({ account, session, onChange }: {
   useEffect(() => {
     if (accountOpen || (!lightbox && !pickerOpen && !slotEditorOpen && !archiveOpen && !converterOpen && !studioOpen)) return
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (!archiveOpen && event.key === 'Escape') {
         if (lightbox) setLightbox(null)
         else if (slotEditorOpen) setSlotEditorOpen(false)
         else if (pickerOpen) setPickerOpen(false)
-        else if (archiveOpen) setArchiveOpen(false)
       }
     }
     const previousOverflow = document.body.style.overflow
@@ -1319,7 +1329,7 @@ function WorkbenchApp({ account, session, onChange }: {
 
   return (
     <>
-    <main className="app-shell" inert={!!studioOpen}>
+    <main className="app-shell" inert={!!studioOpen || archiveOpen}>
       <header className="topbar">
         <a className="brand" href="/" aria-label="Frame Food 首页">
           <span className="brand-mark"><Icon name="spark" size={16} /></span>
@@ -1332,7 +1342,10 @@ function WorkbenchApp({ account, session, onChange }: {
           }}>模板工坊</button>
           <button className="toolbar-button" type="button" onClick={() => setNamingOpen(true)}>命名器</button>
           <button className="toolbar-button" type="button" onClick={() => setConverterOpen(true)}>照片格式转换</button>
-          <button className="toolbar-button archive-entry" type="button" onClick={() => setArchiveOpen(true)}>合成空间站</button>
+          <button ref={archiveEntry} className="toolbar-button archive-entry" type="button" onClick={() => {
+            setArchiveOpen(true)
+            window.location.hash = 'space-station'
+          }}>合成空间站</button>
           <AccountControls account={account} session={session} onChange={onChange} open={accountOpen} setOpen={setAccountOpen} />
           <span className="engine-status"><i /> Python compositor</span>
           <span className="version">v0.1</span>
@@ -1544,7 +1557,6 @@ function WorkbenchApp({ account, session, onChange }: {
         <NamingTool account={account} open={namingOpen} onClose={() => setNamingOpen(false)} />
       </Suspense>}
       {converterOpen && <PhotoConverter account={account} onClose={() => setConverterOpen(false)} />}
-      {archiveOpen && <CompositionArchive account={account} onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}
       {lightbox && (
         <div className={`lightbox image-lightbox${pickerOpen || archiveOpen ? ' is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
           <div className="lightbox-panel">
@@ -1559,6 +1571,9 @@ function WorkbenchApp({ account, session, onChange }: {
         </div>
       )}
     </main>
+    {archiveOpen && <Suspense fallback={<button aria-label="关闭合成空间站" onClick={closeArchive}>正在打开合成空间站…</button>}>
+      <CompositionArchive account={account} onClose={closeArchive} />
+    </Suspense>}
     {studioOpen !== null && <Suspense fallback={null}>
       <TemplateStudio account={account} open={studioOpen} onClose={closeStudio} workbenchBusy={loading || productChecking}
         workbenchProductCount={products.length} workbenchTemplateCount={templateAssets.length}

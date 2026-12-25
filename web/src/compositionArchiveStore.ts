@@ -8,6 +8,9 @@ export type ArchiveEntry = {
   username?: string
   can_manage?: boolean
   name: string
+  width?: number
+  height?: number
+  size_bytes?: number
   template_name: string
   product_name: string
   section: 'history' | 'trash'

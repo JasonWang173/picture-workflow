@@ -4,8 +4,16 @@ import type { ArchiveEntry } from './compositionArchiveStore'
 import { currentDirectory, forgetDirectories, readDirectory, saveDirectory } from './archiveDirectoryCache'
 import { startVisiblePolling } from './visiblePolling'
 
-export type ArchiveFolder = { day: string; count: number; folder?: string; batch?: string; latest_at?: string; username?: string; expiry_offsets_ms?: number[] }
-type Result = { items?: ArchiveEntry[]; folders?: ArchiveFolder[]; trash_count?: number; next_cursor?: string | null; total?: number; expires_at?: string | null; version?: string }
+export type TemplateCount = { name: string; count: number }
+export type ArchiveFolder = {
+  day: string; count: number; folder?: string; batch?: string; latest_at?: string; username?: string
+  expiry_offsets_ms?: number[]; preview_items?: ArchiveEntry[]; templates?: TemplateCount[]
+  more_preview_key?: string; more_preview_expires_at?: string
+}
+type Result = {
+  items?: ArchiveEntry[]; folders?: ArchiveFolder[]; templates?: TemplateCount[]; trash_count?: number
+  next_cursor?: string | null; total?: number; expires_at?: string | null; version?: string
+}
 type Snapshot = { data: Result; loaded: boolean; loading: boolean; error: string; syncing?: boolean }
 type Query = { snapshot: Snapshot; at: number; version?: string; revision: number; pending: Promise<void> | null; listeners: Set<() => void>; retry?: ReturnType<typeof setTimeout>; expiryTimer?: ReturnType<typeof setTimeout> }
 const empty: Snapshot = { data: {}, loaded: false, loading: false, error: '' }
@@ -37,7 +45,7 @@ export function startArchiveSync() {
 }
 
 export function folderQueryKey(section: 'history' | 'trash', _username?: string) {
-  return `view=batch_folders&section=${section}&scope=team`
+  return `view=batch_folders&section=${section}&scope=team&previews=7`
 }
 
 export function warmArchiveHistory() {
@@ -146,11 +154,13 @@ export function readArchiveQuery(key: string | null, force: boolean | 'refresh' 
         data.items = [...new Map([...(data.items || []), ...(page.items || [])].map(item => [item.archive_key || item.id, item])).values()]
         data.next_cursor = page.next_cursor
         data.total = page.total
+        data.templates = page.templates ?? data.templates
       }
       // A newer continuation does not prove the earlier pages are current.
       query.version = more && query.version !== version ? undefined : version
       if (query.version) data.version = query.version
       if (more) {
+        data.templates ??= query.snapshot.data.templates
         data.items = [...new Map([...(query.snapshot.data.items || []), ...(data.items || [])].map((item) => [item.archive_key || item.id, item])).values()]
       }
       query.at = Date.now()

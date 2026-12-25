@@ -1,12 +1,23 @@
 import type { ArchiveFolder } from './archiveQueries'
 
 export type Directory = { folders: ArchiveFolder[]; expires_at?: string | null; version?: string }
-// Never reuse the old browser/account-scoped snapshot as the public directory.
-const prefix = 'composition-archive:directory:public:v2:'
+const prefix = 'composition-archive:directory:public:v3:'
 
 // Keep the remaining folder counts searchable even when only part of a batch has expired.
 export function currentDirectory(data: Directory, now = Date.now()): Directory | undefined {
-  if (!data.expires_at || Date.parse(data.expires_at) > now) return data
+  const directoryExpired = data.expires_at && Date.parse(data.expires_at) <= now
+  const clean = (folder: ArchiveFolder) => {
+    if (folder.more_preview_expires_at && Date.parse(folder.more_preview_expires_at) <= now) {
+      folder = { ...folder, more_preview_key: undefined, more_preview_expires_at: undefined }
+    }
+    const items = folder.preview_items
+    if (!items?.some(item => Date.parse(item.expires_at) <= now)) return folder
+    return { ...folder, preview_items: items.filter(item => Date.parse(item.expires_at) > now) }
+  }
+  if (!directoryExpired) {
+    const folders = data.folders.map(clean)
+    return folders.some((f, i) => f !== data.folders[i]) ? { ...data, folders } : data
+  }
   const folders: ArchiveFolder[] = []
   let nextExpiry = Infinity
   for (const folder of data.folders) {
@@ -21,7 +32,7 @@ export function currentDirectory(data: Directory, now = Date.now()): Directory |
     }
     if (expired === offsets.length) continue
     nextExpiry = Math.min(nextExpiry, expiry)
-    folders.push(expired ? { ...folder, count: offsets.length - expired, expiry_offsets_ms: [expiry, ...offsets.slice(expired + 1)] } : folder)
+    folders.push(clean(expired ? { ...folder, count: offsets.length - expired, expiry_offsets_ms: [expiry, ...offsets.slice(expired + 1)] } : folder))
   }
   return { folders, expires_at: Number.isFinite(nextExpiry) ? new Date(nextExpiry).toISOString() : null, ...(data.version ? { version: data.version } : {}) }
 }

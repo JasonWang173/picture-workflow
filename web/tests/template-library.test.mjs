@@ -11,6 +11,7 @@ const result = await build({
   input: fileURLToPath(new URL('../src/App.tsx', import.meta.url)),
   write: false,
   platform: 'node',
+  moduleTypes: { '.css': 'empty' }, // Static markup only. Chrome exercises the real CSS.
   external: ['react', 'react/jsx-runtime', 'react-dom'],
   output: { format: 'esm', codeSplitting: false },
 })

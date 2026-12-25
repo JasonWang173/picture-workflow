@@ -6,12 +6,23 @@ export function archiveBatchLabel(folder: ArchiveFolder) {
   return sequence ? `第 ${sequence} 批` : '历史记录'
 }
 
+export function folderOwner(folder: ArchiveFolder) {
+  return (folder.username || folder.folder?.match(/^\d{4}-\d{2}-\d{2}-([a-z0-9._-]+)（/i)?.[1] || '').toLowerCase()
+}
+
+export function formatRelativeDayLabel(day: string) {
+  const today = dayIdentity(new Date().toISOString()).key
+  if (day === today) return '今天'
+  if (Date.parse(today) - Date.parse(day) === 86400000) return '昨天'
+  return Number(day.slice(5, 7)) + '月' + Number(day.slice(8)) + '日'
+}
+
 export function groupArchiveFolders(folders: ArchiveFolder[]) {
   const accounts = new Map<string, { key: string; label: string; count: number; batches: number; days: Map<string, { day: string; count: number; folders: ArchiveFolder[] }> }>()
   for (const folder of folders) {
     if (folder.count <= 0) continue
     // Older caches and recycle-bin directories may only carry the account in the folder name.
-    const username = (folder.username || folder.folder?.match(/^\d{4}-\d{2}-\d{2}-([a-z]+)（/i)?.[1] || '').toLowerCase()
+    const username = folderOwner(folder)
     let account = accounts.get(username)
     if (!account) {
       account = { key: username, label: username || '未标记账号', count: 0, batches: 0, days: new Map() }

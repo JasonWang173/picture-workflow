@@ -14,11 +14,12 @@ import zipfile
 import logging
 import json
 import base64
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 from urllib.parse import quote
 from concurrent.futures import CancelledError, ThreadPoolExecutor, wait, FIRST_COMPLETED, as_completed
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -30,6 +31,8 @@ from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
@@ -39,6 +42,7 @@ from food_compositor import compose
 from food_compositor.account_api import check_origin, create_account_router, current_account
 from food_compositor.accounts import AccountStore, accounts_path
 from food_compositor.composition_archive import CompositionArchive, OWNER_ID, RECORD_ID, history_time, history_day, history_timestamp
+from food_compositor.archive_thumbs import ArchiveThumbCache, archive_thumb_key
 from food_compositor.db_backup import DailyBackupScheduler
 from food_compositor.execution import submit_composition, worker_count, estimate_memory, shutdown_executor
 from food_compositor.record_cache import CatalogPending, RecordCache, read_records
@@ -80,6 +84,10 @@ if _local_oss_settings.is_file():
 # concurrent uploads never fight over a shared mutable index.
 OSS_PREFIX = os.environ.get("OSS_TEMPLATE_PREFIX", "picture-workflow/templates/")
 ARCHIVE_PREFIX = os.environ.get("OSS_COMPOSITION_PREFIX", "picture-workflow/compositions/").strip("/") + "/"
+ARCHIVE_BATCH_MAX_ITEMS = 200
+ARCHIVE_ZIP_MAX_ITEMS = 200
+ARCHIVE_ZIP_MAX_BYTES = 120 * 1024 * 1024
+archive_thumbs = ArchiveThumbCache()
 account_store = AccountStore(accounts_path())
 _db_backup_scheduler = DailyBackupScheduler()
 BEIJING_TIME = timezone(timedelta(hours=8))
@@ -148,7 +156,8 @@ class RequireAccount:
                 account = await run_in_threadpool(current_account, account_store, request)
                 if account is None:
                     response = JSONResponse({"detail": "请先登录账号"}, status_code=401,
-                                            headers={"Cache-Control": "no-store"})
+                                            headers={"Cache-Control": "private, no-store", "Vary": "Cookie"}
+                                            if path.startswith("/api/composition-archive") else {"Cache-Control": "no-store"})
                     await response(scope, receive, send)
                     return
                 request.state.account = account
@@ -160,6 +169,8 @@ class RequireAccount:
                         headers.setdefault("Cache-Control", "private, no-store")
                         if "max-age" in headers["Cache-Control"]:
                             headers["Cache-Control"] = headers["Cache-Control"].replace("public", "private")
+                        private_cache = "max-age" in headers["Cache-Control"] or path.startswith("/api/composition-archive")
+                        if private_cache and "cookie" not in headers.get("Vary", "").lower():
                             headers.add_vary_header("Cookie")
                     await send(message)
 
@@ -2029,23 +2040,75 @@ def _archive_folder_name(record: dict) -> str:
 def composition_archive_version():
     with _composition_archive() as archive:
         version = archive.version()
-    return JSONResponse({'version': version}, headers={'Cache-Control': 'no-store'})
+    return JSONResponse({'version': version}, headers={'Cache-Control': 'private, no-store'})
+
+
+def _validate_archive_folder(folder, batch):
+    if folder is not None and not (NUMBERED_FOLDER.fullmatch(folder) or re.fullmatch(r"\d{4}-\d{2}-\d{2}", folder)):
+        raise HTTPException(status_code=400, detail="文件夹格式不正确")
+    if batch is not None and (not folder or not re.fullmatch(r"[0-9a-f]{12}", batch)):
+        raise HTTPException(status_code=400, detail="批次格式不正确")
+
+
+def _archive_templates(records):
+    counts = Counter(item["template_name"] for item in records if item.get("template_name"))
+    return [{"name": name, "count": count}
+            for name, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))]
+
+
+def _archive_filter(records, section, folder, batch, day, template_name, q):
+    if q and len(q) > 120:
+        raise HTTPException(status_code=400, detail="搜索关键词最多 120 个字符")
+    needle = q.casefold() if q else None
+    matching = [record for record in records if record["section"] == section
+                and (day is None or history_day(record) == day)
+                and (folder is None or _archive_folder_name(record) == folder)
+                and (batch is None or record["id"][:12] == batch)
+                and (not needle or any(needle in (record.get(field) or "").casefold()
+                                       for field in ("name", "product_name", "template_name")))]
+    templates = _archive_templates(matching)
+    if template_name:
+        matching = [item for item in matching if item.get("template_name") == template_name]
+    return matching, templates
+
+
+def _archive_recent_key(record):
+    if record["section"] == "history":
+        stamp = history_timestamp(record)
+    else:
+        trashed = datetime.fromisoformat(record.get("trashed_at") or record["saved_at"])
+        stamp = trashed.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    return stamp, record.get("archive_key", record["id"])
+
+
+def _archive_response_item(record, my_username, my_owner, *, preview=False):
+    source_owner = record.get("archive_key", "").rpartition("~")[0] or my_owner
+    allowed = _can_manage_archive_record(source_owner, record, my_username, my_owner)
+    if not preview:
+        return {**record, "can_manage": allowed}
+    fields = ("id", "name", "product_name", "template_name", "section", "saved_at", "downloaded_at",
+              "trashed_at", "expires_at", "width", "height")
+    return {**{field: record.get(field) for field in fields}, "username": _archive_record_owner_username(record),
+            "archive_key": f"{source_owner}~{record['id']}", "can_manage": allowed}
 
 
 @app.get("/api/composition-archive")
 def list_composition_archive(request: Request, response: Response, view: str = "all", section: str = "history",
                              day: str | None = None, cursor: str | None = None, limit: int = 20, refresh: bool = False,
                              folder: str | None = None, batch: str | None = None, scope: str = "auto",
-                             order: str | None = None) -> dict:
+                             order: str | None = None, previews: int = 0,
+                             template_name: Optional[str] = None, q: Optional[str] = None) -> dict:
     if view not in {"all", "folders", "batch_folders", "page"} or section not in {"history", "trash"} or not 1 <= limit <= 100:
         raise HTTPException(status_code=400, detail="目录查询参数不正确")
     if day is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         raise HTTPException(status_code=400, detail="日期格式不正确")
-    if folder is not None and (view != "page" or
-                               not (NUMBERED_FOLDER.fullmatch(folder) or re.fullmatch(r"\d{4}-\d{2}-\d{2}", folder))):
+    if not 0 <= previews <= 12:
+        raise HTTPException(status_code=400, detail="预览数量应在 0 到 12 之间")
+    if folder is not None and view != "page":
         raise HTTPException(status_code=400, detail="文件夹格式不正确")
-    if batch is not None and (not folder or not re.fullmatch(r"[0-9a-f]{12}", batch)):
-        raise HTTPException(status_code=400, detail="批次格式不正确")
+    _validate_archive_folder(folder, batch)
+    q = (q or "").strip() or None
+    template_name = (template_name or "").strip() or None
     if scope not in {"auto", "browser", "team"}:
         raise HTTPException(status_code=400, detail="空间范围无效")
     if order is not None and (order != "recent" or view != "page" or section != "history"):
@@ -2054,6 +2117,7 @@ def list_composition_archive(request: Request, response: Response, view: str = "
     # the explicit browser scope only for compatibility with older clients.
     shared = scope != "browser"
     my_owner = _workspace_owner(request, response)
+    my_username = _request_username(request)
     owner = None if shared else my_owner
     response.headers["Cache-Control"] = "private, no-store"
     with _composition_archive() as archive:
@@ -2072,18 +2136,19 @@ def list_composition_archive(request: Request, response: Response, view: str = "
                 continue
             name = _archive_folder_name(record)
             numbered = NUMBERED_FOLDER.fullmatch(name)
-            batch_id = record["id"][:12] if shared and numbered else ""
+            batch_id = record["id"][:12] if shared and (numbered or previews) else ""
             key = (name, batch_id)
             if key not in groups:
-                groups[key] = {"folder": name, "day": name[:10], "count": 0, "expiry_offsets_ms": [],
+                groups[key] = {"folder": name, "day": name[:10], "count": 0, "expiry_offsets_ms": [], "_records": [],
                                **({"batch": batch_id} if batch_id else {})}
-                if section == "history" and numbered and numbered["username"]:
-                    groups[key]["username"] = numbered["username"]
             group = groups[key]
+            group["_records"].append(record)
+            username = _archive_record_owner_username(record)
+            if username:
+                group.setdefault("username", username)
             group["count"] += 1
             group["expiry_offsets_ms"].append(int(datetime.fromisoformat(record["expires_at"]).timestamp() * 1000))
-            if section == "history":
-                group["latest_at"] = max(group.get("latest_at", ""), history_timestamp(record))
+            group["latest_at"] = max(group.get("latest_at", ""), _archive_recent_key(record)[0])
 
         def folder_order(group):
             stem, _, index = group["folder"].partition("（")
@@ -2094,6 +2159,17 @@ def list_composition_archive(request: Request, response: Response, view: str = "
 
         # One epoch timestamp per folder, followed by short deltas for the rest of the batch.
         for group in groups.values():
+            members = group.pop("_records")
+            group["templates"] = _archive_templates(members)
+            if previews:
+                members.sort(key=_archive_recent_key, reverse=True)
+                group["preview_items"] = [_archive_response_item(item, my_username, my_owner, preview=True)
+                                          for item in members[:previews]]
+                if len(members) > previews:
+                    # Only a reference for the blurred expansion tile, not an extra preview record.
+                    cover = members[previews]
+                    group["more_preview_key"] = cover.get("archive_key", cover["id"])
+                    group["more_preview_expires_at"] = cover["expires_at"]
             times = sorted(group["expiry_offsets_ms"])
             group["expiry_offsets_ms"] = [times[0], *(later - earlier for earlier, later in zip(times, times[1:]))]
         first_expiry = min((group["expiry_offsets_ms"][0] for group in groups.values()), default=None)
@@ -2108,43 +2184,43 @@ def list_composition_archive(request: Request, response: Response, view: str = "
                 days[key] = days.get(key, 0) + 1
         return {"folders": [{"day": day, "count": days[day]} for day in sorted(days, reverse=True)],
                 "trash_count": sum(record["section"] == "trash" for record in records)}
-    records = [record for record in records if record["section"] == section
-               and (day is None or history_day(record) == day)
-               and (folder is None or _archive_folder_name(record) == folder)
-               and (batch is None or record["id"][:12] == batch)]
+    records, templates = _archive_filter(records, section, folder, batch, day, template_name, q)
+
     def sort_key(record):
         reference = record.get("archive_key", record["id"])
-        if order == "recent":
-            return history_timestamp(record), reference
+        if order == "recent" or section == "trash" or batch or template_name or q:
+            return _archive_recent_key(record)
         if folder and folder[10:11] == "-":
             # This batch folder follows the original input order, even after a restore.
             return -int(record["id"].rsplit("-", 1)[1]), reference
-        stamp = history_time(record) if section == "history" else record.get("trashed_at") or record["saved_at"]
-        return stamp, reference
+        return history_time(record), reference
     records.sort(key=sort_key, reverse=True)
     total = len(records)
     if cursor:
         try:
-            data = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
-            if (data["section"] != section or data["day"] != day or data.get("folder") != folder
+            data = json.loads(base64.b64decode(cursor.encode(), altchars=b"-_", validate=True))
+            if (not isinstance(data, dict) or data["section"] != section or data["day"] != day or data.get("folder") != folder
+                    or data.get("template_name") != template_name or data.get("q") != q
                     or data.get("batch") != batch or data.get("order") != order or not isinstance(data["id"], str)
-                    or not RECORD_ID.fullmatch(data["id"].rsplit("~", 1)[-1])):
+                    or not RECORD_ID.fullmatch(data["id"].rsplit("~", 1)[-1])
+                    or ("~" in data["id"] and not OWNER_ID.fullmatch(data["id"].rsplit("~", 1)[0]))):
+                raise ValueError()
+            if isinstance(data["time"], str):
+                datetime.fromisoformat(data["time"])
+            elif type(data["time"]) is not int:
                 raise ValueError()
             records = [record for record in records if sort_key(record) < (data["time"], data["id"])]
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise HTTPException(status_code=400, detail="分页位置无效，请刷新列表") from None
     # Permissions belong to this response only, never to a shared catalog or OSS object.
-    my_username = _request_username(request)
-    page = []
-    for item in records[:limit]:
-        source_owner = item.get("archive_key", "").rpartition("~")[0] or my_owner
-        page.append({**item, "can_manage": _can_manage_archive_record(source_owner, item, my_username, my_owner)})
+    page = [_archive_response_item(item, my_username, my_owner) for item in records[:limit]]
     next_cursor = None
     if len(records) > limit:
         stamp, record_id = sort_key(page[-1])
         next_cursor = base64.urlsafe_b64encode(json.dumps({"section": section, "day": day, "folder": folder, "batch": batch,
+                                                          "template_name": template_name, "q": q,
                                                           "order": order, "time": stamp, "id": record_id}).encode()).decode()
-    return {"items": page, "next_cursor": next_cursor, "total": total}
+    return {"items": page, "next_cursor": next_cursor, "total": total, "templates": templates}
 
 
 def _archive_location(request: Request, reference: str, archive: CompositionArchive) -> tuple[str, str]:
@@ -2174,9 +2250,23 @@ def _archived_image_response(name: str, content: bytes, *, download: bool) -> Re
 
 
 @app.get("/api/composition-archive/{entry_id}/image")
-def get_archived_image(entry_id: str, request: Request, download: bool = False) -> Response:
+def get_archived_image(entry_id: str, request: Request, download: bool = False, thumb: bool = False) -> Response:
     with _composition_archive() as archive:
         owner, entry_id = _archive_location(request, entry_id, archive)
+        if thumb and not download:
+            record = archive.get(owner, entry_id)
+            if record is None:
+                raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
+
+            def load():
+                original = archive.read_image(owner, entry_id, download=False, mark_exported=False)
+                return original[1] if original else None
+
+            key = archive_thumb_key(owner, entry_id, record.get("updated_at"))
+            data = archive_thumbs.get_or_create(key, load)
+            if data is None:
+                raise HTTPException(status_code=404, detail="合成图片不存在或已过期")
+            return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
         image = archive.read_image(owner, entry_id, download=download, mark_exported=download)
     if image is None:
         raise HTTPException(status_code=404, detail="合成图片不存在或已过期")
@@ -2191,6 +2281,161 @@ def _managed_archive_location(request: Request, reference: str, archive: Composi
     if not _can_manage_archive_record(owner, existing, _request_username(request), _workspace_owner(request)):
         raise HTTPException(status_code=403, detail="只能管理自己账号的合成记录")
     return owner, entry_id
+
+
+class ArchiveBatchRequest(BaseModel):
+    entry_keys: list[str]
+
+
+class ArchiveZipRequest(BaseModel):
+    mode: Literal["selected", "batch"]
+    entry_keys: Optional[list[str]] = None
+    folder: Optional[str] = None
+    batch: Optional[str] = None
+    template_name: Optional[str] = None
+    q: Optional[str] = None
+    filename: Optional[str] = None
+
+
+def _check_archive_post(request: Request):
+    check_origin(request)
+    if not request.headers.get("origin"):
+        raise HTTPException(status_code=403, detail="请求来源不正确")
+
+
+def _move_archive_batch(request: Request, body: ArchiveBatchRequest, target: str):
+    _check_archive_post(request)
+    refs = list(dict.fromkeys(body.entry_keys))
+    if not 1 <= len(refs) <= ARCHIVE_BATCH_MAX_ITEMS:
+        raise HTTPException(status_code=400, detail=f"单次操作请选择 1 至 {ARCHIVE_BATCH_MAX_ITEMS} 张图片")
+    succeeded, failed = [], []
+    with _composition_archive() as archive:
+        move = archive.restore if target == "history" else archive.trash
+        for ref in refs:
+            try:
+                owner, entry_id = _managed_archive_location(request, ref, archive)
+                # Both movement methods are idempotent, including retention deadlines.
+                record = move(owner, entry_id)
+                if record is None:
+                    raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
+                succeeded.append({**record, "archive_key": f"{owner}~{entry_id}", "can_manage": True})
+            except HTTPException as exc:
+                if exc.status_code not in (403, 404):
+                    raise
+                failed.append({"entry_key": ref, "status": exc.status_code, "detail": exc.detail})
+    if not succeeded:
+        statuses = {item["status"] for item in failed}
+        if statuses == {403}:
+            raise HTTPException(status_code=403, detail="只能管理自己账号的合成记录")
+        if statuses == {404}:
+            raise HTTPException(status_code=404, detail="选中的合成记录不存在或已过期")
+    return {"succeeded": succeeded, "failed": failed, "skipped": []}
+
+
+@app.post("/api/composition-archive/batch/trash")
+def batch_trash_archive(request: Request, body: ArchiveBatchRequest) -> dict:
+    return _move_archive_batch(request, body, "trash")
+
+
+@app.post("/api/composition-archive/batch/restore")
+def batch_restore_archive(request: Request, body: ArchiveBatchRequest) -> dict:
+    return _move_archive_batch(request, body, "history")
+
+
+def _check_zip_count(count: int):
+    if count > ARCHIVE_ZIP_MAX_ITEMS:
+        raise HTTPException(status_code=400, detail=f"单次打包最多支持 {ARCHIVE_ZIP_MAX_ITEMS} 张原图，请先按模板筛选或分批勾选下载")
+
+
+def _archive_zip_locations(request: Request, body: ArchiveZipRequest, archive: CompositionArchive):
+    if body.mode == "batch":
+        if not body.folder:
+            raise HTTPException(status_code=400, detail="请选择打包文件夹")
+        _validate_archive_folder(body.folder, body.batch)
+        records, _ = _archive_filter(archive.list(None), "history", body.folder, body.batch, None,
+                                     (body.template_name or "").strip(), (body.q or "").strip())
+        _check_zip_count(len(records))
+        return [tuple(item["archive_key"].split("~")) for item in sorted(records, key=_archive_recent_key, reverse=True)]
+    if not body.entry_keys:
+        raise HTTPException(status_code=400, detail="请选择要打包的合成记录")
+    refs = list(dict.fromkeys(body.entry_keys))
+    _check_zip_count(len(refs))
+    locations = {}
+    for ref in refs:
+        try:
+            location = _archive_location(request, ref, archive)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                continue
+            raise
+        locations[location] = None
+    return list(locations)
+
+
+def _archive_safe_name(value: str, fallback: str) -> str:
+    clean = re.sub(r'[\x00-\x1f\x7f-\x9f/\\:*?"<>|]', "_", value).strip(" .")
+    return clean[:180].rstrip(" .") or fallback
+
+
+def _archive_member_name(name: str, used: set[str]) -> str:
+    candidate = _archive_safe_name(name, "poster.jpg")
+    path = Path(candidate)
+    index = 1
+    while candidate.casefold() in used:
+        index += 1
+        candidate = f"{path.stem}_{index}{path.suffix}"
+    used.add(candidate.casefold())
+    return candidate
+
+
+class _ArchiveZipResponse(FileResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except BaseException:
+            # A disconnect can interrupt FileResponse before its background task.
+            Path(self.path).unlink(missing_ok=True)
+            raise
+
+
+@app.post("/api/composition-archive/export-zip")
+def export_archive_zip(request: Request, body: ArchiveZipRequest) -> FileResponse:
+    _check_archive_post(request)
+    desired = _archive_safe_name(body.filename or body.folder or "", "archive-export")
+    filename = re.sub(r"(?i)\.zip$", "", desired) + ".zip"
+    tmp_path = None
+    try:
+        with _composition_archive() as archive:
+            locations = _archive_zip_locations(request, body, archive)
+            with tempfile.NamedTemporaryFile(prefix="archive-export-", suffix=".zip", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            used = set()
+            total = 0
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as output:
+                for owner, entry_id in locations:
+                    # read_image rechecks both expiry and history membership under the record lock.
+                    image = archive.read_image(owner, entry_id, download=True, mark_exported=False)
+                    if image is None:
+                        continue
+                    name, content = image
+                    total += len(content)
+                    if total > ARCHIVE_ZIP_MAX_BYTES:
+                        raise HTTPException(status_code=400, detail="本次打包体积超过 120 MB 上限，请分批下载")
+                    ensure_space(tmp_path.parent, len(content) + 4096)
+                    output.writestr(_archive_member_name(name, used), content)
+                    del content, image
+            if not used:
+                raise HTTPException(status_code=404, detail="没有可打包下载的合成记录")
+        headers = {"Cache-Control": "private, no-store", "Vary": "Cookie",
+                   "Content-Disposition": f"""attachment; filename="archive-export.zip"; filename*=UTF-8''{quote(filename, safe='')}"""}
+        return _ArchiveZipResponse(tmp_path, media_type="application/zip", headers=headers,
+                                   background=BackgroundTask(tmp_path.unlink, missing_ok=True))
+    except BaseException as exc:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        if isinstance(exc, StorageFull):
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+        raise
 
 
 @app.post("/api/composition-archive/{entry_id}/restore")

@@ -20,14 +20,15 @@ test('pages append without duplicates, reuse cache and reject a pre-mutation ref
   const fetch = context.mock.method(globalThis, 'fetch', () => new Promise((done) => { resolve = done }))
   const first = readArchiveQuery(key)
   assert.equal(readArchiveQuery(key), first)
-  resolve(Response.json({ items: [{ id: 'a' }, { id: 'b' }], next_cursor: 'next', total: 3 }))
+  resolve(Response.json({ items: [{ id: 'a' }, { id: 'b' }], next_cursor: 'next', total: 3, templates: [{ name: 'A', count: 2 }] }))
   await first
   await readArchiveQuery(key)
   assert.equal(fetch.mock.callCount(), 1)
   const more = readArchiveQuery(key, false, true)
   assert.match(fetch.mock.calls[1].arguments[0], /cursor=next/)
-  resolve(Response.json({ items: [{ id: 'b' }, { id: 'c' }], next_cursor: null, total: 3 }))
+  resolve(Response.json({ items: [{ id: 'b' }, { id: 'c' }], next_cursor: null, total: 3, templates: [{ name: 'A', count: 3 }] }))
   await more
+  assert.deepEqual(getArchiveQuerySnapshot(key).data.templates, [{ name: 'A', count: 3 }])
   assert.deepEqual(getArchiveQuerySnapshot(key).data.items.map((item) => item.id), ['a', 'b', 'c'])
 
   const oldRead = readArchiveQuery(key, true)
@@ -225,7 +226,7 @@ test('public directory survives reload for all viewers, ignores old scoped cache
   const entries = mockStorage(context)
   let respond
   const fetch = context.mock.method(globalThis, 'fetch', () => new Promise(resolve => { respond = resolve }))
-  const key = 'view=batch_folders&section=history&scope=team'
+  const key = 'view=batch_folders&section=history&scope=team&previews=7'
   const folders = [{ folder:'2026-11-25-wzj（1）', day:'2026-11-25', count:2 }]
   const now = Date.now()
   let clock = now
@@ -258,7 +259,42 @@ test('public directory survives reload for all viewers, ignores old scoped cache
   assert.equal(later.getArchiveQuerySnapshot(key).loaded, false)
   respond(new Response(null, { status: 401 }))
   await expired
-  assert.equal(entries.has('composition-archive:directory:public:v2:history'), false)
+  assert.equal(entries.has('composition-archive:directory:public:v3:history'), false)
+})
+
+test('expired thumbnails disappear and account changes remove permissions from disk and pending responses', async context => {
+  const entries = mockStorage(context)
+  const key = 'composition-archive:directory:public:v3:'
+  const now = Date.now()
+  let clock = now, respond
+  context.mock.method(Date, 'now', () => clock)
+  context.mock.method(globalThis, 'fetch', () => new Promise(resolve => { respond = resolve }))
+  const app = await newSession('session-change')
+  const history = app.folderQueryKey('history')
+  entries.set('composition-archive:directory:public:v2:history', JSON.stringify({
+    scope: 'team', checkedAt: now, data: { folders: [{ folder: 'old' }] },
+  }))
+  assert.equal(app.getArchiveQuerySnapshot(history).loaded, false)
+  const folder = { day: '2026-12-24', count: 2, expiry_offsets_ms: [now + 500, 50000],
+    preview_items: [500, 50500].map((offset, id) => ({ id, can_manage: true, expires_at: new Date(now + offset).toISOString() })) }
+  const data = { folders: [folder], expires_at: new Date(now + 500).toISOString() }
+  for (const section of ['history', 'trash']) {
+    const read = app.readArchiveQuery(app.folderQueryKey(section))
+    respond(Response.json(data))
+    await read
+    assert.ok(entries.has(key + section))
+  }
+  clock += 1000
+  await app.readArchiveQuery(history)
+  assert.deepEqual(app.getArchiveQuerySnapshot(history).data.folders[0].preview_items, [folder.preview_items[1]])
+  const reload = await newSession('after-expiry')
+  assert.deepEqual(reload.getArchiveQuerySnapshot(history).data.folders[0].preview_items, [folder.preview_items[1]])
+  const stale = app.readArchiveQuery(history, true)
+  app.clearArchiveQueries(true)
+  respond(Response.json(data))
+  await stale
+  for (const section of ['history', 'trash']) assert.equal(entries.has(key + section), false)
+  assert.equal(app.getArchiveQuerySnapshot(history).loaded, false)
 })
 
 test('prefetch shares one request with opening and a fresh workbench reload needs no directory request', async (context) => {
