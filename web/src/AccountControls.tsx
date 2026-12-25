@@ -67,24 +67,26 @@ export function AccountControls({ account, session, onChange, open, setOpen }: {
     trigger.current?.focus()
   }
 
-  async function submitAction(fields?: FormData) {
+  async function submitAction(fields: FormData | 'switch' | 'logout') {
     if (busy) return
     setError('')
     setNotice('')
-    if (fields && view === 'phone' && !phonePattern.test(String(fields.get('phone')))) {
+    if (typeof fields !== 'string' && view === 'phone' && !phonePattern.test(String(fields.get('phone')))) {
       setError(phoneError)
       panel.current?.querySelector<HTMLInputElement>('[name="phone"]')?.focus()
       return
     }
-    if (fields && view === 'password' && fields.get('confirm') !== fields.get('password')) {
+    if (typeof fields !== 'string' && view === 'password' && fields.get('confirm') !== fields.get('password')) {
       setError('两次输入的密码不一致')
       panel.current?.querySelector<HTMLInputElement>('[name="confirm"]')?.focus()
       return
     }
     setBusy(true)
     try {
-      if (!fields) {
-        onChange(await accountRequest('logout', {}), '已退出登录，本机免登录已清除')
+      if (typeof fields === 'string') {
+        const forget = fields === 'logout'
+        const next = await accountRequest('logout', { forget })
+        if (panel.current) onChange(next, forget ? '已退出登录，当前账号在本机的快捷记忆已清除' : '已返回账号选择，本机快捷登录已保留')
         return
       }
       const credentials = { username: account.username, current_password: fields.get('current_password') }
@@ -136,7 +138,7 @@ export function AccountControls({ account, session, onChange, open, setOpen }: {
           <div className="account-intro">
             <h2 id="account-title">{view === 'phone' ? phoneAction : view === 'password' ? '修改密码' : '我的账号'}</h2>
             <p id="account-description">{view === 'phone' ? '使用原密码验证后，可绑定用于找回密码的手机号。'
-              : view === 'password' ? '使用原密码验证后，设置新的登录密码。' : '退出登录会清除这台电脑上的免登录凭证。'}</p>
+              : view === 'password' ? '使用原密码验证后，设置新的登录密码。' : '切换账号会保留本机 30 天快捷记忆。退出并清除会移除当前账号在这台电脑上的免密凭证。'}</p>
           </div>
           {error && <p className="account-error" role="alert">{error}</p>}
           {view !== 'profile' ? <form onSubmit={submit} aria-busy={busy}>
@@ -172,10 +174,12 @@ export function AccountControls({ account, session, onChange, open, setOpen }: {
                 onClick={() => showView('password')}>修改密码<span aria-hidden="true">→</span></button>
               <button className="account-secondary" type="button" disabled={busy} aria-label={phoneAction}
                 onClick={() => showView('phone')}>{phoneAction}<span aria-hidden="true">→</span></button>
+              <button className="account-secondary" type="button" disabled={busy} aria-label="切换账号"
+                onClick={() => void submitAction('switch')}>切换账号<span aria-hidden="true">→</span></button>
             </div>
             <div className="account-signout">
               <button className="account-text-button account-danger" type="button" disabled={busy}
-                onClick={() => void submitAction()}>{busy ? '正在退出…' : '退出登录'}</button>
+                onClick={() => void submitAction('logout')}>{busy ? '正在退出…' : '退出并清除本机记忆'}</button>
             </div>
           </div>}
         </div>

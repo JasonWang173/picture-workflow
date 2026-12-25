@@ -327,6 +327,7 @@ test('real App and Studio retain edits, guard risky batches, deduplicate product
 }, t => runStudioBrowser(t, exerciseHandoff, [1440], true))
 
 async function exerciseHandoff({ createElement, createRoot, flushSync, App, $, all, click, button, check, until, wait }) {
+  sessionStorage.setItem('workbench-tab-confirmed-user', 'zs')
   const inputs = []
   for (const color of ['red', 'blue']) {
     const c = document.createElement('canvas')

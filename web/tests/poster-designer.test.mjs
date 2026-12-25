@@ -161,6 +161,7 @@ test('poster editor in Chrome preserves alpha, layers, queues and shortcuts acro
 }, t => runStudioBrowser(t, exercisePoster, [1440, 390], true))
 
 async function exercisePoster({ createElement, createRoot, flushSync, App, $, all, button, click, check, until, wait }) {
+  sessionStorage.setItem('workbench-tab-confirmed-user', 'zs')
   const root = createRoot($('#root'))
   const el = selector => $('.poster-designer ' + selector)
   const press = label => click(button(label, '.poster-designer button'))

@@ -13,11 +13,11 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .accounts import AccountStore, DuplicateAccount, REMEMBER_SECONDS, normalize_phone
+from .accounts import AccountStore, DuplicateAccount, REMEMBER_SECONDS, _TOKEN, normalize_phone
 
 _HTTPS_COOKIE = "__Host-workflow_session"
 _LOCAL_COOKIE = "workflow_local_session"
-_PRIVATE_HEADERS = {"Cache-Control": "no-store"}
+_PRIVATE_HEADERS = {"Cache-Control": "private, no-store", "Vary": "Cookie"}
 _MAX_AUTH_BODY_BYTES = 1024 * 1024
 
 
@@ -42,56 +42,60 @@ def account_payload(details: dict) -> dict:
     return {key: details[key] for key in ("username", "display_name", "phone_masked")}
 
 
-def _active_session(details: dict) -> JSONResponse:
-    account = account_payload(details)
-    return JSONResponse({"account": account, "remembered": account if details["remembered"] else None,
-                         "session_expires_at": details["expires_at"]}, headers=_PRIVATE_HEADERS)
-
-
-def _session_response(cookie: str, account, remembered, *, session_token: str = "", status: int = 200,
-                      max_age: int | None = None, expires_at: int | None = None):
-    payload = {"account": account, "remembered": remembered}
-    if expires_at is not None:
-        payload["session_expires_at"] = expires_at
-    response = JSONResponse(payload, headers=_PRIVATE_HEADERS, status_code=status)
-    options = dict(httponly=True, secure=cookie == _HTTPS_COOKIE, samesite="strict", path="/")
-    if session_token:
-        response.set_cookie(cookie, session_token, max_age=max_age, **options)
+def _session_response(details: dict | None, remembered_accounts: list[dict], *, status: int = 200) -> JSONResponse:
+    account = account_payload(details) if details else None
+    if details:
+        remembered = account if details["remembered"] else None
     else:
-        response.delete_cookie(cookie, **options)
-        if remembered is None:
-            response.delete_cookie(cookie + "_device", **options)
+        remembered = remembered_accounts[0] if remembered_accounts else None
+    return JSONResponse({
+        "account": account, "remembered": remembered, "remembered_accounts": remembered_accounts,
+        "session_expires_at": details["expires_at"] if details else None,
+    }, headers=_PRIVATE_HEADERS, status_code=status)
+
+
+def _cookie_options(cookie: str) -> dict:
+    return dict(httponly=True, secure=cookie == _HTTPS_COOKIE, samesite="strict", path="/")
+
+
+def _signed_out(cookie: str, remaining: list[dict]) -> JSONResponse:
+    response = _session_response(None, remaining)
+    response.delete_cookie(cookie, **_cookie_options(cookie))
+    if not remaining:
+        response.delete_cookie(cookie + "_device", **_cookie_options(cookie))
     return response
 
 
 def check_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     if (origin and origin != f"{request.url.scheme}://{request.url.netloc}") or request.headers.get("sec-fetch-site") == "cross-site":
-        raise HTTPException(status_code=403, detail="请求来源不正确")
+        raise HTTPException(status_code=403, detail="请求来源不正确", headers=_PRIVATE_HEADERS)
 
 
 def _require_auth_post(request: Request) -> str:
     cookie = _cookie_name(request)
     if cookie is None:
-        raise HTTPException(status_code=403, detail="请通过 HTTPS 登录")
+        raise HTTPException(status_code=403, detail="请通过 HTTPS 登录", headers=_PRIVATE_HEADERS)
     check_origin(request)
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-        raise HTTPException(status_code=415, detail="登录请求格式不正确")
+        raise HTTPException(status_code=415, detail="登录请求格式不正确", headers=_PRIVATE_HEADERS)
     return cookie
 
 
-async def _auth_payload(request: Request) -> dict:
+async def _auth_payload(request: Request, *, allow_empty: bool = False) -> dict:
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _MAX_AUTH_BODY_BYTES:
-            raise HTTPException(status_code=413, detail="账号请求过大")
+            raise HTTPException(status_code=413, detail="账号请求过大", headers=_PRIVATE_HEADERS)
         body.extend(chunk)
+    if allow_empty and not body:
+        return {}
     try:
         data = json.loads(body)
         if not isinstance(data, dict):
             raise ValueError()
     except (ValueError, RecursionError):
-        raise HTTPException(status_code=400, detail="账号请求格式不正确") from None
+        raise HTTPException(status_code=400, detail="账号请求格式不正确", headers=_PRIVATE_HEADERS) from None
     return data
 
 
@@ -144,43 +148,41 @@ def create_account_router(store: AccountStore) -> APIRouter:
     @contextmanager
     def credential_attempt(keys):
         if not hash_slots.acquire(blocking=False):
-            raise HTTPException(status_code=429, detail="账号请求较多，请稍后重试", headers={"Retry-After": "2"})
+            raise HTTPException(status_code=429, detail="账号请求较多，请稍后重试", headers={**_PRIVATE_HEADERS, "Retry-After": "2"})
         try:
             if not limits.allow(keys):
-                raise HTTPException(status_code=429, detail="尝试次数过多，请稍后重试", headers={"Retry-After": "300"})
+                raise HTTPException(status_code=429, detail="尝试次数过多，请稍后重试", headers={**_PRIVATE_HEADERS, "Retry-After": "300"})
             yield
         finally:
             hash_slots.release()
 
-    def resumed_session(cookie: str, device: str, previous: str, username: str | None = None):
-        result = store.resume(device, username, previous)
-        if not result:
-            return None
-        _, token = result
+    def signed_in(cookie, token, device, *, status=200, resume=False):
         details = store.session_details(token)
         if not details:
-            return None
-        remaining = details["expires_at"] - int(time.time())
-        if remaining <= 0:
-            return None
-        account = account_payload(details)
-        return _session_response(cookie, account, account, session_token=token, max_age=remaining,
-                                 expires_at=details["expires_at"])
+            raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
+        accounts = store.remembered_accounts(device)
+        response = _session_response(details, accounts, status=status)
+        options = _cookie_options(cookie)
+        response.set_cookie(cookie, token, max_age=None, **options)
+        if details["remembered"]:
+            age = REMEMBER_SECONDS
+            if resume:
+                # This account may expire sooner than another account on the same device.
+                age = max((item["expires_at"] for item in accounts), default=0) - int(time.time())
+                if age <= 0:
+                    raise HTTPException(status_code=401, detail="此账号的快捷登录已失效，请使用密码登录", headers=_PRIVATE_HEADERS)
+            response.set_cookie(cookie + "_device", device, max_age=age, **options)
+        elif not accounts:
+            response.delete_cookie(cookie + "_device", **options)
+        return response
 
     @router.get("/session")
     def session(request: Request):
         cookie = _cookie_name(request)
-        if cookie:
-            token = request.cookies.get(cookie, "")
-            details = store.session_details(token)
-            if details:
-                return _active_session(details)
-            device = request.cookies.get(cookie + "_device", "")
-            if device:
-                restored = resumed_session(cookie, device, token)
-                if restored:
-                    return restored
-        return JSONResponse({"account": None, "remembered": None}, headers=_PRIVATE_HEADERS)
+        if not cookie:
+            return _session_response(None, [])
+        details = store.session_details(request.cookies.get(cookie, ""))
+        return _session_response(details, store.remembered_accounts(request.cookies.get(cookie + "_device", "")))
 
     async def authenticate(request: Request, *, register: bool):
         cookie = _require_auth_post(request)
@@ -193,39 +195,29 @@ def create_account_router(store: AccountStore) -> APIRouter:
                 raise ValueError()
             password.encode("utf-8")
         except (ValueError, TypeError, KeyError):
-            raise HTTPException(status_code=400, detail="请输入有效的账号和密码") from None
+            raise HTTPException(status_code=400, detail="请输入有效的账号和密码", headers=_PRIVATE_HEADERS) from None
         ip = request.client.host if request.client else "unknown"
         keys = [(("register", ip), 12)] if register else [(("ip", ip), 40), (("account", username.strip().lower()), 12)]
         with credential_attempt(keys):
             previous_token = request.cookies.get(cookie, "")
-            device = secrets.token_hex(32) if remember else ""
-            device_args = dict(previous_device=request.cookies.get(cookie + "_device", ""), new_device=device)
+            device = request.cookies.get(cookie + "_device", "")
+            if remember and not _TOKEN.fullmatch(device):
+                device = secrets.token_hex(32)
+            device_args = dict(previous_device=device, new_device=device if remember else "")
             if register:
                 try:
                     result = await run_in_threadpool(store.create, username, "", password, phone=phone,
                                                      previous_token=previous_token, **device_args)
                 except DuplicateAccount as exc:
-                    raise HTTPException(status_code=409, detail=str(exc)) from None
+                    raise HTTPException(status_code=409, detail=str(exc), headers=_PRIVATE_HEADERS) from None
                 except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                    raise HTTPException(status_code=400, detail=str(exc), headers=_PRIVATE_HEADERS) from None
             else:
                 result = await run_in_threadpool(store.sign_in, username, password, previous_token, **device_args)
         if result is None:
-            raise HTTPException(status_code=401, detail="账号或密码错误")
+            raise HTTPException(status_code=401, detail="账号或密码错误", headers=_PRIVATE_HEADERS)
         _, token = result
-        details = await run_in_threadpool(store.session_details, token)
-        if not details:
-            raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
-        account = account_payload(details)
-        response = _session_response(cookie, account, account if remember else None, session_token=token,
-                                     max_age=REMEMBER_SECONDS if remember else None, expires_at=details["expires_at"],
-                                     status=201 if register else 200)
-        options = dict(httponly=True, secure=cookie == _HTTPS_COOKIE, samesite="strict", path="/")
-        if remember:
-            response.set_cookie(cookie + "_device", device, max_age=REMEMBER_SECONDS, **options)
-        else:
-            response.delete_cookie(cookie + "_device", **options)
-        return response
+        return await run_in_threadpool(signed_in, cookie, token, device, status=201 if register else 200)
 
     @router.post("/login")
     async def login(request: Request):
@@ -249,7 +241,8 @@ def create_account_router(store: AccountStore) -> APIRouter:
             changed = await run_in_threadpool(store.reset_password_by_phone, username, phone, password)
         if not changed:
             raise HTTPException(status_code=401, detail="账号或绑定手机号不正确，无法重置密码", headers=_PRIVATE_HEADERS)
-        return _session_response(cookie, None, None)
+        remaining = await run_in_threadpool(store.remembered_accounts, request.cookies.get(cookie + "_device", ""))
+        return _signed_out(cookie, remaining)
 
     @router.post("/bind-phone")
     async def bind_phone(request: Request):
@@ -273,7 +266,8 @@ def create_account_router(store: AccountStore) -> APIRouter:
                 raise HTTPException(status_code=400, detail=str(exc), headers=_PRIVATE_HEADERS) from None
         if masked is None:
             raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
-        return _active_session({**details, "phone_masked": masked})
+        remaining = await run_in_threadpool(store.remembered_accounts, request.cookies.get(cookie + "_device", ""))
+        return _session_response({**details, "phone_masked": masked}, remaining)
 
     @router.post("/change-password")
     async def change_password(request: Request):
@@ -301,22 +295,53 @@ def create_account_router(store: AccountStore) -> APIRouter:
                 raise HTTPException(status_code=400, detail=str(exc), headers=_PRIVATE_HEADERS) from None
         if not changed:
             raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
-        return _session_response(cookie, None, None)
+        remaining = await run_in_threadpool(store.remembered_accounts, request.cookies.get(cookie + "_device", ""))
+        return _signed_out(cookie, remaining)
 
     @router.post("/logout")
-    def logout(request: Request, forget: bool = True):
+    async def logout(request: Request, forget: bool = True):
         cookie = _require_auth_post(request)
+        payload = await _auth_payload(request, allow_empty=True)
+        forget = payload.get("forget", forget)
+        if not isinstance(forget, bool):
+            raise HTTPException(status_code=400, detail="请选择是否清除本机记忆", headers=_PRIVATE_HEADERS)
         device = request.cookies.get(cookie + "_device", "")
-        store.sign_out(request.cookies.get(cookie, ""), device=device, forget=forget)
-        return _session_response(cookie, None, None if forget else store.remembered_account(device))
+        await run_in_threadpool(store.sign_out, request.cookies.get(cookie, ""), device=device, forget=forget)
+        return _signed_out(cookie, await run_in_threadpool(store.remembered_accounts, device))
 
     @router.post("/resume/{username}")
     def resume(request: Request, username: str):
         cookie = _require_auth_post(request)
+        ip = request.client.host if request.client else "unknown"
+        if not limits.allow([(("resume", ip), 60)]):
+            raise HTTPException(status_code=429, detail="尝试次数过多，请稍后重试", headers={**_PRIVATE_HEADERS, "Retry-After": "300"})
         device = request.cookies.get(cookie + "_device", "")
-        response = resumed_session(cookie, device, request.cookies.get(cookie, ""), username)
-        if not response:
-            raise HTTPException(status_code=401, detail="此账号的快捷登录已失效，请使用密码登录", headers=_PRIVATE_HEADERS)
+        result = store.resume(device, username, request.cookies.get(cookie, ""))
+        if not result:
+            return JSONResponse({"detail": "此账号的快捷登录已失效，请使用密码登录",
+                                 "remembered_accounts": store.remembered_accounts(device)},
+                                status_code=401, headers=_PRIVATE_HEADERS)
+        return signed_in(cookie, result[1], device, resume=True)
+
+    @router.post("/forget-device")
+    async def forget_device(request: Request):
+        cookie = _require_auth_post(request)
+        payload = await _auth_payload(request)
+        username = _required_text(payload.get("username"), "请输入有效的账号", 64).strip().lower()
+        device = request.cookies.get(cookie + "_device", "")
+        token = request.cookies.get(cookie, "")
+        details = await run_in_threadpool(store.session_details, token)
+        try:
+            await run_in_threadpool(store.forget_device_account, device, username)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc), headers=_PRIVATE_HEADERS) from None
+        remaining = await run_in_threadpool(store.remembered_accounts, device)
+        if details and details["username"] == username:
+            await run_in_threadpool(store.sign_out, token, forget=False)
+            return _signed_out(cookie, remaining)
+        response = _session_response(details, remaining)
+        if not remaining:
+            response.delete_cookie(cookie + "_device", **_cookie_options(cookie))
         return response
 
     return router

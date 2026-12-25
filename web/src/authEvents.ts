@@ -1,5 +1,27 @@
 export type Account = { username: string; display_name: string; phone_masked?: string | null }
-export type Session = { account: Account | null; remembered?: Account | null; session_expires_at?: number }
+export type RememberedAccount = { username: string; display_name: string; expires_at: number }
+export type Session = {
+  account: Account | null
+  remembered?: Account | null
+  remembered_accounts?: RememberedAccount[]
+  session_expires_at?: number | null
+}
+const confirmedKey = 'workbench-tab-confirmed-user'
+
+export function getConfirmedTabUser(): string | null {
+  try { return sessionStorage.getItem(confirmedKey) } catch { return null }
+}
+
+export function setConfirmedTabUser(username: string | null) {
+  try {
+    if (username) sessionStorage.setItem(confirmedKey, username)
+    else sessionStorage.removeItem(confirmedKey)
+  } catch { /* With storage blocked, confirmation lasts only until reload. */ }
+}
+
+export class ExpiredShortcut extends Error {
+  accounts?: RememberedAccount[]
+}
 export const phonePattern = /^1[3-9]\d{9}$/
 export const phoneError = '请输入有效的 11 位中国大陆手机号'
 export const sessionChange = 'workbench-session-change'
@@ -50,6 +72,11 @@ export async function accountRequest(endpoint: string, payload?: object): Promis
   })
   if (response.status === 401 && (endpoint === 'change-password' || endpoint === 'bind-phone')) notifyAuthExpired()
   const data = await response.json().catch(() => null)
+  if (response.status === 401 && endpoint.startsWith('resume/')) {
+    const error = new ExpiredShortcut(data?.detail || '此账号的快捷登录已失效，请使用密码登录')
+    if (Array.isArray(data?.remembered_accounts)) error.accounts = data.remembered_accounts
+    throw error
+  }
   if (!response.ok || !data || typeof data !== 'object' || !('account' in data)) {
     throw new Error(typeof data?.detail === 'string' ? data.detail : '账号服务暂时无法连接，请重试')
   }

@@ -47,25 +47,31 @@ test('mandatory login gates the real workbench, account controls and session cha
   skip: !chrome && 'Set CHROME_BIN to run the mandatory login test',
 }, t => runStudioBrowser(t, exerciseLogin, [1440, 390], true))
 
-async function exerciseLogin({ createElement, createRoot, flushSync, App, $, click, button, check, until, wait, rect }) {
+async function exerciseLogin({ createElement, createRoot, flushSync, App, $, all, click, button, check, until, wait, rect }) {
+  if (innerWidth === 390) window.frameElement.height = '844'
+  const key = 'workbench-tab-confirmed-user'
   const accounts = [], business = [], unauthorized = []
-  const signedOut = { account: null, remembered: null }
+  const signedOut = { account: null, remembered: null, remembered_accounts: [] }
   const member = { username: 'alice', display_name: '小李', phone_masked: '138****5678' }
   const phone = '13812345678', replacement = '15900004321'
   const resetFailure = '账号或绑定手机号不正确，无法重置密码'
   const deadline = Math.floor(Date.now() / 1000) + 10 * 86400
-  const signedIn = { account: member, remembered: member, session_expires_at: deadline }
-  let session = signedOut, release, expired = false
+  const alice = { username: 'alice', display_name: '小李', expires_at: deadline }
+  const bob = { username: 'bob', display_name: '小波', expires_at: deadline + 100 }
+  const signedIn = { account: member, remembered: member, remembered_accounts: [alice], session_expires_at: deadline }
+  const reloading = sessionStorage.getItem('test-reloading') === 'yes'
+  let session = reloading ? signedIn : signedOut, release, expired = false, stale = '', legacy = false
   window.fetch = async (url, init = {}) => {
     const path = new URL(url, location.href).pathname
     if (path.startsWith('/api/auth/')) {
       const payload = init.body && JSON.parse(init.body)
       accounts.push({ path, payload })
       if (path.endsWith('/session')) {
-        if (accounts.length === 1) await new Promise(resolve => { release = resolve })
+        if (!reloading && accounts.length === 1) await new Promise(resolve => { release = resolve })
       } else if (path.endsWith('/login') || path.endsWith('/register')) {
         if (payload.password === 'wrong') return Response.json({ detail: '账号或密码错误' }, { status: 401 })
-        session = payload.remember_device ? signedIn : { ...signedIn, remembered: null }
+        const account = legacy ? { ...member, phone_masked: null } : member
+        session = payload.remember_device ? signedIn : { ...signedIn, account, remembered: null, remembered_accounts: [] }
       } else if (path.endsWith('/reset-password')) {
         if (payload.phone !== phone) return Response.json({ detail: resetFailure }, { status: 401 })
         session = signedOut
@@ -73,7 +79,22 @@ async function exerciseLogin({ createElement, createRoot, flushSync, App, $, cli
         if (payload.current_password !== 'right') return Response.json({ detail: '原密码不正确' }, { status: 400 })
         const account = { ...member, phone_masked: payload.phone === replacement ? '159****4321' : member.phone_masked }
         session = { ...session, account, remembered: session.remembered && account }
-      } else if (path.endsWith('/logout') || path.endsWith('/change-password')) {
+      } else if (path.endsWith('/logout') || path.endsWith('/forget-device')) {
+        const user = path.endsWith('/logout') ? (payload.forget ? session.account.username : '') : payload.username
+        const remaining = session.remembered_accounts.filter(a => a.username !== user)
+        const keep = path.endsWith('/forget-device') && user !== session.account?.username
+        session = { ...(keep ? session : signedOut), remembered_accounts: remaining }
+      } else if (path.includes('/resume/')) {
+        const user = decodeURIComponent(path.split('/').pop())
+        const account = session.remembered_accounts.find(a => a.username === user)
+        const rest = session.remembered_accounts.filter(a => a.username !== user)
+        if (!account || stale === user) {
+          session = { ...session, remembered_accounts: rest }
+          return Response.json({ detail: '此账号的快捷登录已失效，请使用密码登录', remembered_accounts: rest }, { status: 401 })
+        }
+        await wait()
+        session = { account, remembered: account, remembered_accounts: [account, ...rest], session_expires_at: account.expires_at }
+      } else if (path.endsWith('/change-password')) {
         session = signedOut
       } else throw Error('unexpected account request ' + path)
       return Response.json(session)
@@ -91,16 +112,31 @@ async function exerciseLogin({ createElement, createRoot, flushSync, App, $, cli
   }
   const capsLock = enabled => flushSync(() => $('#login-password').dispatchEvent(
     new KeyboardEvent('keyup', { bubbles: true, key: 'CapsLock', modifierCapsLock: enabled })))
-  const fits = () => check(document.documentElement.scrollWidth <= innerWidth && rect('.morning-card').left >= 0 &&
-    rect('.morning-card').right <= innerWidth && $('.morning-card').scrollWidth <= $('.morning-card').clientWidth, 'horizontal overflow')
-  const root = createRoot($('#root'))
+  const fits = () => {
+    const mode = $('.morning-card').dataset.mode
+    check(document.documentElement.scrollWidth <= innerWidth && rect('.morning-card').left >= 0 &&
+      rect('.morning-card').right <= innerWidth && $('.morning-card').scrollWidth <= $('.morning-card').clientWidth, mode + ' horizontal overflow')
+    if (innerWidth === 1440) check(document.documentElement.scrollHeight <= innerHeight, mode + ' height ' + document.documentElement.scrollHeight)
+    else check(innerHeight === 844 && all('.morning-input input').every(el => getComputedStyle(el).fontSize === '16px'), 'mobile dimensions')
+  }
+  let root = createRoot($('#root'))
   flushSync(() => root.render(createElement(App)))
+  if (reloading) {
+    check(performance.getEntriesByType('navigation')[0].type === 'reload', 'real tab reload')
+    await until(() => $('.account-entry') && business.includes('/api/templates'))
+    check(accounts.length === 1 && sessionStorage.getItem(key) === 'alice' && !$('.morning-card'), 'F5 preserves confirmed user')
+    sessionStorage.removeItem('test-reloading')
+    sessionStorage.removeItem(key)
+    root.unmount()
+    return
+  }
   await until(() => release)
   check($('.morning-loading') && !$('.morning-card') && !$('.app-shell'), 'checking state flashes content')
   release()
   await until(() => $('.morning-card'))
   await wait()
   check(accounts.length === 1 && business.length === 0 && !$('.app-shell'), 'only one session probe on startup')
+  check($('.morning-card').dataset.mode === 'login', 'no remembered account opens password form')
   check((rect('.morning-gallery').width > 0) === (innerWidth > 960), 'responsive poster')
   fits()
   check($('[role=switch]').checked, 'remember by default')
@@ -211,9 +247,10 @@ async function exerciseLogin({ createElement, createRoot, flushSync, App, $, cli
     bind.payload.current_password === 'right', 'phone change request')
   check($('.account-details').textContent.includes('159****4321') && $('.account-details').textContent.includes(day) &&
     !$('.account-panel').textContent.includes(replacement) && !$('.account-panel input[name=phone]'), 'refreshed mask and same deadline')
-  click(button('退出登录'))
+  click(button('退出并清除本机记忆'))
   await until(() => $('.morning-card'))
-  check(accounts.at(-1).path === '/api/auth/logout' && !$('.app-shell'), 'logout clears access')
+  check(accounts.at(-1).path === '/api/auth/logout' && accounts.at(-1).payload.forget === true &&
+    !$('.app-shell') && !sessionStorage.getItem(key), 'logout clears access')
   await wait()
   check(!unauthorized.length, 'business request after logout ' + unauthorized)
   click(button('新成员注册'))
@@ -238,7 +275,17 @@ async function exerciseLogin({ createElement, createRoot, flushSync, App, $, cli
   check(accounts.at(-1).payload.username === 'alice' && accounts.at(-1).payload.current_password === 'new', 'verify current password')
   session = { ...signedIn, account: { ...member, phone_masked: null }, remembered: null }
   const broadcast = () => window.dispatchEvent(new StorageEvent('storage', { key: 'workbench-session-change' }))
+  legacy = true
+  session.remembered_accounts = []
+  const beforeLegacy = business.length
   broadcast()
+  await wait()
+  check($('.morning-card').dataset.mode === 'login' && !$('.morning-account-btn') && business.length === beforeLegacy,
+    'an active session without a shortcut cannot enter this tab')
+  fill('username', 'alice')
+  fill('password', 'right')
+  click($('[role=switch]'))
+  click($('.morning-submit'))
   await until(() => $('.account-entry'))
   click($('.account-entry'))
   check($('.account-details').textContent.includes('未绑定（建议绑定以便找回密码）'), 'legacy account hint')
@@ -254,24 +301,110 @@ async function exerciseLogin({ createElement, createRoot, flushSync, App, $, cli
   await until(() => $('.morning-card'))
   session = signedIn
   document.dispatchEvent(new Event('visibilitychange'))
+  await until(() => $('.morning-account-btn'))
+  check(!$('.app-shell'), 'visibility refresh only updates chooser')
+  click($('.morning-account-btn'))
   await until(() => $('.account-entry'))
   session = signedOut
   document.dispatchEvent(new Event('visibilitychange'))
   await until(() => $('.morning-card'))
   session = signedIn
   window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+  await until(() => $('.morning-account-btn'))
+  click($('.morning-account-btn'))
   await until(() => $('.account-entry') && !$('[aria-label="刷新模板库"]')?.disabled)
   expired = true
   click($('[aria-label="刷新模板库"]'))
   await until(() => $('.morning-notice')?.textContent.includes('登录已失效'))
   check(!$('.app-shell') && !$('.account-entry'), '401 unmounts the workbench')
   fits()
-  root.unmount()
   expired = false
-  const restored = createRoot($('#root'))
-  flushSync(() => restored.render(createElement(App)))
-  check($('.morning-loading') && !$('.morning-card'), 'remembered sessions never flash the login form')
+  const newTab = async () => {
+    root.unmount()
+    sessionStorage.removeItem(key)
+    const count = accounts.length, requests = business.length
+    root = createRoot($('#root'))
+    flushSync(() => root.render(createElement(App)))
+    await until(() => $('.morning-card'))
+    await wait()
+    check(accounts.length === count + 1 && accounts.at(-1).path === '/api/auth/session' &&
+      requests === business.length && !$('.app-shell'), 'new tab loads only the chooser, even with an active cookie')
+  }
+  session = { ...signedIn, remembered_accounts: [bob, alice] }
+  await newTab()
+  const rows = () => all('.morning-account-btn strong').map(el => el.textContent).join()
+  check($('.morning-card').dataset.mode === 'choose' && rows() === 'bob,alice', 'ordered shortcuts')
+  check($('.morning-id b').textContent === 'BO' && !$('.morning').textContent.includes('138****5678'), 'safe first preview')
+  all('.morning-account-btn')[1].dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+  await until(() => $('.morning-id b').textContent === 'AL')
+  check($('.morning-product').textContent.includes('-alice（1）') && $('.morning-id b').textContent === 'AL', 'hover preview')
+  flushSync(() => $('.morning-account-btn').focus())
+  check($('.morning-id b').textContent === 'BO', 'keyboard preview')
+  click(button('使用其他账号登录'))
+  fits()
+  click(button('← 返回选择本机账号（2）'))
+  click(button('新成员注册'))
+  click($('.morning-submit'))
+  await wait()
+  fits()
+  click(button('← 返回选择本机账号（2）'))
+  const beforeSelect = business.length
+  click($('.morning-account-btn'))
+  check($('.morning-account-btn .morning-spinner') && all('.morning-card button').every(el => el.matches(':disabled')) &&
+    beforeSelect === business.length, 'resuming locks the whole chooser')
   await until(() => $('.account-entry'))
-  check(!$('.morning-card') && !unauthorized.length, 'remembered session resumes without business requests while signed out')
-  restored.unmount()
+  check(accounts.at(-1).path === '/api/auth/resume/bob' && JSON.stringify(accounts.at(-1).payload) === '{}' &&
+    sessionStorage.getItem(key) === 'bob' && $('.account-entry').textContent.includes('bob'), 'explicit resume')
+  click($('.account-entry'))
+  click($('[aria-label="切换账号"]'))
+  await until(() => rows() === 'bob,alice')
+  check(accounts.at(-1).payload.forget === false && !sessionStorage.getItem(key), 'switch preserves both shortcuts')
+  session = { ...signedIn, remembered_accounts: [alice, bob] }
+  broadcast()
+  await until(() => rows() === 'alice,bob')
+  check(!$('.app-shell'), 'other tab login cannot select for this one')
+  click($('.morning-account-btn'))
+  await until(() => $('.account-entry'))
+  session = { ...signedIn, account: bob, remembered: bob, remembered_accounts: [bob, alice] }
+  broadcast()
+  await until(() => $('.morning-notice')?.textContent.includes('当前浏览器已切换账号'))
+  check(!$('.app-shell') && !sessionStorage.getItem(key), 'cross-tab account change drops the workspace')
+  click($('.morning-account-btn'))
+  await until(() => $('.account-entry'))
+  click($('.account-entry'))
+  click(button('退出并清除本机记忆'))
+  await until(() => rows() === 'alice')
+  check(accounts.at(-1).payload.forget === true && !sessionStorage.getItem(key), 'logout forgets only bob')
+  session = { ...signedIn, remembered_accounts: [alice, bob, ...Array.from({ length: 10 }, (_, i) =>
+    ({ ...bob, username: 'x'.repeat(31) + i }))] }
+  broadcast()
+  await until(() => all('.morning-account-btn').length === 12)
+  check($('.morning-accounts').scrollHeight > $('.morning-accounts').clientHeight, 'long list scrolls inside card')
+  fits()
+  session = { ...signedIn, remembered_accounts: [alice, bob] }
+  broadcast()
+  await until(() => rows() === 'alice,bob')
+  click($('[aria-label="移除账号 bob 的本机记忆"]'))
+  await until(() => rows() === 'alice')
+  check(accounts.at(-1).payload.username === 'bob' && $('.morning-notice').textContent.includes('已移除账号 bob') &&
+    !$('.account-entry'), 'forget never selects the existing active session')
+  click($('.morning-account-forget'))
+  await until(() => $('.morning-card')?.dataset.mode === 'login')
+  check(!$('.morning-account-btn'), 'last shortcut removed')
+  session = { ...signedOut, remembered_accounts: [bob, alice] }
+  broadcast()
+  await until(() => rows() === 'bob,alice')
+  stale = 'bob'
+  click($('.morning-account-btn'))
+  await until(() => $('.morning-error')?.textContent.includes('快捷登录已失效'))
+  check($('#login-username').value === 'bob' && !$('#login-password').value, 'expired shortcut opens password sign-in')
+  click(button('← 返回选择本机账号（1）'))
+  check(rows() === 'alice' && !unauthorized.length, 'expired account removed')
+  click($('.morning-account-btn'))
+  await until(() => $('.account-entry'))
+  sessionStorage.setItem('test-reloading', 'yes')
+  // The shared harness checks its default frame height before calling exerciseLogin.
+  if (innerWidth === 390) window.frameElement.height = '900'
+  location.reload()
+  await new Promise(() => {}) // The reloaded document reports its result to the harness.
 }

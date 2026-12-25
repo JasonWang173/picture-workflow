@@ -1,4 +1,5 @@
-import { accountRequest, apiFetch, authExpired, expiredMessage, sessionChange, setWorkspaceActive, type Account, type Session } from './authEvents'
+import { accountRequest, apiFetch, authExpired, expiredMessage, getConfirmedTabUser, sessionChange,
+  setConfirmedTabUser, setWorkspaceActive, type Account, type Session } from './authEvents'
 import { ChangeEvent, DragEvent, Fragment, KeyboardEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { CompositionTask, type SubmissionProgress } from './compositionRequest'
 import { ProcessingProgress, type BatchProgress } from './ProcessingProgress'
@@ -563,6 +564,11 @@ function FilenameExample({ username, size, total, productName }: {
   return <p className="filename-example">首张文件名示例 <code>{firstOutputFilename(day, username, size, total, productName)}</code></p>
 }
 
+// A new window can inherit a copy of its opener's sessionStorage. Only a reload
+// of the existing document should inherit that tab's confirmed identity.
+const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined
+if (navigation && navigation.type !== 'reload') setConfirmedTabUser(null)
+
 function App() {
   const [session, setSession] = useState<Session>()
   const [notice, setNotice] = useState('')
@@ -571,6 +577,7 @@ function App() {
 
   function applySession(next: Session, message = '') {
     revision.current++
+    setConfirmedTabUser(next.account?.username ?? null)
     if (username.current !== next.account?.username) {
       setWorkspaceActive(!!next.account)
       clearArchiveQueries(true)
@@ -588,16 +595,24 @@ function App() {
   useEffect(() => {
     let disposed = false
     setWorkspaceActive(false)
-    const check = async () => {
+    const check = async (initial = false) => {
       const version = ++revision.current
       try {
         const data = await accountRequest('session')
         if (disposed || version !== revision.current) return
-        if (!data.account && !username.current) {
-          setSession(data)
+        const confirmed = initial ? getConfirmedTabUser() : username.current
+        if (data.account && confirmed === data.account.username) {
+          applySession(data)
           return
         }
-        applySession(data, data.account ? '' : expiredMessage)
+        // A cookie belongs to the browser. It cannot confirm a choice in this tab.
+        const chooser = { account: null, remembered_accounts: data.remembered_accounts }
+        if (confirmed) {
+          applySession(chooser, data.account ? '当前浏览器已切换账号，请重新选择要进入的账号' : expiredMessage)
+        } else {
+          setConfirmedTabUser(null)
+          setSession(chooser)
+        }
       } catch {
         if (!disposed && version === revision.current && !username.current) {
           applySession({ account: null }, '暂时无法确认登录状态，请检查网络后重试')
@@ -605,11 +620,14 @@ function App() {
       }
     }
     // Skip React StrictMode's discarded first effect without sending a second GET.
-    queueMicrotask(() => { if (!disposed) void check() })
+    queueMicrotask(() => { if (!disposed) void check(true) })
     const storage = (event: StorageEvent) => { if (event.key === sessionChange) void check() }
     const visible = () => { if (document.visibilityState === 'visible') void check() }
     const restored = (event: PageTransitionEvent) => { if (event.persisted) void check() }
-    const expired = (event: Event) => applySession({ account: null }, (event as CustomEvent).detail || expiredMessage)
+    const expired = (event: Event) => {
+      applySession({ account: null }, (event as CustomEvent).detail || expiredMessage)
+      void check()
+    }
     window.addEventListener(authExpired, expired)
     window.addEventListener('storage', storage)
     window.addEventListener('pageshow', restored)
@@ -625,7 +643,9 @@ function App() {
   }, [])
 
   if (!session) return <SessionLoading />
-  if (!session.account) return <LoginScreen notice={notice} onSuccess={changeSession} />
+  if (!session.account) return <LoginScreen notice={notice} onSuccess={changeSession}
+    rememberedAccounts={session.remembered_accounts ?? []}
+    onUpdateRemembered={(accounts, message) => changeSession({ account: null, remembered_accounts: accounts }, message)} />
   return <WorkbenchApp key={session.account.username} account={session.account} session={session} onChange={changeSession} />
 }
 
@@ -1336,6 +1356,14 @@ function WorkbenchApp({ account, session, onChange }: {
     } finally {
       setResultAction('')
     }
+  }
+
+  const moveSpot = (event: React.PointerEvent<HTMLElement>) => {
+    if (event.pointerType !== 'mouse') return
+    const el = event.currentTarget
+    const rect = el.getBoundingClientRect()
+    el.style.setProperty('--spot-x', `${Math.round(event.clientX - rect.left)}px`)
+    el.style.setProperty('--spot-y', `${Math.round(event.clientY - rect.top)}px`)
   }
 
   return (

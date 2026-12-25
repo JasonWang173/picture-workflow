@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
-import { ArrowRight, Check, CheckCircle2, Eye, EyeOff, LockKeyhole, ShieldCheck, Smartphone, SunMedium, UserRound, UsersRound } from 'lucide-react'
-import { accountRequest, calendarDay, phoneError, phonePattern, type Session } from './authEvents'
+import { ArrowRight, Check, CheckCircle2, Eye, EyeOff, LockKeyhole, ShieldCheck, Smartphone, SunMedium, UserRound, UsersRound, X } from 'lucide-react'
+import { accountRequest, calendarDay, ExpiredShortcut, phoneError, phonePattern, type RememberedAccount, type Session } from './authEvents'
 
 function Brand() {
   return <div className="morning-brand"><b aria-hidden="true">FF</b><strong>FRAME<span>/</span>FOOD</strong><span>· 海报合成与模板工坊</span></div>
@@ -72,9 +72,9 @@ function Gallery({ username, remember, day }: { username: string; remember: bool
   </section>
 }
 
-type Mode = 'login' | 'register' | 'reset'
+type Mode = 'choose' | 'login' | 'register' | 'reset'
 type Field = 'username' | 'phone' | 'password' | 'confirm'
-type Failure = { message: string; field: Field }
+type Failure = { message: string; field?: Field }
 const resetNotice = '密码已重置，请使用新密码登录'
 const modeCopy = {
   login: {
@@ -95,9 +95,21 @@ function FormSection({ show, children }: { show: boolean; children: ReactNode })
   return <div className="morning-section" aria-hidden={!show} inert={!show}><div>{children}</div></div>
 }
 
-export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Session, message?: string) => void; notice: string }) {
-  const [mode, setMode] = useState<Mode>('login')
-  const copy = modeCopy[mode]
+export function LoginScreen({ onSuccess, notice, rememberedAccounts, onUpdateRemembered }: {
+  onSuccess: (session: Session, message?: string) => void
+  notice: string
+  rememberedAccounts: RememberedAccount[]
+  onUpdateRemembered: (accounts: RememberedAccount[], message?: string) => void
+}) {
+  const [selectedMode, setMode] = useState<Mode>()
+  const [previewUser, setPreviewUser] = useState('')
+  const [resuming, setResuming] = useState('')
+  const canChoose = rememberedAccounts.length > 0
+  const preferred = selectedMode ?? (notice === resetNotice ? 'login' : 'choose')
+  const mode = preferred === 'choose' && !canChoose ? 'login' : preferred
+  const choosing = mode === 'choose'
+  const preview = rememberedAccounts.find(item => item.username === previewUser) ?? rememberedAccounts[0]
+  const copy = modeCopy[choosing ? 'login' : mode]
   const register = mode === 'register'
   const resetting = mode === 'reset'
   const login = mode === 'login'
@@ -140,6 +152,7 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
   function switchMode(next: Mode) {
     if (next === mode) return
     setMode(next)
+    setPreviewUser('')
     setPhone('')
     setPassword('')
     setConfirm('')
@@ -148,6 +161,39 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
     setCaps(null)
     if (next === 'reset') focusField(valid ? 'phone' : 'username')
     if (resetting) focusField(valid ? 'password' : 'username')
+  }
+
+  async function shortcut(user: string, remove = false) {
+    if (busy) return
+    setFailure(undefined)
+    setBusy(true)
+    setResuming(remove ? '' : user)
+    try {
+      if (remove) {
+        const result = await accountRequest('forget-device', { username: user })
+        if (!card.current) return
+        setPreviewUser('')
+        // A different tab may own the active cookie. Removing a shortcut never selects that account here.
+        onUpdateRemembered(result.remembered_accounts ?? [], '已移除账号 ' + user + ' 的本机记忆')
+      } else {
+        const result = await accountRequest('resume/' + encodeURIComponent(user), {})
+        if (result.account?.username !== user) throw new Error('账号状态已变化，请重新选择')
+        if (card.current) onSuccess(result)
+      }
+    } catch (cause) {
+      if (!card.current) return
+      if (cause instanceof ExpiredShortcut) {
+        onUpdateRemembered(cause.accounts ?? rememberedAccounts.filter(a => a.username !== user))
+        switchMode('login')
+        setUsername(user)
+        focusField('password')
+      }
+      setFailure({ message: cause instanceof Error && !(cause instanceof TypeError)
+        ? cause.message : '无法连接账号服务，请稍后重试' })
+    } finally {
+      setBusy(false)
+      setResuming('')
+    }
   }
 
   function fail(field: Field, message: string) {
@@ -160,7 +206,7 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy) return
+    if (busy || choosing) return
     if (!valid) return fail('username', register ? '请输入 1–32 个英文字母作为账号缩写' : '请输入有效的账号')
     if (!login && !validPhone) return fail('phone', phoneError)
     if (!password) return fail('password', resetting ? '请输入新密码' : '请输入密码')
@@ -219,22 +265,43 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
     </div>
   }
 
+  const status = failure ? <p className="morning-error" role="alert">{failure.message}</p> :
+    (login || choosing) && notice && <p className="morning-notice" data-success={notice === resetNotice} role="status">{notice}</p>
+
   return <main className="morning" ref={stage}>
     <header className="morning-top"><Brand /><span><UsersRound size={15} aria-hidden="true" />团队专属工作台</span></header>
     <div className="morning-main">
-      <Gallery username={name || 'ff'} remember={remember} day={calendarDay(now)} />
+      <Gallery username={choosing ? preview.username : name || 'ff'} remember={choosing || remember} day={calendarDay(now)} />
       <form className="morning-card" data-mode={mode} ref={card} aria-labelledby="login-heading" aria-busy={busy} onSubmit={submit} noValidate>
-        <div className="morning-title" key={mode}><h2 id="login-heading">{copy.title}</h2><SunMedium size={30} aria-hidden="true" /></div>
-        <p>{copy.description}</p>
-        <fieldset disabled={busy}>
+        <div className="morning-title" key={mode}><h2 id="login-heading">{choosing ? '选择登录账号' : copy.title}</h2><SunMedium size={30} aria-hidden="true" /></div>
+        <p>{choosing ? '这台电脑记住了以下账号，点击即可直接进入工作台。' : copy.description}</p>
+        {choosing ? <fieldset disabled={busy}>
+          {status}
+          <div className="morning-accounts" role="group" aria-label="选择本机账号">
+            {rememberedAccounts.map(({ username: user, expires_at }) =>
+              <div className="morning-account-row" key={user} onMouseEnter={() => setPreviewUser(user)}
+                onFocus={() => setPreviewUser(user)}>
+                <button className="morning-account-btn" type="button" onClick={() => void shortcut(user)}>
+                  <b aria-hidden="true">{user.slice(0, 2).toUpperCase()}</b>
+                  <span><strong>{user}</strong><small>30 天快捷登录 · 至 {calendarDay(expires_at * 1000).slice(5)}</small></span>
+                  {resuming === user ? <span className="morning-spinner" /> : <ArrowRight size={18} aria-hidden="true" />}
+                </button>
+                <button className="morning-account-forget" type="button" aria-label={'移除账号 ' + user + ' 的本机记忆'}
+                  title="移除本机记忆" onClick={() => void shortcut(user, true)}><X size={16} aria-hidden="true" /></button>
+              </div>)}
+          </div>
+          <div className="morning-choose-actions">
+            <button type="button" onClick={() => switchMode('login')}>使用其他账号登录</button>
+            <button type="button" onClick={() => switchMode('register')}>新成员注册</button>
+          </div>
+        </fieldset> : <fieldset disabled={busy}>
           <FormSection show={!resetting}>
             <div className="morning-tabs" role="group" aria-label="登录或注册" data-register={register}>
               {['账号登录', '新成员注册'].map((label, i) => <button key={label} type="button" aria-pressed={register === !!i}
                 onClick={() => switchMode(i ? 'register' : 'login')}>{label}</button>)}
             </div>
           </FormSection>
-          {failure ? <p className="morning-error" role="alert">{failure.message}</p> : login && notice &&
-            <p className="morning-notice" data-success={notice === resetNotice} role="status">{notice}</p>}
+          {status}
           <div className="morning-field">
             <div><label htmlFor="login-username">账号</label><small className="morning-suffix">命名后缀 · -{name || 'ff'}</small></div>
             <div className="morning-input">
@@ -278,8 +345,13 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
           <FormSection show={resetting}>
             <button type="button" className="morning-back" onClick={() => switchMode('login')}>← 返回账号登录</button>
           </FormSection>
-        </fieldset>
-        <footer><ShieldCheck size={15} aria-hidden="true" />{copy.footer}</footer>
+          {canChoose && !resetting && <button type="button" className="morning-back" onClick={() => switchMode('choose')}>
+            ← 返回选择本机账号（{rememberedAccounts.length}）
+          </button>}
+        </fieldset>}
+        {(choosing || resetting || !canChoose) && <footer>
+          <ShieldCheck size={15} aria-hidden="true" />{choosing ? '仅在信任的电脑上保留快捷登录' : copy.footer}
+        </footer>}
       </form>
     </div>
   </main>

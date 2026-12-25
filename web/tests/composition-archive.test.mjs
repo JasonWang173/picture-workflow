@@ -73,6 +73,7 @@ test('naming drafts follow the account and archive actions respect per-item perm
 async function exerciseAccountTools({ createElement, createRoot, flushSync, App, $, all, click, button, check, until }) {
   // The two same-origin frames share sessionStorage. Each starts with a different account.
   const username = innerWidth > 960 ? 'zs' : 'ls'
+  sessionStorage.setItem('workbench-tab-confirmed-user', username)
   const account = { username, display_name: username }
   const date = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
   const saved_at = new Date().toISOString(), expires_at = new Date(Date.now() + 86400000).toISOString()
