@@ -55,6 +55,9 @@ function Gallery({ username, remember, day }: { username: string; remember: bool
       <div className="morning-print morning-product">
         <div className="morning-file"><span>{day}-{username}（1）</span><b>JPG &lt;300KB</b></div>
         <div className="morning-art" aria-label="实拍合成成品">
+          <img className="morning-photo" src="/login-hero-burger.jpg" alt="" aria-hidden="true" decoding="async"
+            onError={event => { event.currentTarget.style.display = 'none' }} />
+          <div className="morning-art-scrim" aria-hidden="true" />
           <small>FRAME / FOOD　✦　今日招牌</small>
           <strong>经典牛肉堡</strong>
           <Burger />
