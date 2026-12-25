@@ -477,11 +477,79 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             self.assertEqual(client.get('/api/composition-archive', params={'view': 'page', 'section': 'trash', 'cursor': first['next_cursor']}).status_code, 400)
             self.assertEqual(client.get('/api/composition-archive', params={'view': 'page', 'cursor': '!'}).status_code, 400)
             self.assertEqual(client.get('/api/composition-archive?view=folders').json()['folders'][0]['count'], 4)
-            with authenticated_client(self, 'other') as other:
+            # Entering TestClient would start the real background cleanup and backup loops.
+            with closing(authenticated_client(self, 'other')) as other:
                 self.assertEqual(other.get('/api/composition-archive?view=folders').json()['folders'], [{'day': day, 'count': 4}])
                 self.assertEqual(other.get('/api/composition-archive?view=folders&scope=browser').json()['folders'], [])
 
-    def test_team_devices_share_history_pages_images_and_mutations_without_merging_equal_ids(self):
+    def test_repeat_save_backfills_missing_owner_without_reassigning_or_extending_retention(self):
+        storage = FakeStorage()
+        archive = CompositionArchive(storage.bucket, storage.sdk, 'archive/')
+        owner, entry_id = 'a' * 64, '123456789abc-000000001'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'one.jpg'
+            path.write_bytes(b'image')
+            args = (owner, entry_id, {'product_name': 'food', 'template_name': 'poster'}, path, 'history')
+            old = archive.save(*args)
+            self.assertNotIn('username', old)
+            updated = archive.save(*args, username='alice')
+            self.assertEqual(updated, {**old, 'username': 'alice'})
+            self.assertEqual(archive.get(owner, entry_id), updated)
+            self.assertEqual(archive.save(*args, username='bob'), updated)
+
+    def test_team_can_download_all_but_only_manage_their_own_records(self):
+        storage = FakeStorage()
+        archive = CompositionArchive(storage.bucket, storage.sdk, server.ARCHIVE_PREFIX)
+        endpoint = '/api/composition-archive'
+        alice, bob = authenticated_client(self, 'alice'), authenticated_client(self, 'bob')
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, '_oss_bucket', return_value=storage.bucket), \
+                patch.object(server, '_oss_sdk', return_value=storage.sdk), patch.object(composition_archive, '_catalogs', RecordCache()):
+            path = Path(directory) / 'one.jpg'
+            path.write_bytes(b'JPG')
+            def save(index, owner, **extra):
+                entry = f'123456789abc-{index:09d}'
+                record = archive.save(owner, entry, {'product_name': 'food', 'template_name': 'poster'}, path, 'history', **extra)
+                self.assertEqual(record.get('username'), extra.get('username'))
+                return f'{owner}~{entry}'
+
+            own = save(1, hashlib.sha256(b'account:alice').hexdigest(), username='alice')
+            other = save(2, 'b' * 64, username='Bob', download_folder='2026-12-24-alice（2）')
+            legacy = save(3, 'c' * 64, download_folder='2026-12-24-alice（1）')
+            guest = save(4, 'd' * 64, download_folder='2026-12-24（1）')
+            for client, allowed in ((alice, {own, legacy}), (bob, {other}), (alice, {own, legacy})):
+                page = client.get(endpoint, params={'view': 'page', 'scope': 'team'}).json()['items']
+                self.assertEqual({item['archive_key']: item['can_manage'] for item in page},
+                                 {ref: ref in allowed for ref in (own, other, legacy, guest)})
+                for ref in (own, other, legacy, guest):
+                    url = endpoint + '/' + ref
+                    for suffix in ('/image', '/image?download=true'):
+                        response = client.get(url + suffix)
+                        self.assertEqual((response.status_code, response.content), (200, b'JPG'))
+                    if ref not in allowed:
+                        for response in (client.delete(url), client.post(url + '/restore')):
+                            self.assertEqual(response.status_code, 403)
+                            self.assertEqual(response.json()['detail'], '只能管理自己账号的合成记录')
+            private = alice.get(endpoint, params={'view': 'page', 'scope': 'browser'}).json()['items']
+            self.assertEqual([item['can_manage'] for item in private], [True])
+            for ref in (own, legacy):
+                url = endpoint + '/' + ref
+                moved = alice.delete(url)
+                self.assertEqual(moved.status_code, 200)
+                self.assertIs(moved.json()['item']['can_manage'], True)
+                self.assertEqual(bob.post(url + '/restore').status_code, 403)
+                trash = bob.get(endpoint, params={'view': 'page', 'section': 'trash'}).json()['items']
+                self.assertEqual([item['can_manage'] for item in trash], [False])
+                restored = alice.post(url + '/restore')
+                self.assertEqual(restored.status_code, 200)
+                self.assertIs(restored.json()['item']['can_manage'], True)
+            self.assertEqual(alice.delete(endpoint + '/' + other.split('~')[1]).status_code, 403)
+            missing = endpoint + '/' + 'b' * 64 + '~123456789abc-000000009'
+            self.assertEqual(alice.delete(missing).status_code, 404)
+            self.assertEqual(alice.post(missing + '/restore').status_code, 404)
+            self.assertTrue(all('can_manage' not in item for item in archive.list(None)))
+            self.assertTrue(all('can_manage' not in json.loads(data) for key, data in storage.objects.items() if key.endswith('.json')))
+
+    def test_team_devices_share_history_pages_and_images_without_merging_equal_ids(self):
         storage = FakeStorage()
         now = datetime.now(timezone.utc)
         entry_id = 'a' * 12 + '-000000001'
@@ -489,7 +557,8 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
         for i, owner in enumerate(owners):
             record = {'id': entry_id, 'saved_at': now.isoformat(), 'section': 'history',
                       'expires_at': (now + timedelta(days=7)).isoformat(), 'name': f'{i}.jpg',
-                      'product_name': 'product', 'template_name': 'template', 'exported': True}
+                      'product_name': 'product', 'template_name': 'template', 'exported': True,
+                      'username': ('zs', 'other')[i]}
             storage.put(f'{server.ARCHIVE_PREFIX}{owner}/{entry_id}.json', json.dumps(record))
             storage.put(f'{server.ARCHIVE_PREFIX}{owner}/{entry_id}.jpg', f'image-{i}')
         storage.put(f'{server.ARCHIVE_PREFIX}{owners[0]}/aaaaaaaaaaaa-000000002.json', json.dumps({
@@ -511,7 +580,8 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             self.assertEqual(mobile.get(image).content, b'image-0')
             self.assertEqual(mobile.get(image, params={'download': True}).content, b'image-0')
             self.assertEqual(mobile.delete(endpoint + '/' + ref, headers={'origin': 'https://elsewhere.test'}).status_code, 403)
-            moved = mobile.delete(endpoint + '/' + ref)
+            self.assertEqual(mobile.delete(endpoint + '/' + ref).status_code, 403)
+            moved = desktop.delete(endpoint + '/' + ref)
             self.assertEqual(moved.status_code, 200)
             self.assertEqual(moved.json()['item']['archive_key'], ref)
             trash = desktop.get(endpoint, params={'view': 'page', 'section': 'trash'}).json()

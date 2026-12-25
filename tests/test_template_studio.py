@@ -1217,6 +1217,9 @@ class StudioAPITest(unittest.TestCase):
         # Mount onto real server app's studio_jobs / studio_store via patching so /api/templates works together!
         self.patches = [
             patch.dict("os.environ", {"OSS_BUCKET": "studio-test-bucket"}),
+            # This fixture starts the full application lifespan with an in-memory bucket.
+            patch.object(server, "BATCH_ROOT", self.root / "composition-batches"),
+            patch.object(server, "_db_backup_scheduler"),
             patch.object(server, "_oss_bucket", return_value=self.bucket),
             patch.object(server, "_oss_sdk", return_value=self.sdk),
             patch.object(server.studio_jobs, "root", self.studio_jobs.root),

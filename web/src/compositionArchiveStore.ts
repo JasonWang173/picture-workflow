@@ -5,6 +5,8 @@ import { invalidateArchiveQueries } from './archiveQueries'
 export type ArchiveEntry = {
   id: string
   archive_key?: string
+  username?: string
+  can_manage?: boolean
   name: string
   template_name: string
   product_name: string

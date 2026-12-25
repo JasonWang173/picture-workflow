@@ -38,7 +38,8 @@ from starlette.routing import get_route_path
 from food_compositor import compose
 from food_compositor.account_api import check_origin, create_account_router, current_account
 from food_compositor.accounts import AccountStore, accounts_path
-from food_compositor.composition_archive import CompositionArchive, OWNER_ID, RECORD_ID, RETENTION, history_time, history_day, history_timestamp
+from food_compositor.composition_archive import CompositionArchive, OWNER_ID, RECORD_ID, history_time, history_day, history_timestamp
+from food_compositor.db_backup import DailyBackupScheduler
 from food_compositor.execution import submit_composition, worker_count, estimate_memory, shutdown_executor
 from food_compositor.record_cache import CatalogPending, RecordCache, read_records
 from food_compositor.request_limits import RequestLimits
@@ -80,6 +81,7 @@ if _local_oss_settings.is_file():
 OSS_PREFIX = os.environ.get("OSS_TEMPLATE_PREFIX", "picture-workflow/templates/")
 ARCHIVE_PREFIX = os.environ.get("OSS_COMPOSITION_PREFIX", "picture-workflow/compositions/").strip("/") + "/"
 account_store = AccountStore(accounts_path())
+_db_backup_scheduler = DailyBackupScheduler()
 BEIJING_TIME = timezone(timedelta(hours=8))
 _batch_locks = [Lock() for _ in range(64)]
 _OSS_BUCKET = None
@@ -305,41 +307,64 @@ def _composition_archive():
         raise HTTPException(status_code=503, detail="合成记录读取超时，请稍后重试") from exc
 
 
+def _local_batch_retention() -> timedelta:
+    raw = os.environ.get("COMPOSITION_LOCAL_RETENTION_HOURS", "48").strip()
+    try:
+        return timedelta(hours=max(2, int(raw)))
+    except (ValueError, OverflowError):
+        return timedelta(hours=48)
+
+
 def _purge_composition_storage() -> None:
     now = datetime.now(timezone.utc)
-    for path in BATCH_ROOT.glob("*/status.json"):
+    retention = _local_batch_retention()
+    root = BATCH_ROOT.resolve()
+    for directory in BATCH_ROOT.glob("*"):
+        batch_id = directory.name
+        if not re.fullmatch(r"[0-9a-f]{12}", batch_id):
+            continue
         try:
-            batch_id = path.parent.name
-            if not re.fullmatch(r"[0-9a-f]{12}", batch_id):
+            if not directory.is_dir() or directory.is_symlink() or directory.resolve() != root / batch_id:
                 continue
             with _batch_locks[hash(batch_id) % len(_batch_locks)]:
-                status = _read_batch_status(path.parent)
+                if not _batch_status_path(directory).exists():
+                    if now.timestamp() - directory.stat().st_mtime > retention.total_seconds():
+                        shutil.rmtree(directory)
+                    continue
+                status = _read_batch_status(directory, summary=True)
                 if not status:
                     continue
-                if status["status"] == "uploading" and not (path.parent / "upload.claimed").exists():
+                if status["status"] == "uploading" and not (directory / "upload.claimed").exists():
                     if datetime.fromisoformat(status["created_at"]).timestamp() < now.timestamp() - 3600:
-                        shutil.rmtree(path.parent)
+                        shutil.rmtree(directory)
                     continue
                 if status["status"] not in {"done", "failed", "cancelled"}:
                     continue
                 timestamp = status.get("finished_at") or status.get("created_at")
-                if timestamp and datetime.fromisoformat(timestamp) + RETENTION <= now:
-                    shutil.rmtree(path.parent)
+                if timestamp and now - datetime.fromisoformat(timestamp) >= retention:
+                    shutil.rmtree(directory)
                     continue
-                for prepared in path.parent.glob("download-*.zip"):
+                for prepared in directory.glob("download-*.zip"):
                     if now.timestamp() - prepared.stat().st_mtime > 3600:
                         prepared.unlink(missing_ok=True)
-        except (OSError, ValueError, KeyError):
-            LOGGER.warning("本地批次清理失败：%s", path.parent.name, exc_info=True)
+        except (OSError, ValueError, KeyError, TypeError):
+            LOGGER.warning("本地批次清理失败：%s", batch_id, exc_info=True)
     studio_jobs.purge()
     if not os.environ.get("OSS_BUCKET") and _OSS_BUCKET is None:
+        LOGGER.warning("未配置 OSS，跳过数据库热备")
         return
     try:
         with _composition_archive() as archive:
             archive.warm()
             archive.purge_expired()
-    except HTTPException as exc:
-        LOGGER.warning("合成空间站未能清理 OSS：%s", exc.detail)
+    except Exception as exc:
+        LOGGER.warning("合成空间站未能清理 OSS：%s", exc.detail if isinstance(exc, HTTPException) else type(exc).__name__)
+    try:
+        _db_backup_scheduler.maybe_run(_oss_bucket(), _oss_sdk(), {
+            "studio": studio_store.db_path, "accounts": account_store.path,
+        })
+    except Exception as exc:
+        LOGGER.warning("无法启动数据库热备 (%s)", type(exc).__name__)
 
 
 async def _archive_cleanup_loop() -> None:
@@ -1802,10 +1827,12 @@ def _prepare_batch_download(batch_id: str, request: Request, ids: str | None,
             if owner:
                 if progress:
                     progress('archiving', done=0)
+                username = status.get("username") or _request_username(request)
                 with _composition_archive() as archive:
                     def save_item(item):
                         image, path = item
-                        return archive.save(owner, f"{batch_id}-{image['id']}", image, path, "history", download_folder=folder)
+                        return archive.save(owner, f"{batch_id}-{image['id']}", image, path, "history",
+                                            download_folder=folder, username=username)
                     with ThreadPoolExecutor(max_workers=6) as pool:
                         pending = {pool.submit(save_item, item): index for index, item in enumerate(selected)}
                         records = [None] * len(selected)
@@ -1944,7 +1971,8 @@ def download_batch_image(batch_id: str, image_id: str, request: Request) -> Resp
         if owner:
             folder = _download_folder(owner, batch_id, status.get("username"))
             with _composition_archive() as archive:
-                record = archive.save(owner, f"{batch_id}-{image_id}", image, path, "history", download_folder=folder)
+                record = archive.save(owner, f"{batch_id}-{image_id}", image, path, "history", download_folder=folder,
+                                      username=status.get("username") or _request_username(request))
     response = _archived_image_response(path.name, content, download=True)
     if record:
         response.headers["X-Composition-Record"] = quote(json.dumps(record, ensure_ascii=True), safe="")
@@ -1965,7 +1993,8 @@ def delete_batch_image(batch_id: str, image_id: str, request: Request) -> dict:
         path = _batch_result(batch_dir, image)
         folder = _download_folder(owner, batch_id, status.get("username"))
         with _composition_archive() as archive:
-            record = archive.save(owner, f"{batch_id}-{image_id}", image, path, "trash", download_folder=folder)
+            record = archive.save(owner, f"{batch_id}-{image_id}", image, path, "trash", download_folder=folder,
+                                  username=status.get("username") or _request_username(request))
         status["images"] = [item for item in status["images"] if item["id"] != image_id]
         _write_batch_status(batch_dir, status)
         try:
@@ -1973,6 +2002,20 @@ def delete_batch_image(batch_id: str, image_id: str, request: Request) -> dict:
         except OSError:
             LOGGER.warning("已移入回收站的本地文件暂未清理：%s/%s", batch_id, image_id)
     return {"status": "trashed", "item": record}
+
+
+def _archive_record_owner_username(record: dict) -> str | None:
+    username = record.get("username")
+    if isinstance(username, str) and username.strip():
+        return username.strip().lower()
+    folder = record.get("download_folder")
+    match = NUMBERED_FOLDER.fullmatch(folder) if isinstance(folder, str) else None
+    return match["username"] if match else None
+
+
+def _can_manage_archive_record(record_owner: str, record: dict, my_username: str | None, my_owner: str | None) -> bool:
+    return bool((my_owner and record_owner == my_owner)
+                or (my_username and _archive_record_owner_username(record) == my_username))
 
 
 def _archive_folder_name(record: dict) -> str:
@@ -2010,7 +2053,8 @@ def list_composition_archive(request: Request, response: Response, view: str = "
     # The archive is shared across team accounts, including historical records. Keep
     # the explicit browser scope only for compatibility with older clients.
     shared = scope != "browser"
-    owner = None if shared else _workspace_owner(request, response)
+    my_owner = _workspace_owner(request, response)
+    owner = None if shared else my_owner
     response.headers["Cache-Control"] = "private, no-store"
     with _composition_archive() as archive:
         # Capture before reading. A concurrent change can only cause one extra
@@ -2089,7 +2133,12 @@ def list_composition_archive(request: Request, response: Response, view: str = "
             records = [record for record in records if sort_key(record) < (data["time"], data["id"])]
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise HTTPException(status_code=400, detail="分页位置无效，请刷新列表") from None
-    page = records[:limit]
+    # Permissions belong to this response only, never to a shared catalog or OSS object.
+    my_username = _request_username(request)
+    page = []
+    for item in records[:limit]:
+        source_owner = item.get("archive_key", "").rpartition("~")[0] or my_owner
+        page.append({**item, "can_manage": _can_manage_archive_record(source_owner, item, my_username, my_owner)})
     next_cursor = None
     if len(records) > limit:
         stamp, record_id = sort_key(page[-1])
@@ -2134,24 +2183,34 @@ def get_archived_image(entry_id: str, request: Request, download: bool = False) 
     return _archived_image_response(*image, download=download)
 
 
+def _managed_archive_location(request: Request, reference: str, archive: CompositionArchive) -> tuple[str, str]:
+    owner, entry_id = _archive_location(request, reference, archive)
+    existing = archive.get(owner, entry_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
+    if not _can_manage_archive_record(owner, existing, _request_username(request), _workspace_owner(request)):
+        raise HTTPException(status_code=403, detail="只能管理自己账号的合成记录")
+    return owner, entry_id
+
+
 @app.post("/api/composition-archive/{entry_id}/restore")
 def restore_archived_image(entry_id: str, request: Request) -> dict:
     with _composition_archive() as archive:
-        owner, entry_id = _archive_location(request, entry_id, archive)
+        owner, entry_id = _managed_archive_location(request, entry_id, archive)
         record = archive.restore(owner, entry_id)
         if record is None:
             raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
-    return {"status": "restored", "item": {**record, "archive_key": f"{owner}~{entry_id}"}}
+    return {"status": "restored", "item": {**record, "archive_key": f"{owner}~{entry_id}", "can_manage": True}}
 
 
 @app.delete("/api/composition-archive/{entry_id}")
 def trash_archived_image(entry_id: str, request: Request) -> dict:
     with _composition_archive() as archive:
-        owner, entry_id = _archive_location(request, entry_id, archive)
+        owner, entry_id = _managed_archive_location(request, entry_id, archive)
         record = archive.trash(owner, entry_id)
         if record is None:
             raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
-    return {"status": "trashed", "item": {**record, "archive_key": f"{owner}~{entry_id}"}}
+    return {"status": "trashed", "item": {**record, "archive_key": f"{owner}~{entry_id}", "can_manage": True}}
 
 
 @lru_cache(maxsize=6)

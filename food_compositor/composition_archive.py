@@ -115,7 +115,8 @@ class CompositionArchive:
         except OSError:
             LOGGER.warning('历史图片墙缓存更新暂未写入', exc_info=True)
 
-    def save(self, owner: str, entry_id: str, image: dict, path, section: str, *, download_folder: str | None = None) -> dict:
+    def save(self, owner: str, entry_id: str, image: dict, path, section: str, *,
+             download_folder: str | None = None, username: str | None = None) -> dict:
         key = self._key(owner, entry_id)
         with _locks[hash(key) % len(_locks)]:
             now = datetime.now(timezone.utc)
@@ -123,6 +124,8 @@ class CompositionArchive:
             metadata = archive_image_metadata(image, path)
             if previous and datetime.fromisoformat(previous["expires_at"]) > now:
                 additions = {key: value for key, value in metadata.items() if key not in previous}
+                if username and not previous.get("username"):
+                    additions["username"] = username
                 previous.update(additions)
                 folder_added = bool(download_folder and not previous.get("download_folder"))
                 export_added = section == 'history' and previous.get('exported') is not True
@@ -158,6 +161,8 @@ class CompositionArchive:
             }
             if download_folder:
                 record["download_folder"] = download_folder
+            if username:
+                record["username"] = username
             self._write(key, record)
             return record
 

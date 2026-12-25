@@ -20,8 +20,8 @@ export function blankGroup(creator = ''): Group {
   return { product: '', creator, id: '', date: '', sources: [] }
 }
 
-export function emptySession(): Session {
-  return { type: '', groups: [], draft: blankGroup(), editing: null }
+export function emptySession(creator = ''): Session {
+  return { type: '', groups: [], draft: blankGroup(creator), editing: null }
 }
 
 export function beijingDay(time = Date.now()) {
@@ -174,7 +174,7 @@ export function pending(session: Session) {
   return editing !== null || !!(draft.product || draft.id || draft.sources.length)
 }
 
-export function stage(session: Session, day = beijingDay()): Session {
+export function stage(session: Session, day = beijingDay(), defaultCreator = ''): Session {
   const { type, draft, editing, groups } = session
   const error = fieldError(draft)
   if (error) throw new Error(error)
@@ -183,7 +183,7 @@ export function stage(session: Session, day = beijingDay()): Session {
   const saved = { ...draft, date: editing === null ? day : groups[editing].date }
   const next = groups.slice()
   next[editing ?? next.length] = saved
-  return { ...session, groups: next, draft: blankGroup(saved.creator), editing: null }
+  return { ...session, groups: next, draft: blankGroup(saved.creator || defaultCreator), editing: null }
 }
 
 function validDay(day: string) {
@@ -316,19 +316,20 @@ export function remember(session: Session, username = '') {
 export function restore(username = ''): Session {
   try {
     const raw = sessionStorage.getItem(username ? storageKey + ':' + username : storageKey)
-    if (!raw) return emptySession()
+    if (!raw) return emptySession(username)
     const value: Session = JSON.parse(raw, (key, v) => key === 'file' || key === 'origin' ? undefined : v)
     if (value.type !== namingType || !Array.isArray(value.groups)
       || (value.skippedDuplicates !== undefined && (!Number.isSafeInteger(value.skippedDuplicates) || value.skippedDuplicates < 0))
-      || (value.editing !== null && (!Number.isInteger(value.editing) || !value.groups[value.editing]))) return emptySession()
+      || (value.editing !== null && (!Number.isInteger(value.editing) || !value.groups[value.editing]))) return emptySession(username)
     for (const g of [...value.groups, value.draft]) {
       if (![g.product, g.creator, g.id, g.date].every(v => typeof v === 'string') || !Array.isArray(g.sources)
         || !g.sources.every(s => typeof s.name === 'string' && typeof s.path === 'string'
           && (s.fingerprint === undefined || /^[0-9a-f]{64}$/.test(s.fingerprint))
-          && Number.isSafeInteger(s.size) && s.size > 0 && Number.isFinite(s.modified))) return emptySession()
+          && Number.isSafeInteger(s.size) && s.size > 0 && Number.isFinite(s.modified))) return emptySession(username)
     }
+    if (!value.draft.creator && username) value.draft.creator = username
     return value
-  } catch { return emptySession() }
+  } catch { return emptySession(username) }
 }
 
 // Each selection may fill at most one position. Old drafts lack fingerprints:

@@ -127,6 +127,7 @@ export function CompositionArchive({ account, onClose, onPreview }: {
                   const ref = entry.archive_key || entry.id
                   const url = `${endpoint}/${ref}/image`
                   const name = entry.name
+                  const canManage = entry.can_manage !== false
                   return (
                     <article className="archive-card" key={ref}>
                       <button className="batch-image-button" type="button" onClick={() => onPreview({ url, name })} aria-label={`放大查看 ${name}`}>
@@ -143,11 +144,11 @@ export function CompositionArchive({ account, onClose, onPreview }: {
                         {section === 'history' ? (
                           <div className="archive-card-actions">
                             <a className="toolbar-button archive-download" href={`${url}?download=true`} target="_blank" rel="noopener">下载 JPG</a>
-                            <button className="toolbar-button archive-trash" type="button" onClick={() => void move(entry, 'trash')} disabled={!!busy}>{busy === ref ? '正在移入…' : '移入回收站'}</button>
+                            {canManage && <button className="toolbar-button archive-trash" type="button" onClick={() => void move(entry, 'trash')} disabled={!!busy}>{busy === ref ? '正在移入…' : '移入回收站'}</button>}
                           </div>
-                        ) : (
+                        ) : canManage ? (
                           <button className="toolbar-button archive-restore" type="button" onClick={() => void move(entry, 'history')} disabled={!!busy}>{busy === ref ? '正在恢复…' : '恢复'}</button>
-                        )}
+                        ) : <span className="archive-card-template">仅创建账号可恢复</span>}
                       </div>
                     </article>
                   )

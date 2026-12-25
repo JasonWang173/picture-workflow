@@ -152,6 +152,28 @@ test('a stale source or an unsaved change blocks approval and even opening a des
   assert.equal(result.approval, null)
 })
 
+test('account creator fills only empty drafts and keeps manual overrides scoped to the account', () => {
+  const entries = new Map()
+  globalThis.sessionStorage = { setItem:(k,v) => entries.set(k,v), getItem:k => entries.get(k), removeItem:k => entries.delete(k) }
+  try {
+    assert.equal(emptySession('zs').draft.creator, 'zs')
+    assert.equal(restore('zs').draft.creator, 'zs')
+    const legacy = { ...queue(group()), draft: { ...blankGroup(), product } }
+    assert.ok(remember(legacy, 'zs'))
+    assert.deepEqual(restore('zs').draft, { ...legacy.draft, creator: 'zs' })
+    assert.equal(restore('zs').groups[0].creator, 'lh')
+    const manual = { ...legacy, draft: { ...group(), creator: 'ww' } }
+    assert.ok(remember(manual, 'zs'))
+    assert.equal(restore('zs').draft.creator, 'ww')
+    assert.equal(stage(manual, day, 'zs').draft.creator, 'ww')
+    assert.equal(restore('other').draft.creator, 'other')
+    entries.set(storageKey + ':zs', '{')
+    assert.deepEqual(restore('zs'), emptySession('zs'))
+    assert.ok(remember(emptySession('zs'), 'zs'))
+    assert.equal(entries.size, 0)
+  } finally { delete globalThis.sessionStorage }
+})
+
 test('refresh stores metadata only, rejects changed files and restores original order, never approval', async () => {
   const entries = new Map()
   globalThis.sessionStorage = { setItem:(k,v) => entries.set(k,v), getItem:k => entries.get(k), removeItem:k => entries.delete(k) }
@@ -161,7 +183,7 @@ test('refresh stores metadata only, rejects changed files and restores original 
     q.groups[0].sources[0].origin = { handle: { name: 'first.mov' }, root: { name: 'test' } }
     assert.ok(remember(q, 'alice'))
     assert.equal(restore('alice').groups.length, 1)
-    assert.deepEqual(restore('bob'), emptySession())
+    assert.deepEqual(restore('bob'), emptySession('bob'))
     assert.ok(remember(emptySession(), 'alice'))
     assert.ok(remember(q))
     assert.doesNotMatch(entries.get(storageKey), /"file"|"origin"|original|approval/)

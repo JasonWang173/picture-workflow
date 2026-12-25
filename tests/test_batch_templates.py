@@ -77,7 +77,7 @@ class BatchCompositionTest(unittest.TestCase):
                 SimpleNamespace(key=key) for key in sorted(self.archive_objects) if key.startswith(prefix)
             ],
         )
-        for mock in (patch.object(server, '_oss_bucket', return_value=bucket),
+        for mock in (patch.object(server, '_db_backup_scheduler'), patch.object(server, '_oss_bucket', return_value=bucket),
                      patch.object(server, '_oss_sdk', return_value=sdk)):
             mock.start()
             self.addCleanup(mock.stop)
@@ -222,10 +222,12 @@ class BatchCompositionTest(unittest.TestCase):
             self.assertEqual([img['product_index'] for img in status['images']], [1, 3, 1, 3])
             single = client.get(f"/api/batches/{reserved}/images/{status['images'][0]['id']}/download")
             self.assertEqual(download_filename(single), expected[0])
+            self.assertEqual(json.loads(unquote(single.headers["X-Composition-Record"]))["username"], "zs")
             prepared = client.post(status['download_url']).json()
             folder = '2026-11-23-zs（1）'
             self.assertEqual(prepared['filename'], folder + '.zip')
             self.assertTrue(all(item['download_folder'] == folder for item in prepared['items']))
+            self.assertTrue(all(item['username'] == 'zs' for item in prepared['items']))
             with zipfile.ZipFile(io.BytesIO(client.get(prepared['url']).content)) as zipped:
                 self.assertEqual(zipped.namelist(), [folder + '/' + name for name in expected])
             endpoint = '/api/composition-archive'
@@ -327,7 +329,7 @@ class BatchCompositionTest(unittest.TestCase):
             self.assertEqual((group['folder'], group['day'], group['count']), ('2026-11-23-zs（1）', '2026-11-23', 1))
         trash_query = {'view': 'page', 'section': 'trash', 'folder': '2026-11-23-zs（1）'}
         shared_trashed, = self.client.get(endpoint, params=trash_query).json()['items']
-        self.assertEqual({k: v for k, v in shared_trashed.items() if k != 'archive_key'}, trashed)
+        self.assertEqual({k: v for k, v in shared_trashed.items() if k != 'archive_key'}, {**trashed, 'can_manage': True})
         self.assertTrue(shared_trashed['archive_key'].endswith('~' + trashed['id']))
 
         restored = self.client.post(f"{endpoint}/{trashed['id']}/restore").json()['item']
@@ -406,7 +408,10 @@ class BatchCompositionTest(unittest.TestCase):
                     def shared_state():
                         pages = [device.get(endpoint, params={'view': 'page', 'limit': 100}).json() for device in devices]
                         walls = [device.get('/api/idle-gallery', params={'limit': 60}).json() for device in devices]
-                        self.assertTrue(all(page == pages[0] for page in pages))
+                        for page, username in zip(pages, ('zs', 'wl', 'zs', 'team')):
+                            for item in page['items']:
+                                self.assertIs(item.pop('can_manage'), item['username'] == username)
+                            self.assertEqual(page, pages[0])
                         self.assertTrue(all(wall == walls[0] for wall in walls))
                         return pages[0], walls[0]
 
@@ -439,7 +444,10 @@ class BatchCompositionTest(unittest.TestCase):
                     self.assertEqual(image.status_code, 200)
                     with Image.open(io.BytesIO(image.content)) as downloaded:
                         self.assertEqual(downloaded.size, (16, 8))
-                    self.assertEqual(teammate.delete(f'{endpoint}/{reference}').status_code, 200)
+                    creator = next(item['username'] for item in page['items'] if item['archive_key'] == reference)
+                    self.assertEqual(teammate.delete(f'{endpoint}/{reference}').status_code, 403)
+                    author = first if creator == 'zs' else second
+                    self.assertEqual(author.delete(f'{endpoint}/{reference}').status_code, 200)
                     after_delete, changed_wall = shared_state()
                     self.assertEqual((after_delete['total'], changed_wall['source_total']), (15, 15))
                     self.assertNotEqual(changed_wall['version'], wall['version'])
@@ -447,7 +455,9 @@ class BatchCompositionTest(unittest.TestCase):
                     for device in devices:
                         trash = device.get(endpoint, params={'view': 'page', 'section': 'trash'}).json()
                         self.assertEqual([item['archive_key'] for item in trash['items']], [reference])
-                    self.assertEqual(same_account.post(f'{endpoint}/{reference}/restore').status_code, 200)
+                    self.assertEqual(teammate.post(f'{endpoint}/{reference}/restore').status_code, 403)
+                    restorer = same_account if creator == 'zs' else second
+                    self.assertEqual(restorer.post(f'{endpoint}/{reference}/restore').status_code, 200)
                     self.assertEqual(shared_state()[1]['version'], wall['version'])
                     # Every device selects the same latest historical day when yesterday is empty.
                     wall_now += timedelta(days=1)
@@ -560,7 +570,9 @@ class BatchCompositionTest(unittest.TestCase):
             original = alice.get(ref + '/image')
             self.assertEqual(original.status_code, 200)
             self.assertEqual(bob.get(ref + '/image?download=true').content, original.content)
-            self.assertEqual(bob.delete(ref).status_code, 200)
+            self.assertFalse(page['items'][0]['can_manage'])
+            self.assertEqual(bob.delete(ref).status_code, 403)
+            self.assertEqual(alice.delete(ref).status_code, 200)
             trash = alice.get(archive, params={'view': 'page', 'section': 'trash'}).json()['items']
             self.assertEqual([item['id'] for item in trash], [new['items'][0]['id']])
             self.assertEqual(alice.post(ref + '/restore').status_code, 200)
@@ -585,7 +597,8 @@ class BatchCompositionTest(unittest.TestCase):
             bob.post('/api/auth/logout', json={})
             self.assertEqual(bob.delete(ref).status_code, 401)
             self.assertEqual(alice.delete(ref).status_code, 200)
-            self.assertEqual(teammate.post(ref + '/restore').status_code, 200)
+            self.assertEqual(teammate.post(ref + '/restore').status_code, 403)
+            self.assertEqual(alice.post(ref + '/restore').status_code, 200)
 
     def test_archive_tracks_selected_downloads_and_recovers_deleted_results(self):
         files = [('templates', ('one.png', picture('red'), 'image/png')),
@@ -619,6 +632,7 @@ class BatchCompositionTest(unittest.TestCase):
         deletion = self.client.delete(f"{path}/{second['id']}")
         self.assertEqual(deletion.status_code, 200)
         self.assertEqual(deletion.json()['item']['section'], 'trash')
+        self.assertEqual(deletion.json()['item']['username'], 'zs')
         self.assertEqual(self.client.get(second['url']).status_code, 404)
         self.assertEqual(self.client.get(batch['status_url']).json()['images'], [first])
         entry = next(item for item in self.client.get(endpoint).json()['items'] if item['section'] == 'trash')

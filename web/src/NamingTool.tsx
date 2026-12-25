@@ -246,7 +246,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
 
   function stageGroup() {
     if (errorInFields || !draft.sources.length) return
-    const next = stage(session)
+    const next = stage(session, beijingDay(), account.username)
     change(next)
     setNotice(`已${editing === null ? '暂存' : '更新'}「${draft.product}」的 ${draft.sources.length} 个文件。可继续添加商品或检查全部命名。`)
     focusProduct()
@@ -445,7 +445,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
                 }} />
               <datalist id="nm-products">{[...history].map(([name, id]) => <option key={name} value={name}>{id}</option>)}</datalist>
             </label>
-            <label>创作者<input value={draft.creator} placeholder="例如 lh" autoComplete="off" {...fieldState('creator')}
+            <label>创作者<input value={draft.creator} placeholder={`例如 ${account.username}`} autoComplete="off" {...fieldState('creator')}
               onChange={e => update({ creator: e.target.value })}/></label>
             <label>商品 ID<input value={draft.id} inputMode="numeric" placeholder="输入商品数字 ID" autoComplete="off" {...fieldState('id')}
               onChange={e => update({ id: e.target.value })}/></label>
@@ -485,7 +485,8 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
           <div className="nm-actions">
             {hasInput && <button onClick={() => {
               if (draft.sources.length && !window.confirm('放弃本组未暂存的修改？')) return
-              change({ ...session, editing: null, draft: blankGroup(editing === null ? draft.creator : groups[editing].creator) })
+              const creator = editing === null && draft.creator ? draft.creator : account.username
+              change({ ...session, editing: null, draft: blankGroup(creator) })
             }}>{editing === null ? '清除本组' : '取消编辑'}</button>}
             <button className="nm-stage" disabled={!!errorInFields || !draft.sources.length} onClick={stageGroup}>
               {editing === null ? '确认命名并暂存' : '保存修改'}</button>
@@ -495,7 +496,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
           <div className="nm-section">
             <h3>待导出清单 <span>{groups.length} 组</span></h3>
             <button className="nm-plain" disabled={!!busy} onClick={() => {
-              if (window.confirm('清空本次任务？暂存的命名、文件关联和未保存的输入都会移除，电脑里的文件不会删除。')) change(emptySession())
+              if (window.confirm('清空本次任务？暂存的命名、文件关联和未保存的输入都会移除，电脑里的文件不会删除。')) change(emptySession(account.username))
             }}>清空本次任务</button>
           </div>
           {retry && <section className="nm-failures" aria-label="导出失败明细">
