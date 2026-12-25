@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 import { resolveCanvasDimensions, validateCanvasDimensions } from './studioCanvas'
 import { mergeRecipeOverride, patchRecipeForRetry, withoutCompressionLimit, type StudioEditState, type StudioRecipe } from './studioRecipe'
 
@@ -118,7 +119,7 @@ async function inspectSource(source: QueueSource, signal: AbortSignal) {
   }).catch(async err => {
     // Browsers without HEIF/TIFF decoders can still use the server renderer.
     if (!/\.(heic|heif|avif|tiff?|jpe|jp2|j2k|dds|dib|pcx|ppm|psd|tga)$/i.test(source.name)) throw err
-    const response = await fetch('/api/studio/preflight/header', {
+    const response = await apiFetch('/api/studio/preflight/header', {
       method: 'POST', body: source.file.slice(0, 128 * 1024), signal,
     })
     if (!response.ok) throw err
@@ -141,7 +142,7 @@ async function checkSettings(groups: Map<string, Set<string>>, compression: Stud
   let checkedOutput = false
   async function flush() {
     if (checkedOutput && !Object.keys(packet).length) return
-    const response = await fetch('/api/studio/preflight', {
+    const response = await apiFetch('/api/studio/preflight', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ glyphs: packet, compression }), signal,
     })

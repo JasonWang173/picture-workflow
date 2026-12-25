@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import builtins
 import json
@@ -13,6 +15,7 @@ from unittest.mock import patch
 from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 from PIL import Image, ImageDraw
 
 from food_compositor.core import compose
@@ -51,7 +54,7 @@ class BatchCompositionTest(unittest.TestCase):
         self.worker_patch.start()
         self.root_patch.start()
         self.pool_patch.start()
-        self.client = TestClient(server.app)
+        self.client = authenticated_client(self)
         self.archive_objects = {}
         self.oss_failure = False
         def get_object(key):
@@ -148,17 +151,12 @@ class BatchCompositionTest(unittest.TestCase):
             clock.now.return_value = datetime(2026, 11, 22, 15, 59, tzinfo=timezone.utc)
             before_midnight = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
             first = self.client.get(before_midnight['status_url']).json()['images'][0]
-            self.assertEqual(first['name'], '20261122-001-干锅鸡腿 #2.jpg')
+            self.assertEqual(first['name'], '20261122-zs-横板-（1）.jpg')
 
             clock.now.return_value = datetime(2026, 11, 22, 16, 1, tzinfo=timezone.utc)
             after_midnight = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
         status = self.client.get(after_midnight['status_url']).json()
-        expected = [
-            '20261123-001-干锅鸡腿 #2.jpg',
-            '20261123-002-红烧肉.jpg',
-            '20261123-003-干锅鸡腿 #2.jpg',
-            '20261123-004-红烧肉.jpg',
-        ]
+        expected = [f'20261123-zs-横板-（{i}）.jpg' for i in range(1, 5)]
         self.assertEqual([image['name'] for image in status['images']], expected)
         self.assertEqual(self.client.get(status['images'][0]['url']).status_code, 200)
         image = status['images'][2]
@@ -175,7 +173,7 @@ class BatchCompositionTest(unittest.TestCase):
             self.assertEqual(zipped.namelist(), [f'{folder}/{name}' for name in expected])
         self.assertEqual(self.client.get(before_midnight['status_url']).json()['images'][0]['name'], first['name'])
 
-    def test_single_composition_download_uses_dish_filename(self):
+    def test_single_composition_download_uses_account_filename(self):
         files = {
             'template': ('模板.png', picture('red'), 'image/png'),
             'product': ('香辣鱼:大份.png', picture('blue'), 'image/png'),
@@ -184,7 +182,7 @@ class BatchCompositionTest(unittest.TestCase):
             clock.now.return_value = datetime(2026, 11, 22, 17, 0, tzinfo=timezone.utc)
             result = self.client.post('/api/compose', files=files, data={'mode': 'overlay'})
         self.assertEqual(result.status_code, 200, result.text if not result.is_success else '')
-        self.assertEqual(unquote(result.headers['Content-Disposition'].split("''", 1)[1]), '20261123-001-香辣鱼_大份.jpg')
+        self.assertEqual(unquote(result.headers['Content-Disposition'].split("''", 1)[1]), '20261123-zs-横板-（1）.jpg')
 
     def test_account_names_follow_actual_dimensions_and_survive_account_switch(self):
         client = TestClient(server.app, base_url='https://workbench.test')
@@ -212,6 +210,9 @@ class BatchCompositionTest(unittest.TestCase):
             self.assertEqual(client.post('/api/auth/register', json={'username': 'ZS', 'password': password}).status_code, 201)
             reserved = client.post('/api/batches/reserve').json()['batch_id']
             self.assertEqual(client.post('/api/auth/register', json={'username': 'ww', 'password': password}).status_code, 201)
+            rejected = client.post('/api/compose-batch', files=files, data={'batch_id': reserved})
+            self.assertEqual(rejected.status_code, 404)
+            client.post('/api/auth/login', json={'username': 'zs', 'password': password}).raise_for_status()
             result = client.post('/api/compose-batch', files=files, data={'batch_id': reserved, 'size': '1080x1920'})
             self.assertEqual(result.status_code, 200, result.text)
             status = client.get(result.json()['status_url']).json()
@@ -274,29 +275,29 @@ class BatchCompositionTest(unittest.TestCase):
         with patch.object(server, 'datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 23, 15, 59, tzinfo=timezone.utc)
             prepared = self.client.post(statuses[0]['download_url']).json()
-            self.assertEqual(prepared['filename'], '2026-11-23（1）.zip')
-            self.assertEqual(prepared['items'][0]['download_folder'], '2026-11-23（1）')
+            self.assertEqual(prepared['filename'], '2026-11-23-zs（1）.zip')
+            self.assertEqual(prepared['items'][0]['download_folder'], '2026-11-23-zs（1）')
             zipped_response = self.client.get(prepared['url'])
             self.assertEqual(download_filename(zipped_response), prepared['filename'])
             with zipfile.ZipFile(io.BytesIO(zipped_response.content)) as zip_file:
-                self.assertEqual(zip_file.namelist(), [f"2026-11-23（1）/{statuses[0]['images'][0]['name']}"])
+                self.assertEqual(zip_file.namelist(), [f"2026-11-23-zs（1）/{statuses[0]['images'][0]['name']}"])
 
             image_id = statuses[1]['images'][0]['id']
             second_image = self.client.get(f"/api/batches/{second['batch_id']}/images/{image_id}/download")
             record = json.loads(unquote(second_image.headers['X-Composition-Record']))
-            self.assertEqual(record['download_folder'], '2026-11-23（2）')
-            self.assertEqual(self.client.post(statuses[1]['download_url']).json()['filename'], '2026-11-23（2）.zip')
+            self.assertEqual(record['download_folder'], '2026-11-23-zs（2）')
+            self.assertEqual(self.client.post(statuses[1]['download_url']).json()['filename'], '2026-11-23-zs（2）.zip')
 
             clock.now.return_value = datetime(2026, 11, 23, 16, 1, tzinfo=timezone.utc)
-            self.assertEqual(self.client.post(statuses[0]['download_url']).json()['filename'], '2026-11-23（1）.zip')
-            self.assertEqual(self.client.post(statuses[2]['download_url']).json()['filename'], '2026-11-24（1）.zip')
+            self.assertEqual(self.client.post(statuses[0]['download_url']).json()['filename'], '2026-11-23-zs（1）.zip')
+            self.assertEqual(self.client.post(statuses[2]['download_url']).json()['filename'], '2026-11-24-zs（1）.zip')
         groups = self.client.get('/api/composition-archive', params={'view': 'batch_folders'}).json()['folders']
         self.assertEqual([(g['folder'], g['day'], g['count']) for g in groups], [
-            ('2026-11-24（1）', '2026-11-24', 1),
-            ('2026-11-23（2）', '2026-11-23', 1),
-            ('2026-11-23（1）', '2026-11-23', 1),
+            ('2026-11-24-zs（1）', '2026-11-24', 1),
+            ('2026-11-23-zs（2）', '2026-11-23', 1),
+            ('2026-11-23-zs（1）', '2026-11-23', 1),
         ])
-        page = self.client.get('/api/composition-archive', params={'view': 'page', 'folder': '2026-11-23（2）'}).json()
+        page = self.client.get('/api/composition-archive', params={'view': 'page', 'folder': '2026-11-23-zs（2）'}).json()
         self.assertEqual([image['id'] for image in page['items']], [record['id']])
 
     def test_trash_before_download_uses_the_same_folder_and_image_name_as_the_batch(self):
@@ -314,17 +315,17 @@ class BatchCompositionTest(unittest.TestCase):
             deletion = self.client.delete(f"/api/batches/{batch['batch_id']}/images/{first['id']}")
             self.assertEqual(deletion.status_code, 200, deletion.text)
             trashed = deletion.json()['item']
-            self.assertEqual((trashed['name'], trashed['download_folder']), ('20261123-001-栗子鸡.jpg', '2026-11-23（1）'))
+            self.assertEqual((trashed['name'], trashed['download_folder']), ('20261123-zs-横板-（1）.jpg', '2026-11-23-zs（1）'))
 
             zip_download = self.client.get(status['download_url'])
-        self.assertEqual(download_filename(zip_download), '2026-11-23（1）.zip')
+        self.assertEqual(download_filename(zip_download), '2026-11-23-zs（1）.zip')
         with zipfile.ZipFile(io.BytesIO(zip_download.content)) as zipped:
-            self.assertEqual(zipped.namelist(), [f"2026-11-23（1）/{second['name']}"])
+            self.assertEqual(zipped.namelist(), [f"2026-11-23-zs（1）/{second['name']}"])
         for section in ('history', 'trash'):
             folders = self.client.get(endpoint, params={'view': 'batch_folders', 'section': section}).json()
             group, = folders['folders']
-            self.assertEqual((group['folder'], group['day'], group['count']), ('2026-11-23（1）', '2026-11-23', 1))
-        trash_query = {'view': 'page', 'section': 'trash', 'folder': '2026-11-23（1）'}
+            self.assertEqual((group['folder'], group['day'], group['count']), ('2026-11-23-zs（1）', '2026-11-23', 1))
+        trash_query = {'view': 'page', 'section': 'trash', 'folder': '2026-11-23-zs（1）'}
         shared_trashed, = self.client.get(endpoint, params=trash_query).json()['items']
         self.assertEqual({k: v for k, v in shared_trashed.items() if k != 'archive_key'}, trashed)
         self.assertTrue(shared_trashed['archive_key'].endswith('~' + trashed['id']))
@@ -377,14 +378,14 @@ class BatchCompositionTest(unittest.TestCase):
                                         data={'mode': 'auto', 'template_modes': value})
             self.assertEqual(response.status_code, 400)
 
-    def test_exports_from_separate_devices_share_archive_and_gallery_for_accounts_and_guests(self):
+    def test_exports_from_separate_devices_share_archive_and_gallery_for_team_accounts(self):
         from datetime import timedelta
         from food_compositor.idle_gallery import IdleGallery
 
         devices = [TestClient(server.app, base_url='https://workbench.test') for _ in range(4)]
         for device in devices:
             self.addCleanup(device.close)
-        first, second, same_account, guest = devices
+        first, second, same_account, teammate = devices
         wall_now = datetime.now(timezone.utc) + timedelta(days=1)
         with patch.object(server.account_store, 'path', Path(self.directory.name) / 'shared-accounts.sqlite3'):
             password = 'device sync test password'
@@ -392,7 +393,8 @@ class BatchCompositionTest(unittest.TestCase):
                 response = device.post('/api/auth/register', json={'username': username, 'password': password})
                 self.assertEqual(response.status_code, 201, response.text)
             self.assertEqual(same_account.post('/api/auth/login', json={'username': 'zs', 'password': password}).status_code, 200)
-            self.assertIsNone(guest.get('/api/auth/session').json()['account'])
+            self.assertEqual(teammate.get('/api/idle-gallery').status_code, 401)
+            teammate.post('/api/auth/register', json={'username': 'team', 'password': password}).raise_for_status()
             with server._composition_archive() as archive:
                 gallery = IdleGallery(Path(self.directory.name) / 'wall-sync', lambda: archive.list(None),
                                       lambda ref: archive.read_image(*ref.split('~'), download=True)[1],
@@ -433,11 +435,11 @@ class BatchCompositionTest(unittest.TestCase):
                     representative = gallery.records[wall['items'][0]['id']]
                     reference = representative['reference']
                     image_url = f'{endpoint}/{reference}/image'
-                    image = guest.get(image_url, params={'download': True})
+                    image = teammate.get(image_url, params={'download': True})
                     self.assertEqual(image.status_code, 200)
                     with Image.open(io.BytesIO(image.content)) as downloaded:
                         self.assertEqual(downloaded.size, (16, 8))
-                    self.assertEqual(guest.delete(f'{endpoint}/{reference}').status_code, 200)
+                    self.assertEqual(teammate.delete(f'{endpoint}/{reference}').status_code, 200)
                     after_delete, changed_wall = shared_state()
                     self.assertEqual((after_delete['total'], changed_wall['source_total']), (15, 15))
                     self.assertNotEqual(changed_wall['version'], wall['version'])
@@ -463,7 +465,10 @@ class BatchCompositionTest(unittest.TestCase):
         status = self.client.get(batch['status_url'], params={'summary': 'true'}).json()
         self.assertEqual((status['status'], status['done'], len(status['images'])), ('done', 1000, 1000))
         self.assertEqual([image['product_index'] for image in status['images']], list(range(1, 1001)))
-        self.assertEqual([image['name'] for image in status['images']], sorted(image['name'] for image in status['images']))
+        day = status['images'][0]['name'][:8]
+        self.assertRegex(day, r'^\d{8}$')
+        self.assertEqual([image['name'] for image in status['images']],
+                         [f'{day}-zs-横板-（{index}）.jpg' for index in range(1, 1001)])
         directory = Path(self.directory.name) / batch['batch_id']
         pending = {**server._read_batch_status(directory), 'status': 'processing'}
         server._write_batch_status(directory, pending)
@@ -530,7 +535,15 @@ class BatchCompositionTest(unittest.TestCase):
                 status = client.get(result['status_url']).json()
                 return client.post(status['download_url']).json(), result['status_url']
 
-            legacy, _ = download_batch(self.client)
+            # Seed a pre-upgrade record with an unlabelled download directory.
+            photo = Path(self.directory.name) / 'legacy.jpg'
+            photo.write_bytes(picture('teal'))
+            with server._composition_archive() as storage:
+                record = storage.save('a' * 64, '123456789abc-000000001',
+                                      {'product_name': 'dish', 'template_name': 'poster'}, photo, 'history',
+                                      download_folder='2026-01-02（1）')
+            legacy = {'items': [record], 'filename': record['download_folder'] + '.zip'}
+            teammate = authenticated_client(self, 'team')
             for member, name in [(alice, 'alice'), (bob, 'bob')]:
                 response = member.post('/api/auth/register', json={'username': name, 'password': 'shared archive test fixture'})
                 self.assertEqual(response.status_code, 201, response.text)
@@ -553,8 +566,8 @@ class BatchCompositionTest(unittest.TestCase):
             self.assertEqual(alice.post(ref + '/restore').status_code, 200)
             self.assertEqual(bob.get(ref + '/image?download=true').status_code, 200)
             self.assertEqual(bob.get(active_batch).status_code, 404)
-            self.assertEqual(self.client.get(archive, params={'scope': 'team'}).status_code, 200)
-            self.assertEqual(self.client.get(ref + '/image').content, original.content)
+            self.assertEqual(teammate.get(archive, params={'scope': 'team'}).status_code, 200)
+            self.assertEqual(teammate.get(ref + '/image').content, original.content)
             template = alice.post('/api/templates', files={'template': ('shared.png', picture('red'), 'image/png')}).json()
             self.assertIn(template['id'], [t['id'] for t in bob.get('/api/templates').json()['templates']])
             self.assertEqual(bob.get(template['url']).content, picture('red'))
@@ -570,8 +583,9 @@ class BatchCompositionTest(unittest.TestCase):
                 contents = bob.get(archive, params={'view': 'page', 'folder': row['folder'], 'batch': row['batch']}).json()
                 self.assertEqual([item['id'][:12] for item in contents['items']], [row['batch']])
             bob.post('/api/auth/logout', json={})
-            self.assertEqual(bob.delete(ref).status_code, 200)
-            self.assertEqual(self.client.post(ref + '/restore').status_code, 200)
+            self.assertEqual(bob.delete(ref).status_code, 401)
+            self.assertEqual(alice.delete(ref).status_code, 200)
+            self.assertEqual(teammate.post(ref + '/restore').status_code, 200)
 
     def test_archive_tracks_selected_downloads_and_recovers_deleted_results(self):
         files = [('templates', ('one.png', picture('red'), 'image/png')),
@@ -588,7 +602,7 @@ class BatchCompositionTest(unittest.TestCase):
         self.assertEqual(prepared.status_code, 200)
         download = prepared.json()
         self.assertEqual([item['id'] for item in download['items']], [f"{batch['batch_id']}-{first['id']}"])
-        self.assertEqual(TestClient(server.app).get(download['url']).status_code, 404)
+        self.assertEqual(authenticated_client(self, 'other').get(download['url']).status_code, 404)
         folder = download['filename'].removesuffix('.zip')
         with zipfile.ZipFile(io.BytesIO(self.client.get(download['url']).content)) as zipped:
             self.assertEqual(zipped.namelist(), [f"{folder}/{first['name']}"])
@@ -609,7 +623,7 @@ class BatchCompositionTest(unittest.TestCase):
         self.assertEqual(self.client.get(batch['status_url']).json()['images'], [first])
         entry = next(item for item in self.client.get(endpoint).json()['items'] if item['section'] == 'trash')
         archived_image = f"{endpoint}/{entry['id']}/image"
-        other = TestClient(server.app)
+        other = authenticated_client(self, 'other')
         self.assertEqual(other.get(endpoint).json()['items'], self.client.get(endpoint).json()['items'])
         self.assertEqual(other.get(archived_image).content, preview)
         self.assertEqual(other.get(batch['status_url']).status_code, 404)
@@ -643,13 +657,13 @@ class TemplateLibraryErrorsTest(unittest.TestCase):
                 raise Failure('network error')
         sdk = SimpleNamespace(exceptions=SimpleNamespace(OssError=Failure, NoSuchKey=oss_rest.NoSuchKey), ObjectIteratorV2=lambda bucket, prefix: [SimpleNamespace(key=prefix + '0000000000000001.json')])
         with patch.object(server, '_oss_bucket', return_value=BrokenBucket()), patch.object(server, '_oss_sdk', return_value=sdk):
-            response = TestClient(server.app).get('/api/templates')
+            response = authenticated_client(self, 'other').get('/api/templates')
         self.assertEqual(response.status_code, 503)
         self.assertIn('不完整', response.json()['detail'])
 
     def test_unconfigured_library_returns_useful_error(self):
         with patch.dict('os.environ', {}, clear=True), patch.object(server, '_OSS_BUCKET', None):
-            response = TestClient(server.app).get('/api/templates')
+            response = authenticated_client(self, 'other').get('/api/templates')
         self.assertEqual(response.status_code, 503)
         self.assertIn('OSS_BUCKET', response.json()['detail'])
 
@@ -662,7 +676,7 @@ class TemplateLibraryErrorsTest(unittest.TestCase):
         environment = {key: 'configured' for key in ('OSS_ACCESS_KEY_ID', 'OSS_ACCESS_KEY_SECRET', 'OSS_ENDPOINT', 'OSS_BUCKET')}
         environment['OSS_TRANSPORT'] = 'sdk'
         with patch.dict('os.environ', environment), patch.object(server, '_OSS_BUCKET', None), patch('builtins.__import__', side_effect=blocked_import):
-            response = TestClient(server.app).get('/api/templates')
+            response = authenticated_client(self, 'other').get('/api/templates')
         self.assertEqual(response.status_code, 503)
         self.assertIn('Windows', response.json()['detail'])
 

@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 import { useState } from 'react'
 import type { BatchProgress } from './ProcessingProgress'
 import { taskResponse } from './taskRecovery'
@@ -28,7 +29,7 @@ export function TemplateStop({ batch, index, signal }: {
     setState('sending')
     setError('')
     try {
-      const response = await fetch(`/api/batches/${batch.batchId}/templates/${index}/stop`, {
+      const response = await apiFetch(`/api/batches/${batch.batchId}/templates/${index}/stop`, {
         method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
       })
       const result = await taskResponse<{ requested: boolean; template_index: number }>(response)

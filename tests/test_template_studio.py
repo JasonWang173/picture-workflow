@@ -23,6 +23,7 @@ from urllib.parse import quote, unquote
 import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 from PIL import Image, ImageDraw
 
 import server
@@ -1209,7 +1210,7 @@ class StudioAPITest(unittest.TestCase):
             self.store,
             server._workspace_owner,
             server._write_upload,
-            get_username=lambda _req: "tester",
+            get_username=server._request_username,
             save_to_template_library=server._persist_template_file,
         )
 
@@ -1220,13 +1221,12 @@ class StudioAPITest(unittest.TestCase):
             patch.object(server, "_oss_sdk", return_value=self.sdk),
             patch.object(server.studio_jobs, "root", self.studio_jobs.root),
             patch.object(server.studio_jobs, "store", self.store),
-            patch.object(server.studio_jobs, "get_username", lambda _req: "tester"),
             patch("food_compositor.studio_api.submit_composition", side_effect=submit),
             patch("food_compositor.studio_api.worker_count", return_value=2),
         ]
         for p in self.patches:
             p.start()
-        self.client = TestClient(server.app)
+        self.client = authenticated_client(self, 'tester')
         self.client.__enter__()
 
     def _wait_batch_done(self, batch_id: str, timeout: float = 10.0) -> dict:
@@ -1448,6 +1448,7 @@ class StudioAPITest(unittest.TestCase):
             json={"name": "美团主图标准配方", "description": "带LOGO与底部标签", "business_tag": "meituan", "recipe": recipe},
         )
         self.assertEqual(create_rec.status_code, 201, create_rec.text)
+        self.assertEqual(create_rec.json()["created_by"], "tester")
         rec_id = create_rec.json()["id"]
 
         upd_rec = self.client.put(f"/api/studio/recipes/{rec_id}", json={"name": "美团主图标准配方V2"})
@@ -1903,8 +1904,8 @@ class StudioAPITest(unittest.TestCase):
             self.assertLessEqual(im.width, 512)
             self.assertLessEqual(im.height, 320)
             self.assertEqual(im.getchannel("A").getextrema(), (0, 255))
-        with patch.object(server.studio_jobs, "get_username", lambda _req: "another"):
-            self.assertEqual(self.client.get(url).status_code, 404)
+        other = authenticated_client(self, "another")
+        self.assertEqual(other.get(url).status_code, 404)
         data = self.client.get(item["output_url"]).content
         with zipfile.ZipFile(io.BytesIO(self.client.get(path + "/download?indices=2").content)) as z:
             self.assertEqual(len(z.namelist()), 1)
@@ -1993,9 +1994,9 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual((first["succeeded"], first["failed"]), (1, 2))
         original = self.client.get(path + "/items/1/output").content
         self.assertTrue(original.startswith(b"\xff\xd8"))
-        with patch.object(server.studio_jobs, "get_username", lambda _req: "another"):
-            self.assertEqual(self.client.get(path + "?summary=true").status_code, 404)
-            self.assertEqual(self.client.get(path + "/items/1/output").status_code, 404)
+        other = authenticated_client(self, "another")
+        self.assertEqual(other.get(path + "?summary=true").status_code, 404)
+        self.assertEqual(other.get(path + "/items/1/output").status_code, 404)
         self.assertEqual(self.client.get(path + "?summary=true").json()["items"], [])
         self.assertEqual(self.client.get(path, params={"since": first["revision"]}).json()["items"], [])
         self.assertEqual(self.client.post(path + "/retry", json={"indices": [2, 1]}).status_code, 409)
@@ -2072,7 +2073,7 @@ class StudioAPITest(unittest.TestCase):
 
         # 4. Use a fresh cookie jar without starting a second lifespan on another
         # event loop. Only the main client should shut down the shared runners.
-        with closing(TestClient(server.app)) as other:
+        with closing(authenticated_client(self, 'other')) as other:
             self.assertEqual(other.get(f"/api/studio/batches/{batch_id}").status_code, 404)
             self.assertEqual(other.get(f"/api/studio/batches/{batch_id}/download").status_code, 404)
 
@@ -2702,13 +2703,14 @@ class StudioAPITest(unittest.TestCase):
                 self.store,
                 server._workspace_owner,
                 server._write_upload,
-                get_username=lambda _req: "tester",
+                get_username=server._request_username,
             )
             app.include_router(jobs.router)
             with patch.dict("os.environ", {"MAX_STUDIO_UPLOADS_PER_CLIENT": "2", "MAX_STUDIO_UPLOADS": "2"}):
                 app.add_middleware(RequestLimits, storage=d)
                 with patch("food_compositor.studio_api.submit_composition", side_effect=slow_submit):
-                    with TestClient(app) as client:
+                    app.add_middleware(server.RequireAccount)
+                    with authenticated_client(self, 'tester', app=app) as client:
                         batch_id = client.post(
                             "/api/studio/batches",
                             json={"recipe": default_recipe(), "expected_count": 4, "auto_process": True},

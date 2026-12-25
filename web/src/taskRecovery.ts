@@ -52,25 +52,29 @@ function forget(kind: string, matches: (value: any) => boolean) {
     } catch { /* optional recovery */ }
   }
 }
-export const loadRecentComposition = () => read<RecentComposition>('composition', value => !!value && /^[a-f0-9]{12}$/.test(value.id)
+function taskKey(kind: string, username: string) {
+  return username ? username + ':' + kind : kind
+}
+
+export const loadRecentComposition = (username = '') => read<RecentComposition>(taskKey('composition', username), value => !!value && /^[a-f0-9]{12}$/.test(value.id)
   && ['auto', 'overlay', 'cutout', 'template_replace'].includes(value.mode) && /^\d{1,4}x\d{1,4}$/.test(value.size) && Number.isInteger(value.total) && value.total > 0)
-export const saveRecentComposition = (value: RecentComposition) => save('composition', value)
-export function autoRestoreComposition(): RecentComposition | null {
-  const value = loadRecentComposition()
+export const saveRecentComposition = (value: RecentComposition, username = '') => save(taskKey('composition', username), value)
+export function autoRestoreComposition(username = ''): RecentComposition | null {
+  const value = loadRecentComposition(username)
   if (!value || !value.finished) return value
   // A refresh restores this tab's result. A new visit still opens the daily
   // photo wall, with an explicit button for recovering the last finished batch.
   try {
-    const sameTab = JSON.parse(globalThis.sessionStorage.getItem(prefix + 'composition') || 'null')
+    const sameTab = JSON.parse(globalThis.sessionStorage.getItem(prefix + taskKey('composition', username)) || 'null')
     return sameTab?.value?.id === value.id ? value : null
   } catch { return null }
 }
-export const forgetRecentComposition = (id: string) => forget('composition', value => value?.id === id)
-export const loadRecentExport = () => read<RecentExport>('export', value => !!value && /^[a-f0-9]{12}$/.test(value.batch)
+export const forgetRecentComposition = (id: string, username = '') => forget(taskKey('composition', username), value => value?.id === id)
+export const loadRecentExport = (username = '') => read<RecentExport>(taskKey('export', username), value => !!value && /^[a-f0-9]{12}$/.test(value.batch)
   && /^[a-f0-9]{32}$/.test(value.ticket) && [value.attempt, value.retryOf].every(id => id === undefined || /^[a-f0-9]{32}$/.test(id))
   && (value.ids === undefined || (Array.isArray(value.ids) && value.ids.length <= 10000 && value.ids.every(id => /^[0-9]{9}$/.test(id)))))
-export const saveRecentExport = (value: RecentExport) => save('export', value)
-export const forgetRecentExport = (ticket: string) => forget('export', value => value?.ticket === ticket)
+export const saveRecentExport = (value: RecentExport, username = '') => save(taskKey('export', username), value)
+export const forgetRecentExport = (ticket: string, username = '') => forget(taskKey('export', username), value => value?.ticket === ticket)
 
 export class TaskRequestError extends Error {
   constructor(public status: number, message: string) { super(message) }

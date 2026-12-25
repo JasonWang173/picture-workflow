@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import json
 import tempfile
@@ -11,7 +13,7 @@ from threading import Event
 from unittest.mock import patch
 
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 from PIL import Image
 
 import server
@@ -39,8 +41,8 @@ class RecoveryExportTest(unittest.TestCase):
         for p in self.patches:
             p.start()
         server.app.middleware_stack = None
-        self.client = TestClient(server.app)
-        self.other = TestClient(server.app)
+        self.client = authenticated_client(self)
+        self.other = authenticated_client(self, 'other')
         self.batch = self.client.post('/api/batches/reserve').json()['batch_id']
         self.directory = self.root / self.batch
         self.base = f'/api/batches/{self.batch}'
@@ -135,7 +137,7 @@ class RecoveryExportTest(unittest.TestCase):
         self.assertEqual([r['id'][-9:] for r in ready['items']], ['000000001', '000000003'])
         self.assertEqual(len(self.saved), 2)
 
-    def test_exports_remain_private_to_original_browser_and_validate_origin(self):
+    def test_exports_remain_private_to_original_account_and_validate_origin(self):
         self.finished()
         started = self.start_export()
         self.assertEqual(started.status_code, 202, started.text)

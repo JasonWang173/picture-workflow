@@ -38,11 +38,15 @@ def current_account(store: AccountStore, request: Request):
     return store.session(request.cookies.get(cookie, "")) if cookie else None
 
 
-def _session_response(cookie: str, account, remembered, *, session_token: str = "", status: int = 200):
-    response = JSONResponse({"account": account, "remembered": remembered}, headers=_PRIVATE_HEADERS, status_code=status)
+def _session_response(cookie: str, account, remembered, *, session_token: str = "", status: int = 200,
+                      max_age: int | None = None, expires_at: int | None = None):
+    payload = {"account": account, "remembered": remembered}
+    if expires_at is not None:
+        payload["session_expires_at"] = expires_at
+    response = JSONResponse(payload, headers=_PRIVATE_HEADERS, status_code=status)
     options = dict(httponly=True, secure=cookie == _HTTPS_COOKIE, samesite="strict", path="/")
     if session_token:
-        response.set_cookie(cookie, session_token, **options)
+        response.set_cookie(cookie, session_token, max_age=max_age, **options)
     else:
         response.delete_cookie(cookie, **options)
         if remembered is None:
@@ -121,11 +125,36 @@ def create_account_router(store: AccountStore) -> APIRouter:
         finally:
             hash_slots.release()
 
+    def resumed_session(cookie: str, device: str, previous: str, username: str | None = None):
+        result = store.resume(device, username, previous)
+        if not result:
+            return None
+        account, token = result
+        details = store.session_details(token)
+        if not details:
+            return None
+        remaining = details["expires_at"] - int(time.time())
+        if remaining <= 0:
+            return None
+        return _session_response(cookie, account, account, session_token=token, max_age=remaining,
+                                 expires_at=details["expires_at"])
+
     @router.get("/session")
     def session(request: Request):
         cookie = _cookie_name(request)
-        remembered = store.remembered_account(request.cookies.get(cookie + "_device", "")) if cookie else None
-        return JSONResponse({"account": current_account(store, request), "remembered": remembered}, headers=_PRIVATE_HEADERS)
+        if cookie:
+            token = request.cookies.get(cookie, "")
+            details = store.session_details(token)
+            if details:
+                account = {"username": details["username"], "display_name": details["display_name"]}
+                return JSONResponse({"account": account, "remembered": account if details["remembered"] else None,
+                                     "session_expires_at": details["expires_at"]}, headers=_PRIVATE_HEADERS)
+            device = request.cookies.get(cookie + "_device", "")
+            if device:
+                restored = resumed_session(cookie, device, token)
+                if restored:
+                    return restored
+        return JSONResponse({"account": None, "remembered": None}, headers=_PRIVATE_HEADERS)
 
     async def authenticate(request: Request, *, register: bool):
         cookie = _require_auth_post(request)
@@ -156,7 +185,11 @@ def create_account_router(store: AccountStore) -> APIRouter:
         if result is None:
             raise HTTPException(status_code=401, detail="账号或密码错误")
         account, token = result
+        details = await run_in_threadpool(store.session_details, token)
+        if not details:
+            raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
         response = _session_response(cookie, account, account if remember else None, session_token=token,
+                                     max_age=REMEMBER_SECONDS if remember else None, expires_at=details["expires_at"],
                                      status=201 if register else 200)
         options = dict(httponly=True, secure=cookie == _HTTPS_COOKIE, samesite="strict", path="/")
         if remember:
@@ -212,10 +245,9 @@ def create_account_router(store: AccountStore) -> APIRouter:
     def resume(request: Request, username: str):
         cookie = _require_auth_post(request)
         device = request.cookies.get(cookie + "_device", "")
-        result = store.resume(device, username, request.cookies.get(cookie, ""))
-        if not result:
+        response = resumed_session(cookie, device, request.cookies.get(cookie, ""), username)
+        if not response:
             raise HTTPException(status_code=401, detail="此账号的快捷登录已失效，请使用密码登录", headers=_PRIVATE_HEADERS)
-        account, token = result
-        return _session_response(cookie, account, account, session_token=token)
+        return response
 
     return router

@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 import { fingerprint, sameBytes } from './namingFiles'
 import type { StudioBatchItemStatus, StudioBatchStatus } from './studioRequest'
 import { importIssue, supportedStudioExtensions, type StudioLimits } from './studioPreflight'
@@ -202,7 +203,7 @@ export async function fetchStudioOutput(batchId: string, item: StudioBatchItemSt
   if (item.status !== 'done' || overTarget(item)) throw new Error('成品未完成或体积超限，请重新处理')
   const path = `/api/studio/batches/${encodeURIComponent(batchId)}/items/${item.index}/output`
   if (item.output_url !== path) throw new Error('成品地址与任务不一致')
-  const response = await fetch(path, { signal, cache: 'no-store' })
+  const response = await apiFetch(path, { signal, cache: 'no-store' })
   if (!response.ok) throw new Error(`拉取成品失败（HTTP ${response.status}）`)
   const blob = await response.blob()
   if (!blob.size || blob.size !== item.output_bytes || !item.format || await imageFormat(blob) !== item.format) {

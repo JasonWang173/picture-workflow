@@ -1,3 +1,4 @@
+import { apiFetch, type Account } from './authEvents'
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import {
   ConversionRequestError, ConversionTask, conversionResponse, forgetRecentConversion, loadRecentConversion, saveRecentConversion,
@@ -48,7 +49,7 @@ export function FrameChoice({ job, source, value, onChange }: { job: string; sou
   </article>
 }
 
-export function PhotoConverter({ onClose }: { onClose: () => void }) {
+export function PhotoConverter({ account, onClose }: { account: Account; onClose: () => void }) {
   const [files, setFiles] = useState<File[]>([])
   const [format, setFormat] = useState<'jpeg' | 'png'>('jpeg')
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null)
@@ -66,7 +67,7 @@ export function PhotoConverter({ onClose }: { onClose: () => void }) {
   const [packing, setPacking] = useState(false)
   const [page, setPage] = useState(0)
   const [dragging, setDragging] = useState(false)
-  const [recent, setRecent] = useState(loadRecentConversion)
+  const [recent, setRecent] = useState(() => loadRecentConversion(account.username))
   const taskRef = useRef<ConversionTask | null>(null)
   const resultJobRef = useRef<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -76,7 +77,7 @@ export function PhotoConverter({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     alive.current = true
-    void fetch('/api/converter/capabilities', { signal: AbortSignal.timeout(15_000) }).then(conversionResponse)
+    void apiFetch('/api/converter/capabilities', { signal: AbortSignal.timeout(15_000) }).then(conversionResponse)
       .then((value: Capabilities) => { if (alive.current) setCapabilities(value) })
       .catch(() => { if (alive.current) setError('转换器配置读取失败，请关闭后重试') })
     return () => { alive.current = false }
@@ -120,7 +121,7 @@ export function PhotoConverter({ onClose }: { onClose: () => void }) {
     let failures = 0
     while (alive.current) {
       let next: State
-      try { next = await conversionResponse(await fetch(`/api/converter/${id}`, { signal: AbortSignal.timeout(15_000) })) as State; failures = 0 }
+      try { next = await conversionResponse(await apiFetch(`/api/converter/${id}`, { signal: AbortSignal.timeout(15_000) })) as State; failures = 0 }
       catch (cause) {
         if ((cause instanceof ConversionRequestError && cause.status === 404) || ++failures > 6) throw cause
         await new Promise((resolve) => setTimeout(resolve, 1000))
@@ -143,13 +144,13 @@ export function PhotoConverter({ onClose }: { onClose: () => void }) {
   const convert = async (id: string, selection: Record<string, number>) => {
     setPhase('queued'); setBusy(true); setError(''); setNotice('')
     setState((previous) => ({ status: 'queued', done: 0, total: previous?.total || files.length }))
-    await conversionResponse(await fetch('/api/converter/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    await conversionResponse(await apiFetch('/api/converter/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, frames: selection }), signal: AbortSignal.timeout(15_000) }))
     const next = await poll(id)
     finished(id, next)
   }
   const remember = (value: RecentConversion) => {
-    saveRecentConversion(value)
+    saveRecentConversion(value, account.username)
     setRecent(value)
   }
   const follow = async (id: string, savedFrames: Record<string, number> = {}) => {
@@ -157,7 +158,7 @@ export function PhotoConverter({ onClose }: { onClose: () => void }) {
     if (next.output_format) setFormat(next.output_format)
     if (next.status === 'reserved') {
       taskRef.current = null
-      forgetRecentConversion(id)
+      forgetRecentConversion(id, account.username)
       setRecent(null)
       setPhase('idle')
       throw new Error('上次上传未完成，请重新选择图片。')
@@ -181,14 +182,14 @@ export function PhotoConverter({ onClose }: { onClose: () => void }) {
   }
   const restore = async () => {
     if (!recent || busy) return
-    const saved = loadRecentConversion() || recent
+    const saved = loadRecentConversion(account.username) || recent
     taskRef.current = new ConversionTask(saved.id)
     setPhase('restoring'); setBusy(true); setState(null); setError(''); setNotice('')
     try { await follow(saved.id, saved.frames) }
     catch (cause) {
       if (!alive.current) return
       if (cause instanceof ConversionRequestError && cause.status === 404) {
-        forgetRecentConversion(saved.id)
+        forgetRecentConversion(saved.id, account.username)
         setRecent(null)
         taskRef.current = null
         setPhase('idle')
@@ -237,7 +238,7 @@ export function PhotoConverter({ onClose }: { onClose: () => void }) {
     if (!resultJobRef.current || packing) return
     setPacking(true); setError('')
     try {
-      const result = await conversionResponse(await fetch(`/api/converter/${resultJobRef.current}/download`, { method: 'POST' }))
+      const result = await conversionResponse(await apiFetch(`/api/converter/${resultJobRef.current}/download`, { method: 'POST' }))
       const link = document.createElement('a'); link.href = result.url; link.download = 'converted-images.zip'; link.click()
     } catch (cause) { setError(cause instanceof Error ? cause.message : '打包失败，请重试') }
     finally { setPacking(false) }

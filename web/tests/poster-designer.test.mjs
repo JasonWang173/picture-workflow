@@ -208,7 +208,8 @@ async function exercisePoster({ createElement, createRoot, flushSync, App, $, al
   window.fetch = async (url, options = {}) => {
     const path = new URL(url, location.href).pathname
     if (path.startsWith('/api/templates') && options.method && options.method !== 'GET') writes++
-    if (!path.startsWith('/api/studio/')) return Response.json({ templates: [], items: [], records: [], account: null })
+    if (path === '/api/auth/session') return Response.json({ account: { username: 'zs', display_name: 'zs' } })
+    if (!path.startsWith('/api/studio/')) return Response.json({ templates: [], items: [], records: [] })
     if (path.endsWith('/limits')) return Response.json({ formats: ['PNG'], max_files: 10, max_logo_bytes: 1e6,
       max_file_bytes: 1e6, max_batch_bytes: 1e7, max_pixels: 3e7 })
     if (path.endsWith('/logos') && options.method === 'POST') {
@@ -257,6 +258,7 @@ async function exercisePoster({ createElement, createRoot, flushSync, App, $, al
   }
 
   flushSync(() => root.render(createElement(App)))
+  await until(() => $('.workflow-option'))
   click(all('.workflow-option').find(b => b.textContent.includes('模板替换')))
   await enter()
   check(!$('.poster-designer') && button('图片批处理').ariaPressed === 'true', 'default mode')

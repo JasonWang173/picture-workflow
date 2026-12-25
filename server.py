@@ -7,7 +7,6 @@ for _thread_setting in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THRE
 import re
 import asyncio
 import hashlib
-import secrets
 import shutil
 import tempfile
 import uuid
@@ -32,7 +31,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
+from starlette.routing import get_route_path
 
 from food_compositor import compose
 from food_compositor.account_api import check_origin, create_account_router, current_account
@@ -78,7 +79,6 @@ if _local_oss_settings.is_file():
 # concurrent uploads never fight over a shared mutable index.
 OSS_PREFIX = os.environ.get("OSS_TEMPLATE_PREFIX", "picture-workflow/templates/")
 ARCHIVE_PREFIX = os.environ.get("OSS_COMPOSITION_PREFIX", "picture-workflow/compositions/").strip("/") + "/"
-WORKSPACE_COOKIE = "composition_workspace"
 account_store = AccountStore(accounts_path())
 BEIJING_TIME = timezone(timedelta(hours=8))
 _batch_locks = [Lock() for _ in range(64)]
@@ -132,6 +132,39 @@ async def lifespan(app):
         await run_in_threadpool(shutdown_executor)
 
 
+class RequireAccount:
+    """Authenticate before parsing uploads without buffering request or response streams."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = get_route_path(scope)
+            if path.startswith("/api/") and not path.startswith("/api/auth/") and path not in {"/api/health", "/api/ready"}:
+                request = Request(scope)
+                account = await run_in_threadpool(current_account, account_store, request)
+                if account is None:
+                    response = JSONResponse({"detail": "请先登录账号"}, status_code=401,
+                                            headers={"Cache-Control": "no-store"})
+                    await response(scope, receive, send)
+                    return
+                request.state.account = account
+
+                async def private_send(message):
+                    if message["type"] == "http.response.start":
+                        # A proxy must never serve team assets without checking a session.
+                        headers = MutableHeaders(scope=message)
+                        headers.setdefault("Cache-Control", "private, no-store")
+                        if "max-age" in headers["Cache-Control"]:
+                            headers["Cache-Control"] = headers["Cache-Control"].replace("public", "private")
+                            headers.add_vary_header("Cookie")
+                    await send(message)
+
+                return await self.app(scope, receive, private_send)
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="商品海报合成工作台", version="0.1.0", lifespan=lifespan)
 app.add_middleware(RequestLimits, storage=BATCH_ROOT)
 app.add_middleware(
@@ -141,6 +174,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(RequireAccount)
 
 
 def _safe_upload_suffix(filename: str | None, default: str) -> str:
@@ -168,7 +202,7 @@ def _uploaded_dish_name(filename: str | None) -> str:
 
 
 def _request_username(request: Request) -> str | None:
-    account = current_account(account_store, request)
+    account = getattr(request.state, "account", None) or current_account(account_store, request)
     return account["username"] if account else None
 
 
@@ -250,14 +284,8 @@ def _oss_bucket():
 
 
 def _workspace_owner(request: Request, response: Response | None = None) -> str | None:
-    token = request.cookies.get(WORKSPACE_COOKIE, "")
-    if not OWNER_ID.fullmatch(token):
-        if response is None:
-            return None
-        token = secrets.token_hex(32)
-        response.set_cookie(WORKSPACE_COOKIE, token, max_age=365 * 24 * 3600,
-                            httponly=True, secure=request.url.scheme == "https", samesite="strict")
-    return hashlib.sha256(token.encode("ascii")).hexdigest()
+    username = _request_username(request)
+    return hashlib.sha256(f"account:{username}".encode("ascii")).hexdigest() if username else None
 
 
 @contextmanager
@@ -369,8 +397,7 @@ def idle_gallery_catalog(offset: int = 0, limit: int = 36, orientation: str | No
         raise HTTPException(400, '图片页码不正确')
     if orientation not in {None, 'landscape', 'portrait'}:
         raise HTTPException(400, '图片版式不正确')
-    # This deliberate public projection exposes only the chosen history day;
-    # archive/account APIs and their authentication rules remain unchanged.
+    # The team wall exposes only the chosen history day.
     return JSONResponse(idle_gallery.catalog(offset, limit, orientation), headers={'Cache-Control': 'no-store'})
 
 
@@ -1676,7 +1703,7 @@ def _batch_directory(batch_id: str) -> Path:
 
 def _owned_batch_status(batch_dir: Path, request: Request, *, summary: bool = False) -> dict:
     status = _read_batch_status(batch_dir, summary=summary)
-    if status is None or (status.get("owner") and status["owner"] != _workspace_owner(request)):
+    if status is None or not status.get("owner") or status["owner"] != _workspace_owner(request):
         raise HTTPException(status_code=404, detail="批次不存在")
     if status.get("status") in {"queued", "processing", "uploading"} and (batch_dir / "cancel.requested").exists():
         status["status"] = "cancelling"
@@ -1980,7 +2007,7 @@ def list_composition_archive(request: Request, response: Response, view: str = "
         raise HTTPException(status_code=400, detail="空间范围无效")
     if order is not None and (order != "recent" or view != "page" or section != "history"):
         raise HTTPException(status_code=400, detail="记录排序方式无效")
-    # The archive is one shared workspace across guest/account devices. Keep
+    # The archive is shared across team accounts, including historical records. Keep
     # the explicit browser scope only for compatibility with older clients.
     shared = scope != "browser"
     owner = None if shared else _workspace_owner(request, response)
@@ -2146,7 +2173,7 @@ def get_batch_image(batch_id: str, filename: str, request: Request) -> Response:
         except FileNotFoundError:
             raise HTTPException(404, "批次不存在") from None
         owner, names = _image_index(batch_dir, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-        if owner and owner != _workspace_owner(request):
+        if not owner or owner != _workspace_owner(request):
             raise HTTPException(404, "批次不存在")
         if filename not in names:
             raise HTTPException(status_code=404, detail="图片不存在")
@@ -2171,6 +2198,7 @@ def _studio_oss_provider():
 
 
 conversion_jobs = ConversionJobs(os.environ.get('CONVERSION_JOB_ROOT', ROOT / 'runtime' / 'conversions'), _workspace_owner, _write_upload,
+                                 get_username=_request_username,
                                  max_files=MAX_BATCH_PRODUCTS, max_file_mb=MAX_UPLOAD_MB, max_batch_bytes=MAX_BATCH_UPLOAD_BYTES)
 studio_store = StudioStore(default_studio_db_path(), logo_dir=default_studio_logo_dir(), oss_provider=_studio_oss_provider)
 studio_jobs = StudioJobs(
@@ -2200,9 +2228,7 @@ def serve_frontend(request: Request, path: str = ""):
         requested = (WEB_DIST / path).resolve()
         if requested.is_file() and WEB_DIST.resolve() in requested.parents:
             return FileResponse(requested)
-        response = FileResponse(index, headers={"Cache-Control": "private, no-cache"})
-        _workspace_owner(request, response)
-        return response
+        return FileResponse(index, headers={"Cache-Control": "private, no-cache"})
     return JSONResponse(
         {"message": "前端尚未构建，请运行 npm install && npm run build，或使用 npm run dev。"},
         status_code=404,

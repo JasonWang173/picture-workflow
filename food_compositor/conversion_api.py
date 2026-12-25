@@ -48,10 +48,11 @@ def _convert(source, destination, options, frame, marker):
 
 
 class ConversionJobs:
-    def __init__(self, root, get_owner, save_upload, *, max_files=1000, max_file_mb=200, max_batch_bytes=8192*1024**2):
+    def __init__(self, root, get_owner, save_upload, *, get_username=None, max_files=1000, max_file_mb=200, max_batch_bytes=8192*1024**2):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.get_owner, self.save_upload = get_owner, save_upload
+        self.get_username = get_username
         self.max_files, self.max_file_mb, self.max_batch_bytes = max_files, max_file_mb, max_batch_bytes
         self.locks = [Lock() for _ in range(64)]
         self.thumbnail_locks = [Lock() for _ in range(64)]
@@ -269,6 +270,7 @@ class ConversionJobs:
             (self.root/job).mkdir()
             response = JSONResponse({'id': job, 'status_url': f'/api/converter/{job}'})
             self.write(job, {'owner': self.get_owner(request, response), 'status': 'reserved', 'total': 0, 'done': 0,
+                             'username': self.get_username(request) if self.get_username else None,
                              'images': [], 'inputs': [], 'skipped': [], 'created_at': datetime.now(timezone.utc).isoformat()})
             return response
 

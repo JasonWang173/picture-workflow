@@ -301,20 +301,21 @@ export function checkSummary(report: Inspection) {
   ]
 }
 
-export function remember(session: Session) {
+export function remember(session: Session, username = '') {
+  const key = username ? storageKey + ':' + username : storageKey
   try {
-    if (!session.type) sessionStorage.removeItem(storageKey)
-    else sessionStorage.setItem(storageKey, JSON.stringify(session, (key, value) => key === 'file' || key === 'origin' ? undefined : value))
+    if (!session.type) sessionStorage.removeItem(key)
+    else sessionStorage.setItem(key, JSON.stringify(session, (key, value) => key === 'file' || key === 'origin' ? undefined : value))
     return true
   } catch {
-    try { sessionStorage.removeItem(storageKey) } catch { /* storage disabled */ }
+    try { sessionStorage.removeItem(key) } catch { /* storage disabled */ }
     return false
   }
 }
 
-export function restore(): Session {
+export function restore(username = ''): Session {
   try {
-    const raw = sessionStorage.getItem(storageKey)
+    const raw = sessionStorage.getItem(username ? storageKey + ':' + username : storageKey)
     if (!raw) return emptySession()
     const value: Session = JSON.parse(raw, (key, v) => key === 'file' || key === 'origin' ? undefined : v)
     if (value.type !== namingType || !Array.isArray(value.groups)

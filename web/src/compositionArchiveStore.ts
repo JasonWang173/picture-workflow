@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 import { useSyncExternalStore } from 'react'
 import { invalidateArchiveQueries } from './archiveQueries'
 
@@ -80,7 +81,7 @@ export function readCompositionArchive(force = false) {
 
   updatesDuringRead.clear()
   publish({ loading: true, error: '' })
-  pending = fetch(archiveEndpoint)
+  pending = apiFetch(archiveEndpoint)
     .then(async (response) => {
       await checkArchiveResponse(response, '空间站读取失败，请重试')
       const { items } = await response.json() as { items: ArchiveEntry[] }

@@ -108,7 +108,7 @@ test('frame picker shows the selected frame index and one-based controls',()=>{
 })
 
 test('converter has its own output controls and explains format limitations',()=>{
-  const html=renderToStaticMarkup(createElement(PhotoConverter,{onClose:()=>{}}))
+  const html=renderToStaticMarkup(createElement(PhotoConverter,{account:{username:'zs'},onClose:()=>{}}))
   assert.ok(html.includes('JPG / JPEG')&&html.includes('PNG'))
   assert.ok(html.includes('不缩放、不裁剪、不主动旋转'))
   assert.ok(html.includes('动图、多页图片可选择帧/页'))
@@ -141,7 +141,9 @@ test('recent conversion remembers the scoped task and selected frame after reope
     const recent = loadRecentConversion()
     assert.deepEqual(recent, { id, frames: { 1: 2 } })
     assert.equal(new ConversionTask(recent.id).id, id)
-    const html = renderToStaticMarkup(createElement(PhotoConverter, { onClose() {} }))
+    saveRecentConversion(recent, 'zs')
+    assert.equal(loadRecentConversion('other'), null)
+    const html = renderToStaticMarkup(createElement(PhotoConverter, { account: { username: 'zs' }, onClose() {} }))
     assert.ok(html.includes('恢复最近一次转换'))
     forgetRecentConversion('0000000000000000')
     assert.equal(loadRecentConversion()?.id, id)

@@ -12,7 +12,7 @@ const result = await build({
   write: false,
   platform: 'node',
   external: ['react', 'react/jsx-runtime', 'react-dom'],
-  output: { format: 'esm' },
+  output: { format: 'esm', codeSplitting: false },
 })
 let source = result.output.find((item) => item.type === 'chunk').code
 source = source

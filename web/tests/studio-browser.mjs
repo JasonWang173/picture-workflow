@@ -66,7 +66,8 @@ export async function runStudioBrowser(t, exercise, widths, withApp = false) {
         return `import { createElement } from 'react'
           import { createRoot } from 'react-dom/client'
           import { flushSync } from 'react-dom'
-          import TemplateStudio from './TemplateStudio'
+          import Studio from './TemplateStudio'
+          const TemplateStudio = props => createElement(Studio, { account: { username: 'zs', display_name: 'zs' }, ...props })
           ${withApp ? "import App from './App'; import { StudioExport } from './StudioExport'" : ''}
           function finish(status) { parent.postMessage({ width: innerWidth, status }, '*') }
           (${exercise})({ createElement, createRoot, flushSync, TemplateStudio, ${withApp ? "App, StudioExport," : ""} ...(${browserControls})(flushSync) })
@@ -76,7 +77,7 @@ export async function runStudioBrowser(t, exercise, widths, withApp = false) {
   })
   const editorCode = result.output[0].code
   const cssFiles = Object.fromEntries(
-    ['styles', 'idleHistoryWall', 'naming', 'templateStudio', 'posterDesigner'].map(name => [
+    ['styles', 'loginScreen', 'idleHistoryWall', 'naming', 'templateStudio', 'posterDesigner'].map(name => [
       `/css/${name}.css`,
       readFileSync(fileURLToPath(new URL(`../src/${name}.css`, import.meta.url)), 'utf8'),
     ]),

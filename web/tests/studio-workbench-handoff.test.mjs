@@ -343,7 +343,8 @@ async function exerciseHandoff({ createElement, createRoot, flushSync, App, $, a
   window.fetch = async (url, options = {}) => {
     const path = new URL(url, location.href).pathname
     if (path.startsWith('/api/templates') && options.method && options.method !== 'GET') posts++
-    if (!path.startsWith('/api/studio/')) return Response.json({ templates: [], items: [], records: [], account: null })
+    if (path === '/api/auth/session') return Response.json({ account: { username: 'zs', display_name: 'zs' } })
+    if (!path.startsWith('/api/studio/')) return Response.json({ templates: [], items: [], records: [] })
     if (path.endsWith('/limits')) return Response.json({ formats: ['PNG'], max_files: 10,
       max_file_bytes: 1e6, max_batch_bytes: 1e7, max_pixels: 3e7 })
     if (path.endsWith('/preflight')) {
@@ -390,6 +391,7 @@ async function exerciseHandoff({ createElement, createRoot, flushSync, App, $, a
 
   const root = createRoot($('#root'))
   flushSync(() => root.render(createElement(App)))
+  await until(() => $('.workflow-option'))
   check(!$('.studio-shell'), 'lazy mount')
   click(all('.workflow-option').find(el => el.textContent.includes('模板替换')))
   const reopen = async () => { click($('.studio-entry')); await until(() => $('.studio-shell:not([hidden])')) }

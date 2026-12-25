@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 export type GalleryOrientation = 'landscape' | 'portrait'
 export type GalleryImage = { id: string; name: string; url: string; thumb_url: string; expires_at: number; width?: number | null; height?: number | null; orientation?: GalleryOrientation | null }
 export type GalleryPage = { day: string | null; today: string; version: string; sync_version?: string; total: number; source_total?: number; template_total?: number; next_offset: number | null; refresh_at: string; items: GalleryImage[]; orientations?: { landscape: number; portrait: number; unknown: number } }
@@ -56,7 +57,7 @@ async function requestContent<T>(url: string, signal: AbortSignal, read: (respon
   signal.addEventListener('abort', stop, { once: true })
   const timer = setTimeout(stop, timeout)
   try {
-    const response = await fetch(url, { signal: controller.signal })
+    const response = await apiFetch(url, { signal: controller.signal })
     if (!response.ok) throw new Error('Gallery warming')
     return await read(response)
   } finally { clearTimeout(timer); signal.removeEventListener('abort', stop) }

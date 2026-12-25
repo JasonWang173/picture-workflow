@@ -159,6 +159,10 @@ test('refresh stores metadata only, rejects changed files and restores original 
     const files = [file('first.mov'), file('second.MP4', 'distinct')]
     const q = queue(group(product, productId, files))
     q.groups[0].sources[0].origin = { handle: { name: 'first.mov' }, root: { name: 'test' } }
+    assert.ok(remember(q, 'alice'))
+    assert.equal(restore('alice').groups.length, 1)
+    assert.deepEqual(restore('bob'), emptySession())
+    assert.ok(remember(emptySession(), 'alice'))
     assert.ok(remember(q))
     assert.doesNotMatch(entries.get(storageKey), /"file"|"origin"|original|approval/)
     const restored = restore()

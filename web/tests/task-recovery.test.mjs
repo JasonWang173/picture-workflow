@@ -20,6 +20,19 @@ const memory = () => { const items = new Map(); return { getItem: k => items.get
 globalThis.sessionStorage = memory()
 globalThis.localStorage = memory()
 
+test('different accounts on one browser never resume each other’s tasks or download tickets', () => {
+  const task = { id: '123456abcdef', mode: 'overlay', size: '1080x1920', total: 9, finished: true }
+  const job = { batch: task.id, ticket: 'b'.repeat(32) }
+  recovery.saveRecentComposition(task, 'alice')
+  recovery.saveRecentExport(job, 'alice')
+  assert.equal(recovery.autoRestoreComposition('bob'), null)
+  assert.equal(recovery.loadRecentExport('bob'), null)
+  recovery.forgetRecentComposition(task.id, 'bob')
+  recovery.forgetRecentExport(job.ticket, 'bob')
+  assert.deepEqual(recovery.autoRestoreComposition('alice'), task)
+  assert.deepEqual(recovery.loadRecentExport('alice'), job)
+})
+
 test('recent tasks survive reload, expire, and finished tasks do not replace the wall on a fresh visit', () => {
   const task = { id: '123456abcdef', mode: 'cutout', size: '1080x1920', total: 9 }
   recovery.saveRecentComposition(task)

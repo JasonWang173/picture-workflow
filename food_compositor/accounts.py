@@ -156,7 +156,8 @@ class AccountStore:
         if device_hash:
             database.execute("INSERT INTO remembered_devices VALUES (?, ?, ?)",
                              (device_hash, account_id, now + REMEMBER_SECONDS))
-        return AccountStore._issue_session(database, account_id, device_hash, now + SESSION_SECONDS)
+        expires_at = now + (REMEMBER_SECONDS if device_hash else SESSION_SECONDS)
+        return AccountStore._issue_session(database, account_id, device_hash, expires_at)
 
     @staticmethod
     def _issue_session(database, account_id: int, device_hash: str | None, expires_at: int) -> str:
@@ -263,7 +264,7 @@ class AccountStore:
             row = self._device_account(database, digest, int(time.time()))
             return {"username": row["username"], "display_name": row["display_name"]} if row else None
 
-    def resume(self, device: str, username: str, previous_token: str) -> tuple[dict, str] | None:
+    def resume(self, device: str, username: str | None, previous_token: str) -> tuple[dict, str] | None:
         digest = _token_hash(device)
         if digest is None or not self.path.is_file():
             return None
@@ -271,30 +272,41 @@ class AccountStore:
             database.execute("BEGIN IMMEDIATE")
             now = int(time.time())
             row = self._device_account(database, digest, now)
-            if not row or row["username"] != username:
+            if not row or (username is not None and row["username"] != username):
                 return None
             database.execute("DELETE FROM account_sessions WHERE expires_at <= ? OR token_hash = ?",
                              (now, _token_hash(previous_token)))
-            token = self._issue_session(database, row["id"], digest, min(now + SESSION_SECONDS, row["expires_at"]))
+            token = self._issue_session(database, row["id"], digest, row["expires_at"])
             return {"username": row["username"], "display_name": row["display_name"]}, token
 
     def session(self, token: str) -> dict | None:
+        details = self.session_details(token)
+        if details:
+            return {"username": details["username"], "display_name": details["display_name"]}
+        return None
+
+    def session_details(self, token: str) -> dict | None:
         digest = _token_hash(token)
         if digest is None or not self.path.is_file():
             return None
         with self._connect() as database:
             account = database.execute("""
-                SELECT accounts.username, accounts.display_name
+                SELECT accounts.username, accounts.display_name, account_sessions.expires_at,
+                       device_hash IS NOT NULL AS remembered
                 FROM account_sessions JOIN accounts ON accounts.id = account_sessions.account_id
                 WHERE token_hash = ? AND expires_at > ? AND enabled = 1
             """, (digest, int(time.time()))).fetchone()
-            return dict(account) if account else None
+            return {**account, "remembered": bool(account["remembered"])} if account else None
 
     def sign_out(self, token: str, *, device: str = "", forget: bool = True) -> None:
         digest = _token_hash(token)
         device_hash = _token_hash(device)
         if (digest or device_hash) and self.path.is_file():
             with self._connect() as database:
-                database.execute("DELETE FROM account_sessions WHERE token_hash = ? OR device_hash = ?", (digest, device_hash))
                 if forget:
-                    database.execute("DELETE FROM remembered_devices WHERE token_hash = ?", (device_hash,))
+                    # Also revoke the linked credential if the browser lost just its device cookie.
+                    database.execute("""
+                        DELETE FROM remembered_devices WHERE token_hash = ? OR token_hash IN
+                        (SELECT device_hash FROM account_sessions WHERE token_hash = ?)
+                    """, (device_hash, digest))
+                database.execute("DELETE FROM account_sessions WHERE token_hash = ? OR device_hash = ?", (digest, device_hash))

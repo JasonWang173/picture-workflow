@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 /**
  * Template Studio HTTP API client, streaming batch uploader/poller,
  * and batch downloads. Local originals are handled separately in studioFiles.
@@ -331,13 +332,13 @@ export function formatBytes(bytes: number | null | undefined): string {
 // ---------------------------------------------------------------------------
 
 export async function fetchStudioFonts(signal?: AbortSignal): Promise<{ fonts: StudioFontInfo[]; default_font_id: string }> {
-  const response = await fetch('/api/studio/fonts', { signal })
+  const response = await apiFetch('/api/studio/fonts', { signal })
   return readJson(response, '读取内置字体列表失败')
 }
 
 export async function fetchStudioLogos(category?: string, signal?: AbortSignal): Promise<StudioLogoRecord[]> {
   const query = category ? `?category=${encodeURIComponent(category)}` : ''
-  const response = await fetch(`/api/studio/logos${query}`, { signal })
+  const response = await apiFetch(`/api/studio/logos${query}`, { signal })
   const data = await readJson<{ logos: StudioLogoRecord[] }>(response, '读取公共 Logo 库失败')
   return data.logos || []
 }
@@ -347,13 +348,13 @@ export async function uploadStudioLogo(file: File, options?: { name?: string; ca
   body.append('file', file)
   if (options?.name) body.append('name', options.name)
   if (options?.category) body.append('category', options.category)
-  const response = await fetch('/api/studio/logos', { method: 'POST', body })
+  const response = await apiFetch('/api/studio/logos', { method: 'POST', body })
   return readJson(response, '上传 Logo 失败')
 }
 
 export async function deleteStudioLogo(logoId: string, options?: { force?: boolean }): Promise<void> {
   const query = options?.force ? '?force=true' : ''
-  const response = await fetch(`/api/studio/logos/${encodeURIComponent(logoId)}${query}`, { method: 'DELETE' })
+  const response = await apiFetch(`/api/studio/logos/${encodeURIComponent(logoId)}${query}`, { method: 'DELETE' })
   await readJson(response, '删除 Logo 失败')
 }
 
@@ -377,12 +378,12 @@ type PresetFields = Pick<PosterPresetRecord, 'name' | 'width' | 'height'>
 const presetPath = '/api/studio/poster-presets'
 
 export async function fetchPosterPresets(signal?: AbortSignal): Promise<PosterPresetRecord[]> {
-  const data = await readJson<{ presets: PosterPresetRecord[] }>(await fetch(presetPath, { signal }), '读取海报预设失败')
+  const data = await readJson<{ presets: PosterPresetRecord[] }>(await apiFetch(presetPath, { signal }), '读取海报预设失败')
   return data.presets || []
 }
 
 export async function createPosterPreset(payload: PresetFields): Promise<PosterPresetRecord> {
-  return readJson(await fetch(presetPath, {
+  return readJson(await apiFetch(presetPath, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   }), '保存海报预设失败')
 }
@@ -390,18 +391,18 @@ export async function createPosterPreset(payload: PresetFields): Promise<PosterP
 export async function updatePosterPreset(id: string, payload: Partial<PresetFields> & {
   expected_updated_at?: string
 }): Promise<PosterPresetRecord> {
-  return readJson(await fetch(presetPath + '/' + encodeURIComponent(id), {
+  return readJson(await apiFetch(presetPath + '/' + encodeURIComponent(id), {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   }), '更新海报预设失败')
 }
 
 export async function deletePosterPreset(id: string): Promise<void> {
-  await readJson(await fetch(presetPath + '/' + encodeURIComponent(id), { method: 'DELETE' }), '删除海报预设失败')
+  await readJson(await apiFetch(presetPath + '/' + encodeURIComponent(id), { method: 'DELETE' }), '删除海报预设失败')
 }
 
 export async function fetchStudioRecipes(businessTag?: string, signal?: AbortSignal): Promise<StudioRecipeRecord[]> {
   const query = businessTag ? `?business_tag=${encodeURIComponent(businessTag)}` : ''
-  const response = await fetch(`/api/studio/recipes${query}`, { signal })
+  const response = await apiFetch(`/api/studio/recipes${query}`, { signal })
   const data = await readJson<{ recipes: StudioRecipeRecord[] }>(response, '读取团队配方库失败')
   return (data.recipes || []).map((rec) => ({ ...rec, recipe: normalizeRecipe(rec.recipe) }))
 }
@@ -412,7 +413,7 @@ export async function createStudioRecipe(payload: {
   business_tag?: string
   recipe: StudioRecipe
 }): Promise<StudioRecipeRecord> {
-  const response = await fetch('/api/studio/recipes', {
+  const response = await apiFetch('/api/studio/recipes', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -425,7 +426,7 @@ export async function updateStudioRecipe(
   recipeId: string,
   payload: { name?: string; description?: string; business_tag?: string; recipe?: StudioRecipe; expected_updated_at?: string },
 ): Promise<StudioRecipeRecord> {
-  const response = await fetch(`/api/studio/recipes/${encodeURIComponent(recipeId)}`, {
+  const response = await apiFetch(`/api/studio/recipes/${encodeURIComponent(recipeId)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -435,7 +436,7 @@ export async function updateStudioRecipe(
 }
 
 export async function deleteStudioRecipe(recipeId: string): Promise<void> {
-  const response = await fetch(`/api/studio/recipes/${encodeURIComponent(recipeId)}`, { method: 'DELETE' })
+  const response = await apiFetch(`/api/studio/recipes/${encodeURIComponent(recipeId)}`, { method: 'DELETE' })
   await readJson(response, '删除配方失败')
 }
 
@@ -467,7 +468,7 @@ export async function requestStudioPreview(params: {
     }
     body.append('watermark_keys', JSON.stringify(keys))
   }
-  const response = await fetch('/api/studio/preview', {
+  const response = await apiFetch('/api/studio/preview', {
     method: 'POST',
     body,
     signal: params.signal,
@@ -550,7 +551,7 @@ export async function createStudioBatch(params: {
     auto_process: params.autoProcess ?? true,
   })
   return withTransientRetry(async () => {
-    const response = await fetch('/api/studio/batches', {
+    const response = await apiFetch('/api/studio/batches', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: params.signal,
     })
     return readJson<StudioBatchStatus>(response, '创建批处理任务失败')
@@ -569,7 +570,7 @@ export async function uploadStudioBatchAsset(
   body.append('asset_key', assetKey)
   const url = `/api/studio/batches/${encodeURIComponent(batchId)}/assets${retry ? '?retry=1' : ''}`
   await withTransientRetry(async () => {
-    const response = await fetch(url, { method: 'POST', body, signal })
+    const response = await apiFetch(url, { method: 'POST', body, signal })
     await readJson(response, '上传临时水印失败')
   }, signal)
 }
@@ -588,7 +589,7 @@ export async function uploadStudioBatchItem(
   if (cleanOverride) {
     body.append('override', JSON.stringify(cleanOverride))
   }
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/items/${index}`, {
+  const response = await apiFetch(`/api/studio/batches/${encodeURIComponent(batchId)}/items/${index}`, {
     method: 'PUT',
     body,
     signal,
@@ -598,7 +599,7 @@ export async function uploadStudioBatchItem(
 
 export async function startStudioBatch(batchId: string, signal?: AbortSignal): Promise<StudioBatchStatus> {
   return withTransientRetry(async () => {
-    const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/start`, { method: 'POST', signal })
+    const response = await apiFetch(`/api/studio/batches/${encodeURIComponent(batchId)}/start`, { method: 'POST', signal })
     return readJson<StudioBatchStatus>(response, '启动批处理任务失败')
   }, signal)
 }
@@ -614,28 +615,32 @@ export async function fetchStudioBatchStatus(
   batchId: string, signal?: AbortSignal, previous?: StudioBatchStatus, mode?: 'summary' | 'restore',
 ): Promise<StudioBatchStatus> {
   const query = mode ? '?' + mode + '=true' : previous?.revision ? '?since=' + previous.revision : ''
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}${query}`, { signal })
+  const response = await apiFetch(`/api/studio/batches/${encodeURIComponent(batchId)}${query}`, { signal })
   const update = await readJson<StudioBatchStatus>(response, '读取批处理进度失败')
   return mergeProgress(previous, update)
 }
 
-export function recentBatchIds(): string[] {
+function recentBatchKey(username: string) {
+  return username ? 'studio.recent.v1:' + username : 'studio.recent.v1'
+}
+
+export function recentBatchIds(username = ''): string[] {
   try {
-    const ids = JSON.parse(localStorage.getItem('studio.recent.v1') || '[]')
+    const ids = JSON.parse(localStorage.getItem(recentBatchKey(username)) || '[]')
     return Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && /^[0-9a-f]{16}$/.test(id)).slice(0, 8) : []
   } catch { return [] }
 }
 
-export function rememberBatch(id: string) {
+export function rememberBatch(id: string, username = '') {
   try {
     // The server re-checks workspace and account. Never cache names, images or recipes here.
-    localStorage.setItem('studio.recent.v1', JSON.stringify([id, ...recentBatchIds().filter(key => key !== id)].slice(0, 8)))
+    localStorage.setItem(recentBatchKey(username), JSON.stringify([id, ...recentBatchIds(username).filter(key => key !== id)].slice(0, 8)))
   } catch { /* Storage may be disabled. The current batch remains accessible in memory. */ }
 }
 
 export async function retryStudioItems(batchId: string, indices: number[], signal: AbortSignal,
   settings?: { recipe: StudioRecipe; overrides: Record<number, ImageOverride> } | { retry_output: 'unlimited' | 'jpeg' }) {
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/retry`, {
+  const response = await apiFetch(`/api/studio/batches/${encodeURIComponent(batchId)}/retry`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
     body: JSON.stringify({ indices, ...settings }),
   })
@@ -651,7 +656,7 @@ export async function retryStudioBatchItem(
   // (explicitly clear the item's override on the server).
   const hasOverrideArg = override !== undefined
   const clean = override ? pruneEmptyOverride(override) : undefined
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/items/${index}/retry`, {
+  const response = await apiFetch(`/api/studio/batches/${encodeURIComponent(batchId)}/items/${index}/retry`, {
     method: 'POST',
     headers: hasOverrideArg ? { 'Content-Type': 'application/json' } : undefined,
     body: hasOverrideArg ? JSON.stringify({ override: clean ?? {} }) : undefined,
@@ -660,7 +665,7 @@ export async function retryStudioBatchItem(
 }
 
 export async function cancelStudioBatch(batchId: string): Promise<StudioBatchStatus | { status: string }> {
-  const response = await fetch(`/api/studio/batches/${encodeURIComponent(batchId)}/cancel`, { method: 'POST' })
+  const response = await apiFetch(`/api/studio/batches/${encodeURIComponent(batchId)}/cancel`, { method: 'POST' })
   return readJson(response, '取消批处理任务失败')
 }
 
@@ -904,7 +909,7 @@ export async function downloadStudioZip(batch: StudioBatchStatus, indices?: numb
   const url = zipUrl(batch.batch_id, indices)
   // Let the browser stream large archives directly to disk after validation.
   const large = bytes > 32 * 1024 * 1024
-  const response = await fetch(large ? url + (url.includes('?') ? '&' : '?') + 'check=true' : url, { signal })
+  const response = await apiFetch(large ? url + (url.includes('?') ? '&' : '?') + 'check=true' : url, { signal })
   if (!response.ok) throw await parseError(response, '打包失败，请稍后重试')
   if (large) {
     if (response.status !== 204) throw new Error('下载校验失败，请刷新页面后重试')

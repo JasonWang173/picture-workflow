@@ -1,3 +1,4 @@
+import { accountRequest, apiFetch, authExpired, expiredMessage, sessionChange, setWorkspaceActive, type Account, type Session } from './authEvents'
 import { ChangeEvent, DragEvent, Fragment, KeyboardEvent, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { CompositionTask, type SubmissionProgress } from './compositionRequest'
 import { ProcessingProgress, type BatchProgress } from './ProcessingProgress'
@@ -8,10 +9,11 @@ import { ProductSelection } from './productSelection'
 import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
 import { CompositionArchive } from './CompositionArchive'
 import { PhotoConverter } from './PhotoConverter'
-import { AccountControls, type Account } from './AccountControls'
+import { AccountControls } from './AccountControls'
+import { LoginScreen, SessionLoading } from './LoginScreen'
 import { composeBlocker, firstOutputFilename } from './compositionGuidance'
 import { dayIdentity } from './compositionArchiveFolders'
-import { startArchiveSync, warmArchiveHistory } from './archiveQueries'
+import { clearArchiveQueries, startArchiveSync, warmArchiveHistory } from './archiveQueries'
 import { checkArchiveResponse, updateArchiveRecords, type ArchiveEntry } from './compositionArchiveStore'
 import { followTask, taskResponse, TaskRequestError, loadRecentComposition, autoRestoreComposition, saveRecentComposition, forgetRecentComposition,
   loadRecentExport, saveRecentExport, forgetRecentExport, type RecentComposition, type RecentExport } from './taskRecovery'
@@ -562,6 +564,74 @@ function FilenameExample({ username, size, total, productName }: {
 }
 
 function App() {
+  const [session, setSession] = useState<Session>()
+  const [notice, setNotice] = useState('')
+  const username = useRef<string | undefined>(undefined)
+  const revision = useRef(0)
+
+  function applySession(next: Session, message = '') {
+    revision.current++
+    if (username.current !== next.account?.username) {
+      setWorkspaceActive(!!next.account)
+      clearArchiveQueries(false)
+    }
+    username.current = next.account?.username
+    setSession(next)
+    setNotice(message)
+  }
+
+  function changeSession(next: Session, message?: string) {
+    applySession(next, message)
+    try { localStorage.setItem(sessionChange, String(Date.now())) } catch { /* Recheck when visible. */ }
+  }
+
+  useEffect(() => {
+    let disposed = false
+    setWorkspaceActive(false)
+    const check = async () => {
+      const version = ++revision.current
+      try {
+        const data = await accountRequest('session')
+        if (disposed || version !== revision.current) return
+        if (!data.account && !username.current) {
+          setSession(data)
+          return
+        }
+        applySession(data, data.account ? '' : expiredMessage)
+      } catch {
+        if (!disposed && version === revision.current && !username.current) {
+          applySession({ account: null }, '暂时无法确认登录状态，请检查网络后重试')
+        }
+      }
+    }
+    // Skip React StrictMode's discarded first effect without sending a second GET.
+    queueMicrotask(() => { if (!disposed) void check() })
+    const storage = (event: StorageEvent) => { if (event.key === sessionChange) void check() }
+    const visible = () => { if (document.visibilityState === 'visible') void check() }
+    const restored = (event: PageTransitionEvent) => { if (event.persisted) void check() }
+    const expired = (event: Event) => applySession({ account: null }, (event as CustomEvent).detail || expiredMessage)
+    window.addEventListener(authExpired, expired)
+    window.addEventListener('storage', storage)
+    window.addEventListener('pageshow', restored)
+    document.addEventListener('visibilitychange', visible)
+    return () => {
+      disposed = true
+      setWorkspaceActive(false)
+      window.removeEventListener(authExpired, expired)
+      window.removeEventListener('storage', storage)
+      window.removeEventListener('pageshow', restored)
+      document.removeEventListener('visibilitychange', visible)
+    }
+  }, [])
+
+  if (!session) return <SessionLoading />
+  if (!session.account) return <LoginScreen notice={notice} onSuccess={changeSession} />
+  return <WorkbenchApp key={session.account.username} account={session.account} session={session} onChange={changeSession} />
+}
+
+function WorkbenchApp({ account, session, onChange }: {
+  account: Account; session: Session; onChange: (session: Session, notice?: string) => void
+}) {
   const [products, setProducts] = useState<Asset[]>([])
   const [productChecking, setProductChecking] = useState(false)
   const [productNotice, setProductNotice] = useState('')
@@ -574,7 +644,6 @@ function App() {
   const [singleResult, setSingleResult] = useState<BatchImage | null>(null)
   const [resultBatchId, setResultBatchId] = useState<string | null>(null)
   const [archiveOpen, setArchiveOpen] = useState(false)
-  const [account, setAccount] = useState<Account | null>()
   const [accountOpen, setAccountOpen] = useState(false)
   const [converterOpen, setConverterOpen] = useState(false)
   const [studioOpen, setStudioOpen] = useState<boolean | null>(() =>
@@ -609,12 +678,12 @@ function App() {
   const [taskCancelled, setTaskCancelled] = useState(false)
   const activeTaskRef = useRef<CompositionTask | null>(null)
   const taskPollRef = useRef<AbortController | null>(null)
-  const [recentTask, setRecentTask] = useState(loadRecentComposition)
+  const [recentTask, setRecentTask] = useState(() => loadRecentComposition(account.username))
   const [connectionNotice, setConnectionNotice] = useState('')
   const [uploadRecoveryNotice, setUploadRecoveryNotice] = useState('')
   const [exportState, setExportState] = useState<ExportState | null>(null)
   const [exportConnection, setExportConnection] = useState('')
-  const exportRef = useRef<RecentExport | null>(loadRecentExport())
+  const exportRef = useRef<RecentExport | null>(loadRecentExport(account.username))
   const exportPollRef = useRef<AbortController | null>(null)
   const [error, setError] = useState('')
   const [lastMode, setLastMode] = useState<Mode | null>(null)
@@ -660,7 +729,7 @@ function App() {
   const loadTemplates = async (force = false, attempt = 0): Promise<boolean> => {
     window.clearTimeout(templateRetryRef.current)
     try {
-      const response = await fetch(`/api/templates${force ? '?refresh=true' : ''}`, { signal: AbortSignal.timeout(20_000) })
+      const response = await apiFetch(`/api/templates${force ? '?refresh=true' : ''}`, { signal: AbortSignal.timeout(20_000) })
       if (!response.ok) {
         let message = '模板库读取失败'
         try { const payload = await response.json(); message = payload.detail || message } catch { /* response may not be JSON */ }
@@ -703,7 +772,7 @@ function App() {
     }
   }, [lightbox, pickerOpen, slotEditorOpen, archiveOpen, converterOpen, studioOpen, accountOpen])
   useEffect(() => {
-    fetch('/api/demo-available')
+    apiFetch('/api/demo-available')
       .then((response) => response.ok ? response.json() : { available: false })
       .then((payload: { available: boolean }) => setDemoAvailable(payload.available))
       .catch(() => setDemoAvailable(false))
@@ -845,7 +914,7 @@ function App() {
         body.append('template', file)
         body.append('name', file.name.replace(/\.[^.]+$/, '') || '未命名模板')
         body.append('source', 'upload')
-        const response = await fetch('/api/templates', { method: 'POST', body })
+        const response = await apiFetch('/api/templates', { method: 'POST', body })
         if (!response.ok) {
           let message = '模板保存失败'
           try { const payload = await response.json(); message = payload.detail || message } catch { /* response may not be JSON */ }
@@ -869,7 +938,7 @@ function App() {
     setError('')
     try {
       const files = await Promise.all(fresh.map(async (item) => {
-        const response = await fetch(item.url)
+        const response = await apiFetch(item.url)
         if (!response.ok) throw new Error(`模板“${item.name}”读取失败`)
         const blob = await response.blob()
         const suffix = blob.type === 'image/png' ? '.png' : blob.type === 'image/webp' ? '.webp' : '.jpg'
@@ -893,7 +962,7 @@ function App() {
     setLibraryBusy(true)
     setError('')
     try {
-      const response = await fetch(`/api/templates/${item.id}`, { method: 'DELETE' })
+      const response = await apiFetch(`/api/templates/${item.id}`, { method: 'DELETE' })
       if (!response.ok) throw new Error('模板删除失败')
       await loadTemplates()
       flashNotice(`已删除“${item.name}”`)
@@ -914,13 +983,13 @@ function App() {
     setLibraryBusy(true)
     setError('')
     try {
-      const blobResponse = await fetch(resultUrl)
+      const blobResponse = await apiFetch(resultUrl)
       const blob = await blobResponse.blob()
       const body = new FormData()
       body.append('template', new File([blob], `${cleanName}.jpg`, { type: 'image/jpeg' }))
       body.append('name', cleanName)
       body.append('source', 'template_replace')
-      const response = await fetch('/api/templates', { method: 'POST', body })
+      const response = await apiFetch('/api/templates', { method: 'POST', body })
       if (!response.ok) throw new Error('生成模板保存失败')
       await loadTemplates()
       setResultSavedName(cleanName)
@@ -936,8 +1005,8 @@ function App() {
     setError('')
     try {
       const [productResponse, templateResponse] = await Promise.all([
-        fetch('/api/demo-assets/product'),
-        fetch('/api/demo-assets/template'),
+        apiFetch('/api/demo-assets/product'),
+        apiFetch('/api/demo-assets/template'),
       ])
       if (!productResponse.ok || !templateResponse.ok) throw new Error('示例素材不可用')
       const [productBlob, templateBlob] = await Promise.all([productResponse.blob(), templateResponse.blob()])
@@ -960,15 +1029,15 @@ function App() {
     if (recovering) {
       // Idempotent: if the final upload acknowledgement was lost, finish it;
       // never infer that missing browser files were successfully transferred.
-      const reconnected = await followTask(() => fetch(`/api/batches/${saved.id}/reconnect`, {
+      const reconnected = await followTask(() => apiFetch(`/api/batches/${saved.id}/reconnect`, {
         method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
       }).then(response => taskResponse<{ ready_to_start: boolean }>(response)), () => true, () => {}, setConnectionNotice, signal)
-      if (reconnected.ready_to_start) await followTask(() => fetch(`/api/batches/${saved.id}/start`, {
+      if (reconnected.ready_to_start) await followTask(() => apiFetch(`/api/batches/${saved.id}/start`, {
         method: 'POST', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
       }).then(taskResponse), () => true, () => {}, setConnectionNotice, signal)
     }
     const status = await followTask<CompositionStatus>(async () => {
-      const response = await fetch(`/api/batches/${saved.id}/status?summary=true`, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) })
+      const response = await apiFetch(`/api/batches/${saved.id}/status?summary=true`, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) })
       const next = await taskResponse<CompositionStatus>(response)
       if (!['uploading', 'queued', 'processing', 'cancelling', 'cancelled', 'done', 'failed'].includes(next.status)) throw new TaskRequestError(502, '任务状态异常')
       return next
@@ -985,7 +1054,7 @@ function App() {
     }, setConnectionNotice, signal)
     const images = status.images || []
     const completedTask = { ...saved, finished: true }
-    saveRecentComposition(completedTask)
+    saveRecentComposition(completedTask, account.username)
     setRecentTask(completedTask)
     setResultBatchId(saved.id)
     setLastMode(status.mode || saved.mode)
@@ -1029,7 +1098,7 @@ function App() {
 
   const recoveryError = (cause: unknown, saved?: RecentComposition) => {
     if (cause instanceof TaskRequestError && [404, 410].includes(cause.status) && saved) {
-      forgetRecentComposition(saved.id)
+      forgetRecentComposition(saved.id, account.username)
       setRecentTask(null)
       setError('上次任务已过期，或当前浏览器已无法访问该任务。')
     } else setError(cause instanceof Error ? cause.message : '读取任务失败，可点击恢复上次合成重试')
@@ -1056,9 +1125,9 @@ function App() {
   useEffect(() => {
     // The timeout makes StrictMode's mount/unmount probe side-effect free.
     const timer = window.setTimeout(() => {
-      const saved = autoRestoreComposition()
+      const saved = autoRestoreComposition(account.username)
       if (saved && !activeTaskRef.current) void restoreComposition(saved)
-      const pending = loadRecentExport()
+      const pending = loadRecentExport(account.username)
       if (pending) void runExport(pending)
     }, 0)
     return () => window.clearTimeout(timer)
@@ -1104,7 +1173,7 @@ function App() {
       const payload = await task.beginProgressive(body, setSubmissionProgress)
       if (controller.signal.aborted || !mountedRef.current) { task.dispose(); return }
       saved = { id: payload.batch_id, total: payload.total, mode, size }
-      if (payload.total > 0) { saveRecentComposition(saved); setRecentTask(saved) }
+      if (payload.total > 0) { saveRecentComposition(saved, account.username); setRecentTask(saved) }
       setBatchProgress({ done: 0, total: payload.total, status: 'uploading' })
       await followComposition(saved, controller)
     } catch (cause) {
@@ -1138,7 +1207,7 @@ function App() {
     setResultAction(image.id)
     setResultNotice('')
     try {
-      const response = await fetch(`/api/batches/${resultBatchId}/images/${image.id}/download`)
+      const response = await apiFetch(`/api/batches/${resultBatchId}/images/${image.id}/download`)
       await checkArchiveResponse(response, '下载失败，请重试')
       const record = response.headers.get('X-Composition-Record')
       if (record) updateArchiveRecords([JSON.parse(decodeURIComponent(record)) as ArchiveEntry])
@@ -1170,7 +1239,7 @@ function App() {
     const controller = new AbortController()
     exportPollRef.current = controller
     exportRef.current = job
-    saveRecentExport(job)
+    saveRecentExport(job, account.username)
     setResultAction('zip')
     setResultNotice('')
     setExportConnection('')
@@ -1180,19 +1249,19 @@ function App() {
       if (state.attempt && /^[a-f0-9]{32}$/.test(state.attempt) && (state.attempt !== job.attempt || job.retryOf)) {
         job = { ...job, attempt: state.attempt, retryOf: undefined }
         exportRef.current = job
-        saveRecentExport(job)
+        saveRecentExport(job, account.username)
       }
     }
     try {
       // Both the download and each explicit retry have stable IDs. Replaying
       // a lost response never launches another ZIP/OSS attempt.
-      await followTask(() => fetch(`/api/batches/${job.batch}/exports`, {
+      await followTask(() => apiFetch(`/api/batches/${job.batch}/exports`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ticket: job.ticket, ids: job.ids,
           retry: !!job.retryOf, attempt: job.attempt || job.ticket, retry_of: job.retryOf }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
       }).then(response => taskResponse<ExportState>(response)), () => true, acceptAttempt, setExportConnection, signal)
       const ready = await followTask<ExportState>(async () => {
-        const value = await taskResponse<ExportState>(await fetch(`/api/batches/${job.batch}/exports/${job.ticket}`, {
+        const value = await taskResponse<ExportState>(await apiFetch(`/api/batches/${job.batch}/exports/${job.ticket}`, {
           signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
         }))
         if (!['queued', 'preparing', 'packing', 'archiving', 'ready', 'failed'].includes(value.stage)) throw new TaskRequestError(502, '导出状态异常')
@@ -1200,7 +1269,7 @@ function App() {
       }, state => ['ready', 'failed'].includes(state.stage), state => { acceptAttempt(state); setExportState(state) }, setExportConnection, signal)
       if (ready.stage === 'ready') {
         updateArchiveRecords(ready.items || [])
-        forgetRecentExport(job.ticket)
+        forgetRecentExport(job.ticket, account.username)
         startZipDownload(ready)
         setResultNotice('已存入合成记录，已请求浏览器开始下载。')
       }
@@ -1208,7 +1277,7 @@ function App() {
       if (!signal.aborted && mountedRef.current) {
         setExportState({ stage: 'failed', done: 0, total: 0, bytes_done: 0, bytes_total: 0,
           error: cause instanceof Error ? cause.message : '导出未完成，请重试' })
-        if (cause instanceof TaskRequestError && [404, 410].includes(cause.status)) forgetRecentExport(job.ticket)
+        if (cause instanceof TaskRequestError && [404, 410].includes(cause.status)) forgetRecentExport(job.ticket, account.username)
       }
     } finally {
       if (mountedRef.current && exportPollRef.current === controller) {
@@ -1228,7 +1297,7 @@ function App() {
     setResultAction(image.id)
     setResultNotice('')
     try {
-      const response = await fetch(`/api/batches/${resultBatchId}/images/${image.id}`, { method: 'DELETE' })
+      const response = await apiFetch(`/api/batches/${resultBatchId}/images/${image.id}`, { method: 'DELETE' })
       await checkArchiveResponse(response, '移入回收站失败，请重试')
       const { item } = await response.json() as { item: ArchiveEntry }
       updateArchiveRecords([item])
@@ -1264,7 +1333,7 @@ function App() {
           <button className="toolbar-button" type="button" onClick={() => setNamingOpen(true)}>命名器</button>
           <button className="toolbar-button" type="button" onClick={() => setConverterOpen(true)}>照片格式转换</button>
           <button className="toolbar-button archive-entry" type="button" onClick={() => setArchiveOpen(true)}>合成空间站</button>
-          <AccountControls account={account ?? null} setAccount={setAccount} open={accountOpen} setOpen={setAccountOpen} />
+          <AccountControls account={account} session={session} onChange={onChange} open={accountOpen} setOpen={setAccountOpen} />
           <span className="engine-status"><i /> Python compositor</span>
           <span className="version">v0.1</span>
         </div>
@@ -1336,14 +1405,13 @@ function App() {
           </label>
           {error && <div className="error-message" role="alert">{error}</div>}
           <div className="compose-guidance" id="compose-guidance" role="status" aria-atomic="true">
+            <p className="compose-identity">以 {account.username} 合成</p>
             {blockedReason ? <p>{blockedReason}</p> : <>
-              <p className="compose-identity">{account ? `以 ${account.username} 合成` : account === null ? '访客合成' : '账号状态待确认，可继续合成'}</p>
               {!templateOnly && products.length > usableProducts.length && <p>将跳过 {products.length - usableProducts.length} 张不支持格式的商品图。</p>}
-              {account !== undefined && <FilenameExample username={account?.username ?? null} size={size} total={outputCount}
-                productName={templateOnly ? null : usableProducts[0].file.name} />}
+              <FilenameExample username={account.username} size={size} total={outputCount}
+                productName={templateOnly ? null : usableProducts[0].file.name} />
             </>}
           </div>
-          {!blockedReason && account === null && <button className="text-button compose-login" type="button" onClick={() => setAccountOpen(true)}>使用账号合成</button>}
           <button className="compose-button" type="button" disabled={!!blockedReason} aria-describedby="compose-guidance" onClick={compose}>
             {loading ? <><span className="button-loader" /> {submissionProgress?.stage === 'uploading' ? '正在上传' : submissionProgress?.stage === 'preparing' ? '准备任务中' : '正在合成'}</> : <>{composeLabel} <Icon name="arrow" size={18} /></>}
           </button>
@@ -1473,10 +1541,10 @@ function App() {
         />
       )}
       {namingOpen !== null && <Suspense fallback={null}>
-        <NamingTool open={namingOpen} onClose={() => setNamingOpen(false)} />
+        <NamingTool account={account} open={namingOpen} onClose={() => setNamingOpen(false)} />
       </Suspense>}
-      {converterOpen && <PhotoConverter onClose={() => setConverterOpen(false)} />}
-      {archiveOpen && <CompositionArchive onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}
+      {converterOpen && <PhotoConverter account={account} onClose={() => setConverterOpen(false)} />}
+      {archiveOpen && <CompositionArchive account={account} onClose={() => setArchiveOpen(false)} onPreview={setLightbox} />}
       {lightbox && (
         <div className={`lightbox image-lightbox${pickerOpen || archiveOpen ? ' is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
           <div className="lightbox-panel">
@@ -1492,7 +1560,7 @@ function App() {
       )}
     </main>
     {studioOpen !== null && <Suspense fallback={null}>
-      <TemplateStudio open={studioOpen} onClose={closeStudio} workbenchBusy={loading || productChecking}
+      <TemplateStudio account={account} open={studioOpen} onClose={closeStudio} workbenchBusy={loading || productChecking}
         workbenchProductCount={products.length} workbenchTemplateCount={templateAssets.length}
         onImportFromStudio={handleImportFromStudio} />
     </Suspense>}

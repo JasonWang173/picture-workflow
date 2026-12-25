@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import io
 import tempfile
@@ -7,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 
 from food_compositor.activity import foreground_busy, foreground_work
 from food_compositor.idle_gallery import IdleGallery, record_day
@@ -62,17 +64,18 @@ class IdleGalleryTests(unittest.TestCase):
         self.now += timedelta(days=1)
         self.assertEqual(self.gallery.catalog()['day'], '2026-12-03')  # Empty yesterday fallback.
 
-    def test_public_api_is_local_only_and_original_unchanged(self):
+    def test_authenticated_api_is_local_only_and_original_unchanged(self):
         self.records = [self.record()]
         self.gallery.step()
         token = self.gallery.catalog()['items'][0]['id']
-        client = TestClient(server.app)
+        client = authenticated_client(self)
         with patch.object(server, 'idle_gallery', self.gallery), \
                 patch.object(self.gallery, 'read_image', side_effect=AssertionError('HTTP must not read OSS')), \
                 patch.object(self.gallery, 'load_records', side_effect=AssertionError('HTTP must not list OSS')):
-            # The wall and shared space are both public, across devices.
             self.assertEqual(client.get('/api/idle-gallery').status_code, 200)
             response = client.get(f'/api/idle-gallery/{token}/image')
+            self.assertIn('private', response.headers['cache-control'])
+            self.assertIn('Cookie', response.headers['vary'])
             self.assertEqual(response.content, self.original)
             preview = client.get(f'/api/idle-gallery/{token}/preview')
             with Image.open(io.BytesIO(preview.content)) as image:
@@ -89,8 +92,7 @@ class IdleGalleryTests(unittest.TestCase):
         with patch.object(self.gallery, 'load_records', side_effect=AssertionError('no directory reads')), \
                 patch.object(self.gallery, 'read_image', side_effect=AssertionError('no image reads')), \
                 patch.object(server, 'idle_gallery', self.gallery):
-            client = TestClient(server.app)
-            self.addCleanup(client.close)
+            client = authenticated_client(self)
             for _ in range(20):
                 response = client.get('/api/idle-gallery/version')
                 self.assertEqual(response.status_code, 200)
@@ -205,8 +207,7 @@ class IdleGalleryTests(unittest.TestCase):
         archive.save(owner, entry, info, path, 'trash', download_folder='2026-12-02-zs（1）')
         restored = archive.restore(owner, entry)
         endpoint = f'/api/composition-archive/{owner}~{entry}/image'
-        client = TestClient(server.app)
-        self.addCleanup(client.close)
+        client = authenticated_client(self)
         with patch.object(server, '_oss_bucket', return_value=storage.bucket), \
                 patch.object(server, '_oss_sdk', return_value=storage.sdk):
             self.assertEqual(client.get('/api/composition-archive/invalid/image').status_code, 404)
@@ -230,16 +231,14 @@ class IdleGalleryTests(unittest.TestCase):
     def test_missing_restored_image_is_not_marked_as_exported(self):
         storage = FakeStorage()
         archive = CompositionArchive(storage.bucket, storage.sdk, server.ARCHIVE_PREFIX)
-        cookie, entry = '3'*64, '123456789abc-000000001'
-        owner = hashlib.sha256(cookie.encode()).hexdigest()
+        entry = '123456789abc-000000001'
+        owner = hashlib.sha256(b'account:zs').hexdigest()
         path = self.root / '20261202-zs-竖版-（1）.jpg'
         path.write_bytes(self.original)
         archive.save(owner, entry, {'product_name': 'food', 'template_name': 'poster'}, path, 'trash')
         archive.restore(owner, entry)
         storage.objects.pop(f'{server.ARCHIVE_PREFIX}{owner}/{entry}.jpg')
-        client = TestClient(server.app)
-        self.addCleanup(client.close)
-        client.cookies.set(server.WORKSPACE_COOKIE, cookie)
+        client = authenticated_client(self)
         with patch.object(server, '_oss_bucket', return_value=storage.bucket), \
                 patch.object(server, '_oss_sdk', return_value=storage.sdk):
             response = client.get(f'/api/composition-archive/{entry}/image', params={'download': True})
@@ -265,7 +264,7 @@ class IdleGalleryTests(unittest.TestCase):
         self.assertEqual(vertical['total'], 2)
         self.assertTrue(all(r['width'] < r['height'] for r in vertical['items']))
         self.assertEqual(all_items['version'], vertical['version'])
-        client = TestClient(server.app)
+        client = authenticated_client(self)
         with patch.object(server, 'idle_gallery', self.gallery), \
                 patch.object(self.gallery, 'read_image', side_effect=AssertionError('no OSS')), \
                 patch('food_compositor.idle_gallery.Image.open', side_effect=AssertionError('no HTTP file scan')):

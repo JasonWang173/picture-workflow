@@ -1,3 +1,6 @@
+from __future__ import annotations
+
+import hashlib
 import sqlite3
 import tempfile
 import threading
@@ -12,12 +15,111 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from food_compositor.account_api import create_account_router
-from food_compositor.accounts import AccountStore, REMEMBER_SECONDS
+from food_compositor.accounts import AccountStore, REMEMBER_SECONDS, SESSION_SECONDS
+import server
+from auth_helpers import authenticated_client, temporary_accounts
 
 SITE = 'https://workbench.test'
 COOKIE = '__Host-workflow_session'
 DEVICE = COOKIE + '_device'
 PASSWORD = 'only a test password 25'
+
+
+class MandatoryLoginTest(unittest.TestCase):
+    def setUp(self):
+        self.store = temporary_accounts(self)
+        self.root = self.store.path.parent
+        self.client = TestClient(server.app, base_url=SITE, client=('auth-tests', 1))
+        self.addCleanup(self.client.close)
+
+    def test_only_service_and_auth_endpoints_and_static_files_are_public(self):
+        for method, path in (
+            ('GET', 'templates'), ('POST', 'templates'), ('GET', 'templates/abc/file'),
+            ('GET', 'demo-available'), ('GET', 'demo-assets/product'), ('POST', 'compose'),
+            ('POST', 'compose-batch'), ('POST', 'batches/reserve'), ('GET', 'batches/abc/status'),
+            ('GET', 'batches/abc/downloads/xyz'), ('PUT', 'batches/abc/files/product/1'),
+            ('GET', 'composition-archive'), ('GET', 'composition-archive/version'),
+            ('DELETE', 'composition-archive/abc'), ('GET', 'idle-gallery'), ('GET', 'idle-gallery/version'),
+            ('GET', 'convert/jobs'), ('POST', 'converter/reserve'), ('GET', 'converter/capabilities'),
+            ('GET', 'studio/logos'), ('GET', 'studio/poster-presets'), ('GET', 'studio/recipes'),
+            ('POST', 'studio/batches'), ('GET', 'studio/fonts'), ('POST', 'studio/preview'),
+            ('GET', 'auth-other'), ('GET', 'health/private'), ('GET', 'future-feature'),
+        ):
+            with self.subTest(method=method, path=path):
+                response = self.client.request(method, '/api/' + path)
+                self.assertEqual(response.status_code, 401)
+                self.assertEqual(response.json(), {'detail': '请先登录账号'})
+                self.assertEqual(response.headers['cache-control'], 'no-store')
+                self.assertNotIn('set-cookie', response.headers)
+        (self.root / 'assets').mkdir()
+        (self.root / 'index.html').write_text('login', encoding='utf-8')
+        with patch.object(server, 'WEB_DIST', self.root), patch.object(server, 'reserve_bytes', return_value=0):
+            for path in ('/api/health', '/api/ready', '/api/auth/session', '/', '/workbench'):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200, path)
+                self.assertNotIn('set-cookie', response.headers)
+        self.assertEqual(self.client.post('/api/auth/change-password', json={}).json()['detail'], '登录已失效，请重新登录')
+        self.assertFalse(self.store.path.exists())
+
+    def test_auth_also_applies_below_a_proxy_mount(self):
+        mounted = TestClient(server.app, base_url=SITE, root_path='/workbench')
+        self.addCleanup(mounted.close)
+        self.assertEqual(mounted.get('/workbench/api/health').status_code, 200)
+        self.assertEqual(mounted.get('/workbench/api/templates').status_code, 401)
+
+    def test_same_account_shares_jobs_but_other_account_cannot_use_them(self):
+        alice = authenticated_client(self, 'alice')
+        second = authenticated_client(self, 'alice')
+        bob = authenticated_client(self, 'bob')
+        for client in (alice, bob):
+            client.cookies.set('composition_workspace', 'f' * 64)
+        expected = hashlib.sha256(b'account:alice').hexdigest()
+        with patch.object(server, 'BATCH_ROOT', self.root), patch.object(server.conversion_jobs, 'root', self.root):
+            for path in ('/api/batches/reserve', '/api/converter/reserve'):
+                with patch.object(server, 'current_account', wraps=server.current_account) as lookup:
+                    response = alice.post(path)
+                    lookup.assert_called_once()
+                self.assertNotIn('set-cookie', response.headers)
+                task = response.json()
+                state = (server._read_batch_status(self.root / task['batch_id']) if 'batch_id' in task
+                         else server.conversion_jobs.read(task['id']))
+                self.assertEqual((state['owner'], state['username']), (expected, 'alice'))
+                self.assertEqual(second.get(task['status_url']).status_code, 200)
+                self.assertEqual(bob.get(task['status_url']).status_code, 404)
+
+    def test_persistent_credentials_cannot_be_replayed_after_revocation_or_expiry(self):
+        now = int(time.time())
+        for action in ('logout', 'change-password', 'reset', 'disable', 'expire'):
+            with self.subTest(action=action):
+                name = action.replace('-', '')
+                with patch('food_compositor.accounts.time.time', return_value=now):
+                    response = self.client.post('/api/auth/register', json={'username': name, 'password': PASSWORD})
+                self.assertEqual(response.status_code, 201)
+                self.assertEqual(response.json()['session_expires_at'], now + REMEMBER_SECONDS)
+                self.assertEqual(response.headers['set-cookie'].count('Max-Age=2592000'), 2)
+                token, device = self.client.cookies[COOKIE], self.client.cookies[DEVICE]
+                if action == 'logout':
+                    self.client.cookies.delete(DEVICE)
+                    self.client.post('/api/auth/logout', json={}).raise_for_status()
+                elif action == 'change-password':
+                    self.client.post('/api/auth/change-password', json={
+                        'username': name, 'current_password': PASSWORD, 'new_password': 'replacement',
+                    }).raise_for_status()
+                elif action == 'reset':
+                    self.store.reset_password(name, 'replacement')
+                elif action == 'disable':
+                    self.store.set_enabled(name, False)
+                    self.store.set_enabled(name, True)
+                else:
+                    self.client.cookies.jar.clear_session_cookies()
+                    with patch('food_compositor.accounts.time.time', return_value=now + REMEMBER_SECONDS - 1):
+                        self.assertEqual(self.client.get('/api/demo-available').status_code, 200)
+                with patch('food_compositor.accounts.time.time', return_value=now + (REMEMBER_SECONDS if action == 'expire' else 1)):
+                    self.client.cookies.set(COOKIE, token, domain='workbench.test')
+                    self.client.cookies.set(DEVICE, device, domain='workbench.test')
+                    self.assertEqual(self.client.get('/api/demo-available').status_code, 401)
+                    self.assertIsNone(self.client.get('/api/auth/session').json()['account'])
+                    self.assertIsNone(self.store.remembered_account(device))
 
 
 class AccountSchemaTest(unittest.TestCase):
@@ -131,6 +233,7 @@ class AccountTest(unittest.TestCase):
         self.assertEqual(self.login(password='another test password 26').status_code, 200)
         with closing(sqlite3.connect(self.path)) as database, database:
             database.execute('UPDATE account_sessions SET expires_at = 0')
+            database.execute('UPDATE remembered_devices SET expires_at = 0')
         self.assertIsNone(self.client.get('/api/auth/session').json()['account'])
         self.assertEqual(self.login(password='another test password 26').status_code, 200)
         self.store.set_enabled('alice', False)
@@ -143,7 +246,12 @@ class AccountTest(unittest.TestCase):
         http = self.make_client('http://workbench.test')
         self.assertEqual(self.login(http).status_code, 403)
         local = self.make_client('http://127.0.0.1', client=('127.0.0.1', 12345))
-        self.assertEqual(self.login(local).status_code, 200)
+        local_login = self.login(local)
+        self.assertEqual(local_login.status_code, 200)
+        local_cookie = next(h for h in local_login.headers.get_list('set-cookie') if h.startswith('workflow_local_session='))
+        for flag in ('HttpOnly', 'SameSite=strict', 'Path=/', 'Max-Age=2592000'):
+            self.assertIn(flag, local_cookie)
+        self.assertNotIn('Secure', local_cookie)
         self.assertEqual(local.get('/api/auth/session').json()['account']['username'], 'alice')
         wrong_origin = self.client.post('/api/auth/login', headers={'origin': 'https://elsewhere.test'},
                                         json={'username': 'Alice', 'password': PASSWORD})
@@ -218,7 +326,7 @@ class AccountTest(unittest.TestCase):
             self.assertFalse(self.store.change_password(token, 'alice', PASSWORD, 'new'))
         self.login().raise_for_status()
 
-    def test_browser_restart_offers_account_and_requires_click_until_fixed_deadline(self):
+    def test_browser_restart_and_legacy_device_resume_share_fixed_deadline(self):
         now = int(time.time())
         with patch('food_compositor.accounts.time.time', return_value=now):
             login = self.login()
@@ -227,7 +335,16 @@ class AccountTest(unittest.TestCase):
         for flag in ('HttpOnly', 'Secure', 'SameSite=strict', 'Path=/'):
             self.assertIn(flag, device_header)
         session_header = next(h for h in login.headers.get_list('set-cookie') if h.startswith(COOKIE + '='))
-        self.assertNotIn('Max-Age', session_header)
+        self.assertIn('Max-Age=2592000', session_header)
+        for flag in ('HttpOnly', 'Secure', 'SameSite=strict', 'Path=/'):
+            self.assertIn(flag, session_header)
+        deadline = now + REMEMBER_SECONDS
+        self.assertEqual(login.json()['session_expires_at'], deadline)
+        self.client.cookies.jar.clear_session_cookies()
+        with patch('food_compositor.accounts.time.time', return_value=now + 10 * 86400):
+            active = self.client.get('/api/auth/session')
+            self.assertEqual(active.json(), login.json())
+            self.assertNotIn('set-cookie', active.headers)
         device = self.client.cookies.get(DEVICE)
         self.assertNotIn(device.encode(), self.path.read_bytes())
         self.assertIsNone(self.store.session(device))
@@ -235,15 +352,23 @@ class AccountTest(unittest.TestCase):
 
         browser = self.make_client()
         browser.cookies.set(DEVICE, device, domain='workbench.test')
-        self.assertEqual(browser.get('/api/auth/session').json(), {'account': None, 'remembered': login.json()['account']})
+        with patch('food_compositor.accounts.time.time', return_value=deadline - 1234):
+            automatic = browser.get('/api/auth/session')
+            self.assertEqual(automatic.json(), login.json())
+            self.assertIn('Max-Age=1234', automatic.headers['set-cookie'])
+            self.assertNotIn(DEVICE + '=', automatic.headers['set-cookie'])
+            self.assertEqual(self.store.session_details(browser.cookies.get(COOKIE))['expires_at'], deadline)
         self.assertEqual(browser.post('/api/auth/resume/alice', json={}, headers={'origin': 'https://other.test'}).status_code, 403)
         self.assertEqual(browser.post('/api/auth/resume/someone', json={}).status_code, 401)
         with patch('food_compositor.accounts.time.time', return_value=now + REMEMBER_SECONDS - 1):
             resumed = browser.post('/api/auth/resume/alice', json={})
             self.assertEqual(resumed.status_code, 200)
+            self.assertIn('Max-Age=1;', resumed.headers['set-cookie'])
             self.assertEqual(browser.get('/api/auth/session').json()['account'], login.json()['account'])
             self.assertFalse(any(h.startswith(DEVICE + '=') for h in resumed.headers.get_list('set-cookie')))
         with patch('food_compositor.accounts.time.time', return_value=now + REMEMBER_SECONDS):
+            self.assertIsNone(self.store.session(self.client.cookies.get(COOKIE)))
+            self.assertIsNone(self.store.remembered_account(device))
             self.assertEqual(browser.get('/api/auth/session').json(), {'account': None, 'remembered': None})
             self.assertEqual(browser.post('/api/auth/resume/alice', json={}).status_code, 401)
 
@@ -276,6 +401,12 @@ class AccountTest(unittest.TestCase):
         result = self.client.post('/api/auth/login', json={'username': 'alice', 'password': PASSWORD, 'remember_device': False})
         self.assertEqual(result.status_code, 200)
         self.assertIsNone(result.json()['remembered'])
+        main = next(h for h in result.headers.get_list('set-cookie') if h.startswith(COOKIE + '='))
+        self.assertNotIn('Max-Age', main)
+        self.assertNotIn('expires=', main.lower())
+        self.assertAlmostEqual(result.json()['session_expires_at'], time.time() + SESSION_SECONDS, delta=2)
+        self.client.cookies.jar.clear_session_cookies()
+        self.assertIsNone(self.client.get('/api/auth/session').json()['account'])
         self.assertIsNone(self.store.remembered_account(old))
         self.assertIsNone(self.client.cookies.get(DEVICE))
         self.login()
@@ -294,7 +425,7 @@ class AccountTest(unittest.TestCase):
             db.execute('INSERT INTO account_sessions SELECT token_hash, account_id, expires_at FROM original_sessions')
             db.execute('DROP TABLE original_sessions')
             db.execute('DROP TABLE remembered_devices')
-        self.assertEqual(self.client.get('/api/auth/session').json(), {'account': login.json()['account'], 'remembered': None})
+        self.assertEqual(self.client.get('/api/auth/session').json(), {**login.json(), 'remembered': None})
         self.login()
         self.assertEqual(self.client.post('/api/auth/resume/alice', json={}).status_code, 200)
 

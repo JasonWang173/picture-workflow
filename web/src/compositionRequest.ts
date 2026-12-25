@@ -1,3 +1,4 @@
+import { apiFetch, sendUpload } from './authEvents'
 import { taskDelay } from './taskRecovery'
 
 export type SubmissionProgress = {
@@ -57,7 +58,7 @@ export function uploadCompositionFile(url: string, file: Blob, onBytes: (loaded:
     request.onabort = () => finish('上传已取消')
     if (signal.aborted) { finish('上传已取消'); return }
     signal.addEventListener('abort', abort, { once: true })
-    request.send(file)
+    sendUpload(request, file)
   })
 }
 
@@ -117,7 +118,7 @@ export function submitComposition(body: FormData, onProgress: (progress: Submiss
     onProgress({ stage: 'uploading', loaded, total })
     if (signal?.aborted) { fail('上传已取消'); return }
     signal?.addEventListener('abort', abort, { once: true })
-    request.send(body)
+    sendUpload(request, body)
   })
 }
 
@@ -135,7 +136,7 @@ export class CompositionTask {
   constructor(private onCancelError: (message: string) => void, batch: BatchSubmission | null = null) { this.batch = batch }
 
   async beginProgressive(body: FormData, onProgress: (progress: SubmissionProgress | null) => void): Promise<BatchSubmission> {
-    const response = await fetch('/api/batches/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) })
+    const response = await apiFetch('/api/batches/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) })
     if (!response.ok) throw new Error('任务创建失败，请重试')
     const reserved = await response.json() as BatchSubmission
     if (!/^[a-f0-9]{12}$/.test(reserved.batch_id) || reserved.status_url !== `/api/batches/${reserved.batch_id}/status`) throw new Error('任务创建失败，请重试')
@@ -173,7 +174,7 @@ export class CompositionTask {
   private async post(action: string, data?: unknown) {
     for (;;) {
       try {
-        const response = await fetch(`/api/batches/${this.batch!.batch_id}/${action}`, {
+        const response = await apiFetch(`/api/batches/${this.batch!.batch_id}/${action}`, {
           method: 'POST', signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(30_000)]),
           ...(data === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
         })
@@ -187,7 +188,7 @@ export class CompositionTask {
         await taskDelay(3000, this.upload.signal)
         if (action === 'start' || action === 'upload-complete') {
           try {
-            const response = await fetch(`${this.batch!.status_url}?summary=true`, {
+            const response = await apiFetch(`${this.batch!.status_url}?summary=true`, {
               signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(15000)]),
             })
             if (response.ok) {
@@ -235,7 +236,7 @@ export class CompositionTask {
           for (;;) {
             await taskDelay(3000, this.upload.signal)
             try {
-              const response = await fetch(`/api/batches/${this.batch!.batch_id}/uploads`, { signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(15000)]) })
+              const response = await apiFetch(`/api/batches/${this.batch!.batch_id}/uploads`, { signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(15000)]) })
               if (!response.ok) throw new UploadRequestError('上传任务已结束或暂时不可用', response.status)
               const received = await response.json() as Record<string, number[]>
               if (!Array.isArray(received[kind])) throw new Error('上传状态不完整')
@@ -274,7 +275,7 @@ export class CompositionTask {
   }
 
   async begin(body: FormData, onProgress: (progress: SubmissionProgress) => void) {
-    const response = await fetch('/api/batches/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) })
+    const response = await apiFetch('/api/batches/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) })
     if (!response.ok) throw new Error('任务创建失败，请重试')
     const reserved = await response.json() as BatchSubmission
     if (!/^[a-f0-9]{12}$/.test(reserved.batch_id) || reserved.status_url !== `/api/batches/${reserved.batch_id}/status`) throw new Error('任务创建失败，请重试')
@@ -294,7 +295,7 @@ export class CompositionTask {
     this.cancellationRequested = true
     this.upload.abort()
     if (!this.batch || this.cancelPending) return
-    this.cancelPending = fetch(`/api/batches/${this.batch.batch_id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(15_000) })
+    this.cancelPending = apiFetch(`/api/batches/${this.batch.batch_id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(15_000) })
       .then(async (response) => {
         if (!response.ok) throw new Error()
       })

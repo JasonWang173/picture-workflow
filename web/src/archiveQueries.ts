@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 import { useEffect, useSyncExternalStore } from 'react'
 import type { ArchiveEntry } from './compositionArchiveStore'
 import { currentDirectory, forgetDirectories, readDirectory, saveDirectory } from './archiveDirectoryCache'
@@ -13,7 +14,7 @@ const refreshInterval = 60_000
 let warmKey: string | null = null
 
 export async function checkArchiveVersion(signal: AbortSignal) {
-  const response = await fetch('/api/composition-archive/version', { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) })
+  const response = await apiFetch('/api/composition-archive/version', { signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) })
   if (!response.ok) throw new Error('Archive version unavailable')
   const { version } = await response.json() as { version: string | null }
   if (version !== null && (typeof version !== 'string' || !/^[a-f0-9]{32}$/.test(version))) throw new Error('Invalid archive version')
@@ -101,7 +102,7 @@ export function readArchiveQuery(key: string | null, force: boolean | 'refresh' 
   if (visibleCount > 20) requestParams.set('limit', String(Math.min(100, visibleCount)))
   const timeout = AbortSignal.timeout(20_000)
   const signal = backgroundSignal ? AbortSignal.any([backgroundSignal, timeout]) : timeout
-  query.pending = fetch(`/api/composition-archive?${requestParams}`, { signal })
+  query.pending = apiFetch(`/api/composition-archive?${requestParams}`, { signal })
     .then(async (response) => {
       if (revision !== query.revision || backgroundSignal?.aborted) return
       if (!response.ok) {
@@ -137,7 +138,7 @@ export function readArchiveQuery(key: string | null, force: boolean | 'refresh' 
         const next = new URLSearchParams(requestParams)
         next.set('cursor', data.next_cursor)
         next.set('limit', String(Math.min(100, Math.max(20, visibleCount - (data.items?.length || 0)))))
-        const continuation = await fetch(`/api/composition-archive?${next}`, { signal })
+        const continuation = await apiFetch(`/api/composition-archive?${next}`, { signal })
         if (!continuation.ok) throw new Error('空间站读取失败，请重试')
         const page = await continuation.json() as Result
         if (revision !== query.revision || backgroundSignal?.aborted) return

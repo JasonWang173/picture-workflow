@@ -1,12 +1,13 @@
+import { apiFetch, sendUpload } from './authEvents'
 export type UploadProgress = { loaded: number; total: number | null; preparing: boolean }
 export type RecentConversion = { id: string; frames: Record<string, number> }
 
-const recentKey = 'picture-workflow.recent-conversion.v1'
+const recentKey = (username: string) => 'picture-workflow.recent-conversion.v1' + (username ? ':' + username : '')
 const isJobId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{16}$/.test(id)
 
-export function loadRecentConversion(): RecentConversion | null {
+export function loadRecentConversion(username = ''): RecentConversion | null {
   try {
-    const recent = JSON.parse(localStorage.getItem(recentKey) || 'null')
+    const recent = JSON.parse(localStorage.getItem(recentKey(username)) || 'null')
     if (!isJobId(recent?.id)) return null
     const entries = Object.entries(recent.frames || {}).filter((entry): entry is [string, number] => {
       const [index, frame] = entry
@@ -16,12 +17,12 @@ export function loadRecentConversion(): RecentConversion | null {
   } catch { return null }
 }
 
-export function saveRecentConversion(recent: RecentConversion) {
-  try { localStorage.setItem(recentKey, JSON.stringify(recent)) } catch { /* Storage may be disabled. */ }
+export function saveRecentConversion(recent: RecentConversion, username = '') {
+  try { localStorage.setItem(recentKey(username), JSON.stringify(recent)) } catch { /* Storage may be disabled. */ }
 }
 
-export function forgetRecentConversion(id: string) {
-  try { if (loadRecentConversion()?.id === id) localStorage.removeItem(recentKey) } catch { /* Storage may be disabled. */ }
+export function forgetRecentConversion(id: string, username = '') {
+  try { if (loadRecentConversion(username)?.id === id) localStorage.removeItem(recentKey(username)) } catch { /* Storage may be disabled. */ }
 }
 
 export class ConversionRequestError extends Error {
@@ -41,7 +42,7 @@ export class ConversionTask {
   private pendingCancel: Promise<void> | null = null
 
   async upload(files: File[], outputFormat: 'jpeg' | 'png', onProgress: (value: UploadProgress) => void, onReserved?: (id: string) => void) {
-    const reserve = await conversionResponse(await fetch('/api/converter/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) }))
+    const reserve = await conversionResponse(await apiFetch('/api/converter/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) }))
     if (!isJobId(reserve?.id)) throw new Error('服务器未返回有效转换任务')
     this.id = reserve.id
     onReserved?.(reserve.id)
@@ -77,7 +78,7 @@ export class ConversionTask {
           resolve()
         }
         onProgress({ loaded: 0, total: null, preparing: false })
-        xhr.send(body)
+        sendUpload(xhr, body)
       })
     } catch (error) {
       if (!this.requestedCancel) throw error
@@ -93,7 +94,7 @@ export class ConversionTask {
     this.uploadRequest?.abort()
     if (!this.id) return Promise.resolve()
     if (this.pendingCancel) return this.pendingCancel
-    this.pendingCancel = fetch(`/api/converter/${this.id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(15_000) })
+    this.pendingCancel = apiFetch(`/api/converter/${this.id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(15_000) })
       .then(conversionResponse).then(() => undefined).finally(() => { this.pendingCancel = null })
     return this.pendingCancel
   }

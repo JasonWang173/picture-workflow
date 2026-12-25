@@ -1,3 +1,4 @@
+import type { Account } from './authEvents'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   acceptMedia, beijingDay, blankGroup, buildPlan, collectFiles, emptySession, extension, fieldProblems, filename,
@@ -47,8 +48,8 @@ function nextDayDelay() {
   return 86400000 - (Date.now() + 8 * 3600000) % 86400000 + 30
 }
 
-export default function NamingTool({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const [session, setSession] = useState<Session>(restore)
+export default function NamingTool({ account, open, onClose }: { account: Account; open: boolean; onClose: () => void }) {
+  const [session, setSession] = useState<Session>(() => restore(account.username))
   const [today, setToday] = useState(beijingDay)
   const [busy, setBusy] = useState('')
   const [progress, setProgress] = useState(0)
@@ -150,7 +151,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
     setError('')
     setNotice('')
     setSession(next)
-    setMemoryOK(remember(next))
+    setMemoryOK(remember(next, account.username))
   }
 
   function update(values: Partial<Group>) {
@@ -261,7 +262,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
           const approved = result.retry.approval
           setUndo(undefined)
           setSession(approved.session)
-          setMemoryOK(remember(approved.session))
+          setMemoryOK(remember(approved.session, account.username))
           setReport({ ...report, approval: approved })
         }
         setRetry(result.retry)
@@ -350,7 +351,7 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
       setInPlace(undefined)
       if (result.completed) {
         setSession(result.session)
-        setMemoryOK(remember(result.session))
+        setMemoryOK(remember(result.session, account.username))
       }
       if (result.error) {
         setError(`${action}已停止，完成 ${result.completed} / ${plan.pairs.length} 个。 ${result.error}`)
@@ -409,12 +410,12 @@ export default function NamingTool({ open, onClose }: { open: boolean; onClose: 
     <header className="nm-header">
       <span className="nm-mark"><TagIcon /></span>
       <h2 id="nm-title">命名器</h2>
-      <span className="nm-local">仅在本机处理</span>
+      <span className="nm-local">{account.username} · 仅在本机处理</span>
       <button type="button" className="nm-close" onClick={close} disabled={!!busy} aria-label="关闭命名器">×</button>
     </header>
     {!session.type ? <div className="nm-choose">
       <h3>选择命名类型</h3>
-      <button className="nm-rule" onClick={() => { change({ ...session, type: namingType }); focusProduct() }}>
+      <button className="nm-rule" onClick={() => { change({ ...session, type: namingType, draft: blankGroup(account.username) }); focusProduct() }}>
         <span><strong>{namingType}</strong><small>按商品分别编号，保留文件原格式</small></span>
         <b aria-hidden="true">→</b>
       </button>

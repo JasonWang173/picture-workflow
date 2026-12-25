@@ -7,7 +7,8 @@ const names = {
   cancelled: '已取消', done: '已完成', failed: '未完成',
 }
 
-export function StudioRecent({ close, restore, hours }: {
+export function StudioRecent({ username, close, restore, hours }: {
+  username: string
   close: () => void; restore: (id: string) => void; hours: number
 }) {
   const [rows, setRows] = useState<StudioBatchStatus[]>()
@@ -16,7 +17,7 @@ export function StudioRecent({ close, restore, hours }: {
     const controller = new AbortController()
     void (async () => {
       const result: StudioBatchStatus[] = []
-      for (const id of recentBatchIds()) {
+      for (const id of recentBatchIds(username)) {
         try {
           const row = await fetchStudioBatchStatus(id, controller.signal, undefined, 'summary')
           result.push(row)
@@ -28,7 +29,7 @@ export function StudioRecent({ close, restore, hours }: {
       if (!controller.signal.aborted) setRows(result)
     })()
     return () => controller.abort()
-  }, [])
+  }, [username])
   return (
     <div className="studio-modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) close() }}
       onKeyDown={e => { if (e.key === 'Escape') close() }}>

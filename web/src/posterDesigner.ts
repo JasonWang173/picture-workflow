@@ -1,3 +1,4 @@
+import { apiFetch } from './authEvents'
 import type { PosterPresetRecord } from './studioRequest'
 import { validateCanvasDimensions, type BlankCanvasSpec } from './studioCanvas'
 import {
@@ -185,7 +186,7 @@ export async function buildPosterBatchSubmission(pages: PosterPage[], tempFiles:
       if (sourceType === 'logo' && logoId) {
         original = downloaded.get(logoId)
         if (!original) {
-          const response = await fetch('/api/studio/logos/' + encodeURIComponent(logoId) + '/file', { signal })
+          const response = await apiFetch('/api/studio/logos/' + encodeURIComponent(logoId) + '/file', { signal })
           if (!response.ok) throw new Error('读取图片库背景失败，请重新选择图片')
           original = await response.blob()
           downloaded.set(logoId, original)

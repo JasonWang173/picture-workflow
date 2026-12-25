@@ -1,3 +1,4 @@
+import { apiFetch, type Account } from './authEvents'
 import { useEffect, useRef, useState } from 'react'
 import { archiveEndpoint as endpoint, checkArchiveResponse, updateArchiveRecords, type ArchiveEntry } from './compositionArchiveStore'
 import { archiveBatchLabel, historyTimeFormat } from './compositionArchiveFolders'
@@ -12,7 +13,8 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 })
 const savedTimeFormat = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
 
-export function CompositionArchive({ onClose, onPreview }: {
+export function CompositionArchive({ account, onClose, onPreview }: {
+  account: Account
   onClose: () => void
   onPreview: (image: { url: string; name: string }) => void
 }) {
@@ -58,7 +60,7 @@ export function CompositionArchive({ onClose, onPreview }: {
     try {
       const restoring = destination === 'history'
       const ref = entry.archive_key || entry.id
-      const response = await fetch(restoring ? `${endpoint}/${ref}/restore` : `${endpoint}/${ref}`,
+      const response = await apiFetch(restoring ? `${endpoint}/${ref}/restore` : `${endpoint}/${ref}`,
         { method: restoring ? 'POST' : 'DELETE' })
       await checkArchiveResponse(response, '操作失败，请重试')
       const { item } = await response.json() as { item: ArchiveEntry }
@@ -75,7 +77,7 @@ export function CompositionArchive({ onClose, onPreview }: {
       <section className="lightbox-panel archive-panel" role="dialog" aria-modal="true" aria-labelledby="archive-title">
         <header className="archive-header">
           <div className="archive-heading"><span className="archive-symbol" aria-hidden="true"><i /><i /><i /><i /></span>
-            <div><h2 id="archive-title">合成空间站</h2><p>所有设备共享素材 · 保留 7 天</p></div></div>
+            <div><h2 id="archive-title">合成空间站</h2><p>{account.username} · 团队共享素材 · 保留 7 天</p></div></div>
           <button className="lightbox-close" type="button" onClick={onClose} aria-label="关闭合成空间站" autoFocus>×</button>
         </header>
         <div className="archive-toolbar">

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import io
 import json
@@ -10,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 import httpx
 from PIL import Image
 
@@ -49,7 +51,7 @@ class ProgressiveUploadTest(unittest.TestCase):
         for mock in self.patches:
             mock.start()
         server.app.middleware_stack = None
-        self.client = TestClient(server.app)
+        self.client = authenticated_client(self)
         self.content = io.BytesIO()
         Image.new('RGB', (80, 100), 'red').save(self.content, 'PNG')
         self.content = self.content.getvalue()
@@ -176,7 +178,7 @@ class ProgressiveUploadTest(unittest.TestCase):
                 self.assertFalse((directory / 'work' / 'product-0003.png').exists())
                 self.wait_for(task, lambda s: s['done'] == 2)
                 yield third[19:]
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://testserver',
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url=self.client.base_url,
                                          cookies=dict(self.client.cookies)) as client:
                 return await client.put(f"/api/batches/{task['batch_id']}/file-groups/products?indices=2,3", content=chunks())
         response = asyncio.run(check())
@@ -198,7 +200,7 @@ class ProgressiveUploadTest(unittest.TestCase):
         self.assertFalse((directory / 'work' / 'product-0002.png').exists())
         with patch.object(server, 'MAX_UPLOAD_GROUP_BYTES', len(self.content)):
             self.assertEqual(self.client.put(url + '2,3', content=self.content * 2).status_code, 413)
-        stranger = TestClient(server.app)
+        stranger = authenticated_client(self, 'other')
         self.assertEqual(stranger.put(url + '2,3', content=self.content * 2).status_code, 404)
         stranger.close()
         with patch.object(server, 'ensure_space', side_effect=StorageFull('磁盘不足')):
@@ -231,7 +233,7 @@ class ProgressiveUploadTest(unittest.TestCase):
                 self.wait_for(task, lambda s: s['done'] == 2)
                 self.client.post(f"/api/batches/{task['batch_id']}/cancel")
                 yield self.content[20:]
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://testserver',
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url=self.client.base_url,
                                          cookies=dict(self.client.cookies)) as client:
                 return await client.put(f"/api/batches/{task['batch_id']}/file-groups/products?indices=2,3", content=chunks())
         self.assertEqual(asyncio.run(check()).status_code, 409)
@@ -282,7 +284,7 @@ class ProgressiveUploadTest(unittest.TestCase):
                 self.assertTrue((directory / 'incoming' / 'products-1.part').exists())
                 self.client.post(f"/api/batches/{task['batch_id']}/cancel")
                 yield self.content[20:]
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url='http://testserver',
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url=self.client.base_url,
                                          cookies=dict(self.client.cookies)) as client:
                 return await client.put(f"/api/batches/{task['batch_id']}/files/products/1", content=chunks())
         self.assertEqual(asyncio.run(check()).status_code, 409)
@@ -291,7 +293,7 @@ class ProgressiveUploadTest(unittest.TestCase):
 
     def test_uploads_and_plans_cannot_cross_workspace_and_disk_guard_is_kept(self):
         task = self.plan()
-        stranger = TestClient(server.app)
+        stranger = authenticated_client(self, 'other')
         self.assertEqual(stranger.put(f"/api/batches/{task['batch_id']}/files/products/1", content=self.content).status_code, 404)
         self.assertEqual(stranger.post(f"/api/batches/{task['batch_id']}/start").status_code, 404)
         stranger.close()

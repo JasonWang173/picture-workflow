@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import tempfile
 import threading
@@ -11,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 from PIL import Image
 
 import server
@@ -160,12 +163,13 @@ class ConversionAPITest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
-        self.jobs = ConversionJobs(self.root, server._workspace_owner, server._write_upload)
+        self.jobs = ConversionJobs(self.root, server._workspace_owner, server._write_upload, get_username=server._request_username)
         app = FastAPI()
         app.include_router(self.jobs.router)
         app.add_middleware(RequestLimits, storage=self.root)
-        self.client = TestClient(app)
-        self.other = TestClient(app)
+        app.add_middleware(server.RequireAccount)
+        self.client = authenticated_client(self, app=app)
+        self.other = authenticated_client(self, 'other', app=app)
         self.executor = ThreadPoolExecutor(max_workers=2)
         def submit(function, *args, estimated_bytes=None, cancel_check=None, **kwargs):
             if cancel_check:
@@ -294,7 +298,7 @@ class ConversionAPITest(unittest.TestCase):
         with patch('food_compositor.conversion_api.worker_count', return_value=1), patch('food_compositor.conversion_api.convert_image', side_effect=convert), ThreadPoolExecutor(max_workers=1) as caller:
             result = caller.submit(self.client.post, '/api/converter/start', json={'id': job, 'frames': {}})
             self.assertTrue(started.wait(3))
-            owner = TestClient(self.client.app); owner.cookies.update(self.client.cookies)
+            owner = TestClient(self.client.app, base_url='https://workbench.test'); owner.cookies.update(self.client.cookies)
             self.assertEqual(owner.post(f'/api/converter/{job}/cancel').status_code, 200)
             result.result(timeout=4)
             owner.close()
@@ -331,7 +335,7 @@ class ConversionAPITest(unittest.TestCase):
         with patch('food_compositor.conversion_api.preview_frame', side_effect=preview), ThreadPoolExecutor(max_workers=1) as caller:
             result = caller.submit(self.client.get, f'/api/converter/{job}/frame/1/0')
             self.assertTrue(started.wait(3))
-            owner = TestClient(self.client.app); owner.cookies.update(self.client.cookies)
+            owner = TestClient(self.client.app, base_url='https://workbench.test'); owner.cookies.update(self.client.cookies)
             before = time.monotonic()
             self.assertEqual(owner.post(f'/api/converter/{job}/cancel').json()['status'], 'cancelled')
             self.assertLess(time.monotonic()-before, 1)

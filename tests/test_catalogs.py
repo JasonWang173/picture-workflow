@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import io
 import json
@@ -12,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 
 import server
 from food_compositor import composition_archive, oss_rest
@@ -235,14 +237,12 @@ class CatalogCacheTest(unittest.TestCase):
         cache = RecordCache()
         archive = CompositionArchive(storage.bucket, storage.sdk, server.ARCHIVE_PREFIX)
         cache.get(archive._cache_key(None), lambda *_: ([], {}))
-        client = TestClient(server.app)
-        self.addCleanup(client.close)
+        client = authenticated_client(self)
         with patch('food_compositor.composition_archive._catalogs', cache), \
                 patch.object(server, '_oss_bucket', return_value=storage.bucket), \
                 patch.object(server, '_oss_sdk', return_value=storage.sdk), \
                 patch.object(CompositionArchive, 'list', side_effect=AssertionError('version must not list')), \
                 patch.object(storage.bucket, 'get_object', side_effect=AssertionError('no OSS')):
-            # Use no cookies; version information follows the public archive policy.
             response = client.get('/api/composition-archive/version')
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers['Cache-Control'], 'no-store')
@@ -368,8 +368,7 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
 
     def test_catalog_build_tells_public_and_legacy_browser_clients_to_retry(self):
         storage = FakeStorage()
-        client = TestClient(server.app)
-        self.addCleanup(client.close)
+        client = authenticated_client(self)
         with patch.object(server, '_oss_bucket', return_value=storage.bucket), patch.object(server, '_oss_sdk', return_value=storage.sdk), \
                 patch.object(CompositionArchive, 'list', side_effect=CatalogPending()) as listing:
             pending = client.get('/api/composition-archive?view=batch_folders&scope=browser')
@@ -382,11 +381,8 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
 
     def test_history_orders_existing_batches_and_pages_by_beijing_day_and_entry_time(self):
         storage = FakeStorage()
-        client = TestClient(server.app)
-        self.addCleanup(client.close)
-        token = '2' * 64
-        client.cookies.set(server.WORKSPACE_COOKIE, token)
-        owner = hashlib.sha256(token.encode()).hexdigest()
+        client = authenticated_client(self)
+        owner = hashlib.sha256(b'account:zs').hexdigest()
         endpoint = '/api/composition-archive'
         expires = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
         folder = '2026-11-24-zs（10）'
@@ -460,10 +456,8 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
 
     def test_folders_pages_and_concurrent_delete_do_not_skip_records(self):
         storage = FakeStorage()
-        client = TestClient(server.app)
-        token = '1' * 64
-        client.cookies.set(server.WORKSPACE_COOKIE, token)
-        owner = hashlib.sha256(token.encode()).hexdigest()
+        client = authenticated_client(self)
+        owner = hashlib.sha256(b'account:zs').hexdigest()
         today = datetime.now(timezone.utc)
         day = today.astimezone(timezone(timedelta(hours=8))).date().isoformat()
         for index in range(1, 6):
@@ -483,11 +477,11 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             self.assertEqual(client.get('/api/composition-archive', params={'view': 'page', 'section': 'trash', 'cursor': first['next_cursor']}).status_code, 400)
             self.assertEqual(client.get('/api/composition-archive', params={'view': 'page', 'cursor': '!'}).status_code, 400)
             self.assertEqual(client.get('/api/composition-archive?view=folders').json()['folders'][0]['count'], 4)
-            with TestClient(server.app) as other:
+            with authenticated_client(self, 'other') as other:
                 self.assertEqual(other.get('/api/composition-archive?view=folders').json()['folders'], [{'day': day, 'count': 4}])
                 self.assertEqual(other.get('/api/composition-archive?view=folders&scope=browser').json()['folders'], [])
 
-    def test_public_devices_share_history_pages_images_and_mutations_without_merging_equal_ids(self):
+    def test_team_devices_share_history_pages_images_and_mutations_without_merging_equal_ids(self):
         storage = FakeStorage()
         now = datetime.now(timezone.utc)
         entry_id = 'a' * 12 + '-000000001'
@@ -500,12 +494,8 @@ class ArchiveDatesAndPagesTest(unittest.TestCase):
             storage.put(f'{server.ARCHIVE_PREFIX}{owner}/{entry_id}.jpg', f'image-{i}')
         storage.put(f'{server.ARCHIVE_PREFIX}{owners[0]}/aaaaaaaaaaaa-000000002.json', json.dumps({
             **record, 'id': 'aaaaaaaaaaaa-000000002', 'expires_at': (now-timedelta(seconds=1)).isoformat()}))
-        desktop = TestClient(server.app, base_url='https://workbench.test')
-        mobile = TestClient(server.app, base_url='https://workbench.test')
-        self.addCleanup(desktop.close)
-        self.addCleanup(mobile.close)
-        desktop.cookies.set(server.WORKSPACE_COOKIE, '1' * 64)
-        mobile.cookies.set(server.WORKSPACE_COOKIE, '2' * 64)
+        desktop = authenticated_client(self)
+        mobile = authenticated_client(self, 'other')
         endpoint = '/api/composition-archive'
         with patch.object(server, '_oss_bucket', return_value=storage.bucket), patch.object(server, '_oss_sdk', return_value=storage.sdk):
             first = desktop.get(endpoint, params={'view': 'page', 'scope': 'team', 'limit': 1}).json()

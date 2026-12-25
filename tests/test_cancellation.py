@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import io
 import json
 import tempfile
@@ -8,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 from PIL import Image
 
 import server
@@ -23,7 +25,7 @@ class BatchCancellationTest(unittest.TestCase):
         self.patch = patch.object(server, 'BATCH_ROOT', self.root)
         self.patch.start()
         server.app.middleware_stack = None
-        self.client = TestClient(server.app)
+        self.client = authenticated_client(self)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.runner = ThreadPoolExecutor(max_workers=1)
         self.started = threading.Event()
@@ -80,7 +82,7 @@ class BatchCancellationTest(unittest.TestCase):
     def test_cancel_before_upload_is_idempotent_and_prevents_late_submission(self):
         task=self.client.post('/api/batches/reserve').json()
         url=f"/api/batches/{task['batch_id']}/cancel"
-        self.assertEqual(TestClient(server.app).post(url).status_code,404)
+        self.assertEqual(authenticated_client(self, 'other').post(url).status_code,404)
         self.assertEqual(self.client.post(url).json()['status'],'cancelled')
         self.assertEqual(self.client.post(url).json()['status'],'cancelled')
         content=io.BytesIO()

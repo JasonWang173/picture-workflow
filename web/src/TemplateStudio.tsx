@@ -1,3 +1,4 @@
+import { apiFetch, type Account } from './authEvents'
 import {
   ArrowLeft, BookmarkPlus, Crop, Download, FileOutput, FolderOpen,
   Grid2X2, History, ImagePlus, Images, Layers3, Minimize2, PanelRight, Redo2,
@@ -138,6 +139,7 @@ interface StudioQueueImage extends StudioInput {
 }
 
 export interface TemplateStudioProps {
+  account: Account
   open: boolean
   onClose: () => void
   workbenchBusy?: boolean
@@ -163,7 +165,7 @@ function editorRecipe(recipe: StudioRecipe) {
 }
 
 export default function TemplateStudio({
-  open: studioOpen = true, onClose, workbenchBusy = false, workbenchProductCount = 0, workbenchTemplateCount = 0, onImportFromStudio,
+  account, open: studioOpen = true, onClose, workbenchBusy = false, workbenchProductCount = 0, workbenchTemplateCount = 0, onImportFromStudio,
 }: TemplateStudioProps) {
   const [studioMode, setStudioMode] = useState<'batch' | 'poster'>('batch')
   const [posterMounted, setPosterMounted] = useState(false)
@@ -428,7 +430,7 @@ export default function TemplateStudio({
 
   useEffect(() => {
     const controller = new AbortController()
-    fetch('/api/studio/limits', { signal: controller.signal }).then(async response => {
+    apiFetch('/api/studio/limits', { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error()
       setLimits(await response.json())
     }).catch(() => {
@@ -1408,7 +1410,7 @@ export default function TemplateStudio({
         signal: controller.signal,
         onBatchCreated: (id) => {
           batchIdRef.current = id
-          rememberBatch(id)
+          rememberBatch(id, account.username)
         },
         onUploadProgress: (done, total) => setBatchUploadProgress({ done, total }),
         onStatusUpdate: (st) => setBatchStatus(st),
@@ -2696,7 +2698,7 @@ export default function TemplateStudio({
       </dialog>}
 
       {/* Save All */}
-      {recentOpen && <StudioRecent close={() => setRecentOpen(false)} restore={id => void restoreBatch(id)}
+      {recentOpen && <StudioRecent username={account.username} close={() => setRecentOpen(false)} restore={id => void restoreBatch(id)}
         hours={limits?.retention_hours ?? 24} />}
       {open && (saveAllOpen || resultExportOpen) && (
         <StudioExport intent={exportIntent} select={intent => { setError(''); setExportIntent(intent) }}
@@ -2785,7 +2787,7 @@ export default function TemplateStudio({
         </StudioExport>
       )}
     </div>
-    {posterMounted && <PosterDesigner open={studioOpen && studioMode === 'poster'} modes={modes} onClose={onClose}
+    {posterMounted && <PosterDesigner account={account} open={studioOpen && studioMode === 'poster'} modes={modes} onClose={onClose}
       fonts={fonts} defaultFontId={defaultFontId} fontStates={fontStates} loadFont={loadFont}
       logos={logos} saveLogo={savePublicLogo} removeLogo={removePublicLogo} limits={limits}
       workbenchBusy={workbenchBusy} workbenchProductCount={workbenchProductCount}

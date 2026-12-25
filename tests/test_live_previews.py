@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import tempfile
 import threading
@@ -8,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from auth_helpers import authenticated_client
 from PIL import Image, ImageDraw
 
 import server
@@ -22,7 +24,7 @@ class LivePreviewTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         server.app.middleware_stack = None
-        self.client = TestClient(server.app)
+        self.client = authenticated_client(self)
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.runner = ThreadPoolExecutor(max_workers=1)
         self.remaining_started = threading.Event()
@@ -103,7 +105,7 @@ class LivePreviewTest(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertIn('private', response.headers['Cache-Control'])
             previews.append(response.content)
-        with closing(TestClient(server.app)) as stranger:
+        with closing(authenticated_client(self, 'other')) as stranger:
             self.assertEqual(stranger.get(status['previews'][0]['url']).status_code, 404)
         self.assertEqual(self.client.get(f"/api/batches/{task['batch_id']}/previews/99").status_code, 404)
         self.release.set()
@@ -125,7 +127,7 @@ class LivePreviewTest(unittest.TestCase):
         self.assertTrue(self.remaining_started.wait(3))
         url = f"/api/batches/{task['batch_id']}/templates/2/stop"
         # A second browser must not run the server startup/restart hook.
-        with closing(TestClient(server.app)) as stranger:
+        with closing(authenticated_client(self, 'other')) as stranger:
             self.assertEqual(stranger.post(url).status_code, 404)
         self.assertEqual(self.client.post(url, headers={'origin': 'https://example.org'}).status_code, 403)
         self.assertEqual(self.client.post(url.replace('/2/', '/99/')).status_code, 404)
@@ -200,7 +202,7 @@ class LivePreviewTest(unittest.TestCase):
             self.assertEqual(self.client.get(url, headers=conditional).status_code, 304)
             self.assertEqual(self.client.get(status['images'][1]['url']).status_code, 200)
             self.assertEqual(reads.call_count, 1)
-        with closing(TestClient(server.app)) as stranger:
+        with closing(authenticated_client(self, 'other')) as stranger:
             self.assertEqual(stranger.get(url, headers=conditional).status_code, 404)
         current = server._read_batch_status(directory)
         current['images'].pop(0)
