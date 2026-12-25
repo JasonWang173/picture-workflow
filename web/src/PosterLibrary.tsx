@@ -1,6 +1,6 @@
 import { BookmarkPlus, Eye, EyeOff, ImagePlus, Plus, Search, Trash2, Upload, X } from 'lucide-react'
 import { useLayoutEffect, useRef, useState } from 'react'
-import { PosterThumbnail, type PosterResources } from './PosterCanvas'
+import { PosterThumbnail, type CheckerTone, type PosterResources } from './PosterCanvas'
 import type { PosterPage } from './posterDesigner.ts'
 import type { PosterPresetRecord, StudioLogoRecord } from './studioRequest'
 
@@ -57,8 +57,9 @@ export function PresetDialog({ page, original, close, save }: {
   </dialog>
 }
 
-export function PresetPanel({ presets, resources, logos, canPage, save, apply, remove, issue }: {
+export function PresetPanel({ presets, resources, checkerTone, logos, canPage, save, apply, remove, issue }: {
   presets: PosterPresetRecord[]; resources: PosterResources; logos: StudioLogoRecord[]
+  checkerTone: CheckerTone
   canPage: boolean; save: () => void; apply: (preset: PosterPresetRecord, insert: boolean) => void
   remove: (preset: PosterPresetRecord) => void; issue: string
 }) {
@@ -68,7 +69,9 @@ export function PresetPanel({ presets, resources, logos, canPage, save, apply, r
     {issue ? <small role="alert" className="poster-error">{issue}</small> : !presets.length &&
       <small>保存尺寸、底色和可编辑图层，下次直接套用。</small>}
     {presets.map(p => <article key={p.id} className="poster-preset-card">
-      <div className="poster-preset-sample"><PosterThumbnail page={p} resources={resources} /></div>
+      <div className="poster-preset-sample" data-checker={checkerTone}>
+        <PosterThumbnail page={p} resources={resources} checkerTone={checkerTone} />
+      </div>
       <div className="poster-preset-title">
         <strong title={p.name}>{p.name}</strong>
         <button className="studio-icon" type="button" title="删除" aria-label={'删除预设 ' + p.name}

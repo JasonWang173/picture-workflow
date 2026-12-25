@@ -23,7 +23,7 @@ import type { TemplateStudioProps } from './TemplateStudio'
 import { StudioLayers } from './StudioLayers'
 import { StudioTextPanel } from './StudioTextPanel'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
-import { PosterCanvas, PosterThumbnail } from './PosterCanvas'
+import { PosterCanvas, PosterThumbnail, type CheckerTone } from './PosterCanvas'
 import { PosterExport } from './PosterExport'
 import { ImageLibrary, PhotoPanel, PresetDialog, PresetPanel, SwitchTabs, type BackgroundImage, type ReferencePhoto } from './PosterLibrary'
 import { usePosterImages, usePosterPresets } from './usePosterPresets'
@@ -112,6 +112,16 @@ function CanvasProperties({ page, update, photo, onColor }: {
   </aside>
 }
 
+const checkerKey = 'poster-designer.checker-tone'
+
+function readCheckerTone(): CheckerTone {
+  try {
+    const tone = localStorage.getItem(checkerKey)
+    if (tone === 'light' || tone === 'dark') return tone
+  } catch { /* Storage can be disabled. */ }
+  return 'medium'
+}
+
 export default function PosterDesigner(props: Props) {
   const { open, onClose, modes, fonts, fontStates, defaultFontId, loadFont, logos, limits } = props
   const [history, setHistory] = useState(createPosterHistory)
@@ -128,6 +138,11 @@ export default function PosterDesigner(props: Props) {
   const [tool, setTool] = useState<Tool>('页面')
   const [properties, setProperties] = useState(true)
   const [snapping, setSnapping] = useState(true)
+  const [checkerTone, setCheckerTone] = useState<CheckerTone>(readCheckerTone)
+  function chooseChecker(tone: CheckerTone) {
+    setCheckerTone(tone)
+    try { localStorage.setItem(checkerKey, tone) } catch { /* Keep this editor's preference in memory. */ }
+  }
   const [exporting, setExporting] = useState(false)
   const [loading, setLoading] = useState(false)
   const busy = loading || exporting
@@ -523,7 +538,7 @@ export default function PosterDesigner(props: Props) {
                     setHistory(h => replaceHistoryPresent(h, { pages, activeId: item.id }))
                     select(null)
                   }}>
-                  <PosterThumbnail page={item} resources={resources}
+                  <PosterThumbnail page={item} resources={resources} checkerTone={checkerTone}
                     backdropImage={visibleBackdrop(item)} />
                   <span>{i + 1}</span>
                 </button>
@@ -538,7 +553,7 @@ export default function PosterDesigner(props: Props) {
               </div>)}
             </div>
           </>}
-          {tool === '预设' && <PresetPanel presets={presets} issue={issue} logos={logos} resources={resources}
+          {tool === '预设' && <PresetPanel presets={presets} issue={issue} logos={logos} resources={resources} checkerTone={checkerTone}
             canPage={canPage} save={() => setSaving(true)} apply={applyPreset} remove={deletePreset} />}
           {tool === '添加' && <SwitchTabs labels={['上传图片', '图片库']} active={Number(library)} choose={n => setLibrary(!!n)} />}
           {tool === '添加' && library && <>
@@ -609,6 +624,7 @@ export default function PosterDesigner(props: Props) {
             }} />}
         </aside>
         <PosterCanvas key={page.id} page={page} resources={resources} selected={selected} selectedBox={selectedBox} select={select}
+          checkerTone={checkerTone} chooseChecker={chooseChecker}
           backdropImage={visibleBackdrop(page)}
           toggleBackdrop={photo && !page.backgroundImage ? togglePhoto : undefined}
           change={change} snap={snapping} pageNumber={index + 1} count={pages.length}

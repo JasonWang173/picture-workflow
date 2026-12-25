@@ -91,6 +91,20 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
     const node = el(selector)
     check(node.clientWidth && node.scrollWidth <= node.clientWidth + 1, 'horizontal overflow in ' + selector)
   }
+  const checkGallery = node => {
+    const style = getComputedStyle(node)
+    check(style.backgroundImage.includes('conic-gradient') && style.backgroundSize === '12px 12px'
+      && style.borderTop === '1px solid rgb(213, 221, 233)', 'library thumbnail shows checker and border')
+  }
+  const checkTone = (tone, color) => {
+    const frame = el('.poster-canvas-frame')
+    const pressed = all('.poster-checker-tones [aria-pressed=true]')
+    check(pressed.length === 1 && pressed[0].querySelector('i').dataset.checker === tone
+      && pressed[0].title === '仅切换透明底预览明暗，不影响导出透明 PNG', 'active checker tone ' + tone)
+    check(frame.dataset.checker === tone && getComputedStyle(frame).backgroundImage.includes(color), 'checker color ' + tone)
+    bounds('.poster-zoom')
+    bounds('.poster-canvas-frame')
+  }
   async function fixture(name, color, stripe = false) {
     const c = document.createElement('canvas')
     c.width = 360
@@ -109,6 +123,19 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   const logos = [{ id: 'brand', name: '品牌', category: 'general', file_url: URL.createObjectURL(product) }]
   const calls = [], presets = [], confirmations = []
   let serial = 0, imported = 0, source, submitted, force = false
+  async function checkTransparentUpload() {
+    const bmp = await createImageBitmap(source)
+    check(source.type === 'image/png' && bmp.width === 1080 && bmp.height === 1920
+      && !submitted.resize_crop && !('checkerTone' in submitted), 'unmodified PNG base and layer overrides')
+    const base = document.createElement('canvas')
+    base.width = bmp.width
+    base.height = bmp.height
+    const ctx = base.getContext('2d')
+    ctx.drawImage(bmp, 0, 0)
+    bmp.close()
+    const rgba = ctx.getImageData(0, 0, base.width, base.height).data
+    check(rgba.every(value => value === 0), 'all uploaded RGBA channels including every alpha byte must be zero')
+  }
   window.confirm = message => {
     confirmations.push(message)
     return !message.includes('强制') || force
@@ -175,11 +202,28 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
     await until(() => canvas()?.clientWidth > 0)
     bounds('.poster-tools')
   }
+  const checkerKey = 'poster-designer.checker-tone'
+  localStorage.removeItem(checkerKey)
+  if (innerWidth === 390) localStorage.setItem(checkerKey, 'invalid')
   await mount('fresh')
+  check(!el('.poster-checker-tones'), 'white canvas needs no transparency controls')
   click(field('透明底'))
+  checkTone('medium', 'rgb(212, 220, 231)')
+  const original = canvas().toDataURL()
+  press('浅格')
+  checkTone('light', 'rgb(243, 245, 249)')
+  press('中格')
+  checkTone('medium', 'rgb(212, 220, 231)')
+  press('深格')
+  checkTone('dark', 'rgb(43, 50, 61)')
+  check(localStorage.getItem(checkerKey) === 'dark' && el('.poster-thumb canvas').dataset.checker === 'dark'
+    && canvas().toDataURL() === original, 'checker preference updates thumbnails without touching pixels')
   press('图片')
+  await upload('上传示例商品图', await fixture('半透明', 'rgba(255,255,255,.4)'))
+  checkTone('dark', 'rgb(43, 50, 61)')
   await upload('上传示例商品图', product)
   await until(() => el('.poster-photo-chip'))
+  check(!el('.poster-checker-tones'), 'opaque photo covers transparent canvas')
   check(pixel(canvas(), .05, .05)[1] === 255, 'cover uses centered crop, not a stretched preview')
   check(el('.poster-photo input').checked && !all('.poster-photo input')[1].checked, 'shared preview, export disabled')
   bounds('.poster-zoom')
@@ -187,6 +231,7 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   press('添加')
   await upload('本地图片', stamp)
   click(el('.poster-photo-chip'))
+  checkTone('dark', 'rgb(43, 50, 61)')
   check(pixel(canvas(), 0, 0)[3] === 0 && pixel(canvas())[0] === 255, 'hide reference while a layer is selected')
   click(el('.poster-photo-chip'))
   press('添加')
@@ -203,6 +248,8 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   await until(() => !el('dialog') && el('.poster-preset-card'))
   check(calls.join() === 'poster_asset,POST', 'deduplicate repeated local asset before writing preset')
   const saved = presets[0]
+  check(el('.poster-preset-sample').dataset.checker === 'dark' && el('.poster-preset-sample canvas').dataset.checker === 'dark'
+    && !('checkerTone' in saved), 'preset preview follows the local preference without storing it')
   check(saved.background === 'transparent' && !saved.backgroundImage && saved.texts[0].anchor === 'bottom_center' && saved.texts[0].content === '活动以门店规则为准'
     && saved.watermarks.length === 2 && saved.watermarks.every(w => w.source_type === 'logo' && w.logo_id === 'art1'
     && !w.asset_key), 'persist editable layers without reference image')
@@ -220,15 +267,8 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   await until(() => presets.length === 1 && !el('.poster-body').inert)
   press('导出到模板图')
   await until(() => imported === 1 && !el('.poster-body').inert)
-  const bmp = await createImageBitmap(source)
-  const base = document.createElement('canvas')
-  base.width = bmp.width
-  base.height = bmp.height
-  base.getContext('2d').drawImage(bmp, 0, 0)
-  bmp.close()
-  check(source.type === 'image/png' && base.width === 1080 && base.height === 1920 && !submitted.resize_crop
-    && base.getContext('2d').getImageData(0, 0, base.width, base.height).data.every(value => value === 0)
-    && pixel(canvas(), 0, 0)[1] === 255, 'reference stays visible but never contaminates submitted RGBA')
+  await checkTransparentUpload()
+  check(pixel(canvas(), 0, 0)[1] === 255, 'reference stays visible but never contaminates submitted RGBA')
   check(Object.values(submitted.watermarks).every(w => w.logo_id === 'art1'), 'template handoff uses durable layers')
   click(field('返回工具列表'))
   press('图片')
@@ -247,9 +287,14 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   press('预设')
   press('应用到当前页')
   check(el('.poster-canvas-frame.is-transparent'), 'apply replaces white page')
+  click(el('.poster-photo-chip'))
+  const layered = canvas().toDataURL()
+  press('浅格')
+  check(canvas().toDataURL() === layered, 'changing the grid leaves both text and logo pixels intact')
+  press('深格')
   const undo = () => flushSync(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true })))
   undo()
-  check(!el('.poster-canvas-frame.is-transparent'), 'single undo restores previous canvas')
+  check(!el('.poster-canvas-frame.is-transparent'), 'checker changes leave the single undo for the preset intact')
   press('新建一页')
   check(el('.poster-zoom').textContent.includes('第 3 / 3') && el('.poster-canvas-frame.is-transparent'), 'insert and select')
   press('文字')
@@ -264,6 +309,12 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   press('应用到当前页')
   await until(() => pixel(canvas(), .43, .5)[0] === 255)
   check(pixel(canvas(), 0, 0)[3] === 0 && !el('.poster-photo-chip'), 'reload fetches stickers without reference')
+  checkTone('dark', 'rgb(43, 50, 61)')
+  press('导出到模板图')
+  await until(() => imported === 3 && !el('.poster-body').inert)
+  await checkTransparentUpload()
+  press('水印')
+  checkGallery(el('.poster-gallery-thumb'))
   press('图层')
   check(all('.poster-designer .studio-stack-row').length === 3, 'all layers restored')
   click(el('.studio-stack-row [title="水印 2"]'))
@@ -273,6 +324,7 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   press('图片')
   press('从图片库选择')
   const pick = el('.poster-photo .poster-library [title="品牌"]')
+  checkGallery(pick)
   await pick.querySelector('img').decode()
   click(pick)
   check(pixel(canvas(), 0, 0)[1] === 255, 'choose library photo for preview')
@@ -282,12 +334,14 @@ async function exercise({ createElement, createRoot, flushSync, TemplateStudio, 
   await upload('本地图片', await fixture('贴纸', 'black'))
   press('添加')
   const thumb = el('.poster-gallery-thumb')
+  checkGallery(thumb)
   const r = thumb.getBoundingClientRect(), drawer = el('.poster-drawer').getBoundingClientRect()
   check(r.left >= drawer.left && r.right <= drawer.right && r.top >= drawer.top && r.bottom <= drawer.bottom + 1
     && thumb.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)), 'visible local thumbnail')
   click(field('存入图片库 贴纸.png'))
   await until(() => field('已入库 贴纸.png')?.disabled && !el('.poster-body').inert)
   press('图片库')
+  checkGallery(el('.poster-library .poster-gallery-thumb'))
   await upload('上传到图片库', await fixture('鸡翅', 'brown'), await fixture('饮料', 'orange'))
   check(all('.poster-library img').length === 5 && calls.slice(-3).every(c => c === 'poster_asset'), 'multi upload')
   press('水印Logo')
