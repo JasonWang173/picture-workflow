@@ -645,6 +645,8 @@ function WorkbenchApp({ account, session, onChange }: {
   const [resultBatchId, setResultBatchId] = useState<string | null>(null)
   const [archiveOpen, setArchiveOpen] = useState(() => window.location.hash === '#space-station')
   const archiveEntry = useRef<HTMLButtonElement>(null)
+  const [namingOpen, setNamingOpen] = useState<boolean | null>(() => window.location.hash === '#naming-tool' ? true : null)
+  const namingEntry = useRef<HTMLButtonElement>(null)
   const [accountOpen, setAccountOpen] = useState(false)
   const [converterOpen, setConverterOpen] = useState(false)
   const [studioOpen, setStudioOpen] = useState<boolean | null>(() =>
@@ -655,6 +657,7 @@ function WorkbenchApp({ account, session, onChange }: {
     const syncHash = () => {
       setStudioOpen(current => window.location.hash === '#template-studio' ? true : current === null ? null : false)
       setArchiveOpen(window.location.hash === '#space-station')
+      setNamingOpen(current => window.location.hash === '#naming-tool' ? true : current === null ? null : false)
     }
     window.addEventListener('hashchange', syncHash)
     return () => window.removeEventListener('hashchange', syncHash)
@@ -672,7 +675,15 @@ function WorkbenchApp({ account, session, onChange }: {
       window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
     }
   }
-  const [namingOpen, setNamingOpen] = useState<boolean | null>(null)
+  const closeNaming = () => {
+    setNamingOpen(false)
+    if (window.location.hash === '#naming-tool') {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    }
+  }
+  useEffect(() => {
+    if (namingOpen === false && !window.location.hash) namingEntry.current?.focus({ preventScroll: true })
+  }, [namingOpen])
   const [resultAction, setResultAction] = useState('')
   const [resultNotice, setResultNotice] = useState('')
   const [batchImages, setBatchImages] = useState<BatchImage[]>([])
@@ -765,7 +776,7 @@ function WorkbenchApp({ account, session, onChange }: {
   }
   useEffect(() => { void loadTemplates(); return () => window.clearTimeout(templateRetryRef.current) }, [])
   useEffect(() => {
-    if (accountOpen || (!lightbox && !pickerOpen && !slotEditorOpen && !archiveOpen && !converterOpen && !studioOpen)) return
+    if (namingOpen || accountOpen || (!lightbox && !pickerOpen && !slotEditorOpen && !archiveOpen && !converterOpen && !studioOpen)) return
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (!archiveOpen && event.key === 'Escape') {
         if (lightbox) setLightbox(null)
@@ -780,7 +791,7 @@ function WorkbenchApp({ account, session, onChange }: {
       document.body.style.overflow = previousOverflow
       document.removeEventListener('keydown', closeOnEscape)
     }
-  }, [lightbox, pickerOpen, slotEditorOpen, archiveOpen, converterOpen, studioOpen, accountOpen])
+  }, [lightbox, pickerOpen, slotEditorOpen, archiveOpen, converterOpen, studioOpen, accountOpen, namingOpen])
   useEffect(() => {
     apiFetch('/api/demo-available')
       .then((response) => response.ok ? response.json() : { available: false })
@@ -1329,7 +1340,7 @@ function WorkbenchApp({ account, session, onChange }: {
 
   return (
     <>
-    <main className="app-shell" inert={!!studioOpen || archiveOpen}>
+    <main className="app-shell" inert={!!studioOpen || archiveOpen || !!namingOpen}>
       <header className="topbar">
         <a className="brand" href="/" aria-label="Frame Food 首页">
           <span className="brand-mark"><Icon name="spark" size={16} /></span>
@@ -1340,7 +1351,10 @@ function WorkbenchApp({ account, session, onChange }: {
             setStudioOpen(true)
             window.location.hash = 'template-studio'
           }}>模板工坊</button>
-          <button className="toolbar-button" type="button" onClick={() => setNamingOpen(true)}>命名器</button>
+          <button className="toolbar-button" type="button" ref={namingEntry} onClick={() => {
+            setNamingOpen(true)
+            window.location.hash = 'naming-tool'
+          }}>命名器</button>
           <button className="toolbar-button" type="button" onClick={() => setConverterOpen(true)}>照片格式转换</button>
           <button ref={archiveEntry} className="toolbar-button archive-entry" type="button" onClick={() => {
             setArchiveOpen(true)
@@ -1553,9 +1567,6 @@ function WorkbenchApp({ account, session, onChange }: {
           onClose={() => setSlotEditorOpen(false)}
         />
       )}
-      {namingOpen !== null && <Suspense fallback={null}>
-        <NamingTool account={account} open={namingOpen} onClose={() => setNamingOpen(false)} />
-      </Suspense>}
       {converterOpen && <PhotoConverter account={account} onClose={() => setConverterOpen(false)} />}
       {lightbox && (
         <div className={`lightbox image-lightbox${pickerOpen || archiveOpen ? ' is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
@@ -1571,6 +1582,9 @@ function WorkbenchApp({ account, session, onChange }: {
         </div>
       )}
     </main>
+    {namingOpen !== null && <Suspense fallback={<button onClick={closeNaming}>正在打开命名器…</button>}>
+      <NamingTool account={account} open={namingOpen} onClose={closeNaming} />
+    </Suspense>}
     {archiveOpen && <Suspense fallback={<button aria-label="关闭合成空间站" onClick={closeArchive}>正在打开合成空间站…</button>}>
       <CompositionArchive account={account} onClose={closeArchive} />
     </Suspense>}

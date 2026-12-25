@@ -31,7 +31,8 @@ export function ConfirmRename({ plan, onCancel, onConfirm }: {
     </header>
     <ol aria-label="文件改名前后对照" tabIndex={0}>
       {plan.pairs.map(({ from, to, product, id }, i) => <li key={from}>
-        {plan.pairs[i - 1]?.id !== id && <b>{product} · 商品 ID {id}</b>}
+        {(plan.pairs[i - 1]?.id !== id || plan.pairs[i - 1]?.product !== product) &&
+          <b>{product}{id && ' · 商品 ID ' + id}</b>}
         {conflicts[i] && <strong className="nm-id-warning">原商品 ID 与本组不同</strong>}
         <small>{from}</small><span>→ {to}</span>
       </li>)}
@@ -55,7 +56,7 @@ export function CheckReport({ report, onDetails }: { report: Inspection; onDetai
       </div>
     )}</dl>
     {!!report.skipped && <p>添加时已跳过 {report.skipped} 个完全相同的副本。</p>}
-    <small>商品 ID 仅核对清单内的对应关系，首次填写请对照商品资料。</small>
+    {report.requireId && <small>商品 ID 仅核对清单内的对应关系，首次填写请对照商品资料。</small>}
   </section>
 }
 

@@ -2,6 +2,7 @@ import { mediaSource, type Approved, type Row, type Session, type Source } from 
 import { approvedRows, FileProblem, requireVacant, writeOriginal } from './namingExport'
 import { fingerprint, readableFile } from './namingFiles'
 import { pickFolder } from './namingFolders'
+import { BUILTIN_RULE } from './namingRules'
 
 type Progress = (done: number) => void
 type Folder = FileSystemDirectoryHandle
@@ -70,8 +71,9 @@ export function originalRoot(rows: Row[]) {
 }
 
 export async function prepareRename(session: Session, approval: Approved | null, progress: Progress,
-  pick: (startIn?: FileSystemFileHandle) => Promise<Folder> = start => pickFolder('readwrite', start)): Promise<RenamePlan> {
-  const rows = approvedRows(session, approval)
+  pick: (startIn?: FileSystemFileHandle) => Promise<Folder> = start => pickFolder('readwrite', start),
+  rule = BUILTIN_RULE): Promise<RenamePlan> {
+  const rows = approvedRows(session, approval, rule)
   const root = originalRoot(rows) ?? await pick(rows.find(row => row.source.origin)?.source.origin?.handle)
   const jobs: Job[] = []
   const paths = new Set<string>()
@@ -92,7 +94,7 @@ export async function prepareRename(session: Session, approval: Approved | null,
     }
     progress(i + 1)
   }
-  return ready({ session, root, jobs }, false)
+  return ready({ session, root, jobs }, false, rule.require_id)
 }
 
 export async function prepareUndo(session: Session, undo: Undo, progress: Progress): Promise<RenamePlan> {
@@ -109,13 +111,13 @@ export async function prepareUndo(session: Session, undo: Undo, progress: Progre
   return ready(undo, true)
 }
 
-function ready(batch: Batch, reverting: boolean): RenamePlan {
+function ready(batch: Batch, reverting: boolean, requireId = true): RenamePlan {
   const { session, jobs, root } = batch
   let used = false
   return {
     root, folder: root.name, reverting,
     pairs: jobs.map(({ source, name, group }) => ({
-      from: source.path || source.name, to: name, product: session.groups[group].product, id: session.groups[group].id,
+      from: source.path || source.name, to: name, product: session.groups[group].product, id: requireId ? session.groups[group].id : '',
     })),
     async apply(current, progress) {
       if (used || current !== session) throw new FileProblem('清单已改变，请重新检查。')

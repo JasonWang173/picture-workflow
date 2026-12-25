@@ -38,7 +38,7 @@ export default function NamingFolderPicker({ folder, product, id, items, onAdd, 
   const chosen = rows.filter(row => !row.usedBy && selected.has(row.path))
   const inView = available.filter(row => selected.has(row.path)).length
   const elsewhere = chosen.length - inView
-  const differentId = chosen.filter(row => row.oldId && row.oldId !== id).length
+  const differentId = id ? chosen.filter(row => row.oldId && row.oldId !== id).length : 0
   const idCount = rows.filter(row => row.oldId === id && !row.usedBy).length
 
   useLayoutEffect(() => {
@@ -77,13 +77,13 @@ export default function NamingFolderPicker({ folder, product, id, items, onAdd, 
           {folder}
         </small>
       </div>
-      <div id="nm-folder-target"><strong>{product}</strong><small>商品 ID　{id}</small></div>
+      <div id="nm-folder-target"><strong>{product || '本组文件'}</strong>{id && <small>商品 ID　{id}</small>}</div>
       <button type="button" className="nm-close" aria-label="关闭文件选择" onClick={onCancel}>×</button>
     </header>
     <div className="nm-folder-search">
       <input type="search" aria-label="搜索文件名或子文件夹" placeholder="搜索文件名或子文件夹"
         value={query} onChange={e => filter(e.target.value, matchId)} />
-      {rows.some(row => row.oldId) && <button type="button" aria-pressed={matchId}
+      {id && rows.some(row => row.oldId) && <button type="button" aria-pressed={matchId}
         onClick={() => filter('', !matchId)}>只看当前商品 ID（{idCount}）</button>}
     </div>
     <div className="nm-folder-bar">

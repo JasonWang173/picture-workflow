@@ -1,4 +1,5 @@
-import { beijingDay, buildPlan, matchSources, validatePlan, type Approved, type MediaInput, type Row, type Session, type Source } from './naming'
+import { beijingDay, buildPlan, matchSources, namingType, validatePlan, type Approved, type MediaInput, type Row, type Session, type Source } from './naming'
+import { BUILTIN_RULE } from './namingRules'
 import { readableFile, sameBytes } from './namingFiles'
 
 type DirectoryPicker = (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>
@@ -13,10 +14,10 @@ function missing(error: unknown) {
 }
 
 // The default export always uses a fresh, flat destination.
-async function newFolder(parent: FileSystemDirectoryHandle) {
+async function newFolder(parent: FileSystemDirectoryHandle, ruleName = namingType) {
   const now = Date.now()
   const time = new Date(now + 8 * 3600000).toISOString().slice(11, 19).replace(/:/g, '')
-  const base = `广义新视频-${beijingDay(now)}-${time}`
+  const base = `${ruleName}-${beijingDay(now)}-${time}`
   for (let n = 1; ; n++) {
     const name = n === 1 ? base : `${base}（${n}）`
     try {
@@ -111,12 +112,12 @@ export async function writeOriginal(dir: FileSystemDirectoryHandle, name: string
   }
 }
 
-export function approvedRows(session: Session, approval: Approved | null) {
+export function approvedRows(session: Session, approval: Approved | null, rule = BUILTIN_RULE) {
   if (!approval || approval.session !== session || !approval.rows.length)
     throw new Error('请先重新检查全部命名')
-  const plan = buildPlan(session.groups)
+  const plan = buildPlan(session.groups, rule)
   const current = plan.flat()
-  if (validatePlan(session, plan).length || current.length !== approval.rows.length ||
+  if (validatePlan(session, plan, rule).length || current.length !== approval.rows.length ||
     current.some((row, i) => row.name !== approval.rows[i].name || row.source !== approval.rows[i].source)) {
     throw new Error('文件清单已改变，请重新检查')
   }
@@ -124,9 +125,9 @@ export function approvedRows(session: Session, approval: Approved | null) {
 }
 
 export async function exportApproved(session: Session, approval: Approved | null, progress: (count: number) => void,
-  pick: () => Promise<FileSystemDirectoryHandle> = pickTarget, verify = false, retry?: Retry) {
+  pick: () => Promise<FileSystemDirectoryHandle> = pickTarget, verify = false, retry?: Retry, rule = BUILTIN_RULE) {
   if (!approval || (retry && retry.approval !== approval)) throw new Error('请先重新检查全部命名')
-  const current = approvedRows(session, approval)
+  const current = approvedRows(session, approval, rule)
   // A retry can only select rows from the freshly validated plan, never
   // supply a different destination name or source.
   let jobs = current
@@ -136,7 +137,7 @@ export async function exportApproved(session: Session, approval: Approved | null
     if (!jobs.length || jobs.length !== retry.failures.length) throw new Error('重试清单已改变，请重新检查')
   }
   // The folder handle and the original plan are kept only in this tab.
-  const folder = retry?.folder ?? await newFolder(await pick())
+  const folder = retry?.folder ?? await newFolder(await pick(), rule.name)
   const checkBytes = retry?.verify ?? verify
   const failures: Failure[] = []
   for (const [i, row] of jobs.entries()) {

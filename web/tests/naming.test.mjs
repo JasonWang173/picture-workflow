@@ -17,6 +17,7 @@ const { emptySession, blankGroup, namingType, stage, fieldError, beijingDay, fil
 const { exportApproved, PartialExportError, reconnectFailures } = await load('namingExport')
 const { prepareRename, prepareUndo } = await load('namingRename')
 const { listMedia, folderItems, selectedMedia, droppedMedia } = await load('namingFolders')
+const { BUILTIN_RULE, buildFilenameSegments, naturalSortSources, sanitizeFieldInput } = await load('namingRules')
 const day = '20261215'
 const product = '洁柔抽纸'
 const productId = '100221822321'
@@ -49,7 +50,8 @@ test('Beijing midnight, leap day, 31-day months and edits preserve the staged da
   const first = stage({ ...queue(), draft: group() }, day)
   assert.equal(first.draft.creator, 'lh')
   assert.equal(first.draft.product, '')
-  const next = stage({ ...first, draft: group(second, secondId) }, '20261216')
+  // A new draft with no date uses today's Beijing date. A filled date is now an explicit override.
+  const next = stage({ ...first, draft: { ...group(second, secondId), date: '' } }, '20261216')
   const edited = stage({ ...next, editing: 0, draft: group('新名称', productId) }, '20261217')
   assert.deepEqual(edited.groups.map(g => g.date), [day, '20261216'])
   assert.equal(edited.groups[0].product, '新名称')
@@ -446,6 +448,72 @@ test('neither failure cleanup nor retry overwrites an unrelated existing target'
 })
 
 const noop = () => {}
+
+test('custom segments, ID-free continuation and high-water numbering agree through export and in-place undo', async () => {
+  const rule = { ...BUILTIN_RULE, id: 'custom', name: '主图', builtin: false, prefix: '发布',
+    separator: '_', mid_tag: '', require_id: false, seq_pad: 3 }
+  const a = { ...group('Tea', ''), startSeq: 7 }
+  const b = { ...group('tea', '', [file('two.JPG', 'second')]), startSeq: 2 }
+  const c = group('TEA', '', [file('three.JPG', 'third')])
+  const q = { ...queue(a, b, c), type: rule.name, ruleId: rule.id }
+  const plan = buildPlan(q.groups, rule)
+  assert.deepEqual(plan.flat().map(r => r.sequence), [7, 2, 8])
+  assert.equal(filename(a, 7, '.mp4', rule), '发布_Tea_lh_20261215_007.mp4')
+  assert.deepEqual(validatePlan(q, undefined, rule), [])
+  assert.ok(validatePlan({ ...q, ruleUpdatedAt: 'old' }, plan, { ...rule, updated_at: 'new' })
+    .some(issue => issue.message.includes('规则已更改')))
+  for (const r of [rule, BUILTIN_RULE, { ...rule, require_id: true, id_separator: '-' }]) {
+    const parts = buildFilenameSegments(r, group(), 7, '.JPG')
+    assert.equal(parts.map(p => p.text).join(''), filename(group(), 7, '.JPG', r))
+    assert.equal(parts.some(p => p.kind === 'id'), r.require_id)
+    assert.equal(previousProductId(filename(group(), 7, '.JPG', r)), r.require_id ? productId : undefined)
+  }
+  const report = await inspect(q, noop, rule)
+  assert.equal(report.products, 1)
+  assert.ok(report.approval)
+  const parent = folderStore()
+  const name = await exportApproved(q, report.approval, noop, async () => parent, false, undefined, rule)
+  assert.match(name, /^主图-\d{8}-\d{6}$/)
+  assert.deepEqual([...parent.folders.get(name).files.keys()], plan.flat().map(r => r.name))
+  const disk = testDestination()
+  for (const row of plan.flat()) disk.files.set(row.source.name, row.source.file)
+  const rename = await prepareRename(q, report.approval, noop, async () => disk.folder, rule)
+  const result = await rename.apply(q, noop)
+  assert.equal(result.completed, 3)
+  assert.deepEqual([...disk.files.keys()], plan.flat().map(r => r.name))
+  const undo = await prepareUndo(result.session, result.undo, noop)
+  assert.equal((await undo.apply(result.session, noop)).completed, 3)
+  assert.deepEqual([...disk.files.keys()], ['one.mp4', 'two.JPG', 'three.JPG'])
+  plan[0][0].sequence++
+  assert.ok(validatePlan(q, plan, rule).some(issue => issue.kind === 'sequence'))
+  await assert.rejects(exportApproved(q, report.approval, noop, async () => parent, false, undefined, { ...rule, prefix: '变更' }))
+})
+
+test('manual dates and sequences survive staging and editing and cannot create invalid or duplicate numbers', () => {
+  const draft = { ...group(), date: '20280229', startSeq: 9999 }
+  const first = stage({ ...queue(), draft }, day)
+  assert.equal(first.groups[0].date, '20280229')
+  assert.equal(buildPlan(first.groups)[0][0].sequence, 9999)
+  const edited = stage({ ...first, editing: 0, draft: { ...draft, date: '20270101' } }, day)
+  assert.equal(edited.groups[0].date, '20270101')
+  assert.equal(stage({ ...edited, editing: 0, draft: { ...draft, date: '' } }, day).groups[0].date, '20270101')
+  for (const startSeq of [0, -4, 1.5, 10000, NaN, '1']) assert.throws(() => stage({ ...queue(), draft: { ...draft, startSeq } }))
+  for (const date of ['00000101', '20260229', '20261232', '2026-12-25', '２０２６１２２５']) assert.throws(() => stage({ ...queue(), draft: { ...draft, date } }))
+  const issues = validatePlan(queue(draft, draft))
+  assert.ok(issues.some(i => i.kind === 'sequence'))
+  assert.ok(issues.some(i => i.message.includes('重名')))
+})
+
+test('natural sort is stable and cleanup is explicit and field-specific', () => {
+  const sources = ['A10.jpg', 'a2.jpg', 'A2.JPG', 'a1.jpg'].map(name => mediaSource(file(name)))
+  assert.deepEqual(naturalSortSources(sources), [sources[3], sources[1], sources[2], sources[0]])
+  assert.equal(sources[0].name, 'A10.jpg')
+  const raw = ' Ｔｅａ　〇 \n\t１-２·三'
+  assert.ok(fieldError({ ...group(), product: raw }))
+  assert.equal(sanitizeFieldInput('product', raw), 'Tea〇12三')
+  assert.equal(sanitizeFieldInput('creator', ' ｗＷ\r\n'), 'wW')
+  assert.equal(sanitizeFieldInput('id', '００２x\n3'), '0023')
+})
 
 test('old product IDs are taken from a complete naming suffix only and keep leading zeros', () => {
   assert.equal(previousProductId('test/' + filename(group(product,'00012'),102,'.MOV')), '00012')

@@ -10,14 +10,10 @@ import { FocusBatchGallery } from './FocusBatchGallery'
 import { SelectionDock } from './SelectionDock'
 import { DarkroomLightbox } from './DarkroomLightbox'
 import type { CardActions } from './PosterCard'
+import { useGlassTheme } from '../styles/useGlassTheme'
 
-const themeKey = 'space-station:theme'
 const tabs = [['我的作品', Images], ['团队画廊', Users], ['回收站', Trash2]] as const
 const active = (item: ArchiveEntry) => Date.parse(item.expires_at) > Date.now()
-
-function readDarkTheme() {
-  try { return localStorage.getItem(themeKey) === 'dark' } catch { return false }
-}
 
 async function readTrashBatch(folder: ArchiveFolder, filters: Filters) {
   // Fetch all references before moving anything. Mutating between cursors would skip records.
@@ -35,7 +31,7 @@ async function readTrashBatch(folder: ArchiveFolder, filters: Filters) {
 }
 
 export function SpaceStationPage({ account, onClose }: { account: Account; onClose: () => void }) {
-  const [dark, setDark] = useState(readDarkTheme)
+  const { dark, toggleTheme } = useGlassTheme()
   const [tab, setTab] = useState<Tab>('我的作品')
   const [member, setMember] = useState<string | null>(null)
   const [day, setDay] = useState('')
@@ -195,10 +191,8 @@ export function SpaceStationPage({ account, onClose }: { account: Account; onClo
             }} />
         </label>
         <div className="ss-tools ss-glass-capsule">
-          <button title={'切换至' + theme} aria-label={theme} onClick={() => {
-            setDark(!dark)
-            try { localStorage.setItem(themeKey, dark ? 'light' : 'dark') } catch { /* Session only. */ }
-          }}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button>
+          <button title={'切换至' + theme} aria-label={theme} onClick={toggleTheme}>
+            {dark ? <Sun size={18} /> : <Moon size={18} />}</button>
           <button title="刷新同步" aria-label="刷新同步" disabled={directory.loading || page.loading || busy} onClick={async () => {
             await readArchiveQuery(directoryKey, 'refresh')
             await readArchiveQuery(pageKey, true)

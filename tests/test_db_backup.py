@@ -53,6 +53,9 @@ class DatabaseBackupTest(unittest.TestCase):
                 database.execute('CREATE TABLE data (value TEXT)')
                 database.execute('INSERT INTO data VALUES (?)', (name,))
         self.state = self.root / 'db-backup-state.json'
+        naming_path = patch.object(server.naming_store, 'path', self.root / 'naming.sqlite3')
+        naming_path.start()
+        self.addCleanup(naming_path.stop)
         env = patch.dict(os.environ, {'DB_BACKUP_RETENTION_DAYS': '30', 'OSS_DB_BACKUP_PREFIX': PREFIX})
         env.start()
         self.addCleanup(env.stop)
@@ -187,9 +190,11 @@ class DatabaseBackupTest(unittest.TestCase):
             self.assertEqual(db_backup.main(), 0)
         result = json.loads(output.getvalue())
         self.assertEqual(len(result['uploaded']), 2)
+        self.assertEqual(result['skipped'], ['naming'])
         self.assertEqual(set(result['uploaded']), set(self.bucket.objects))
 
-    def test_cleanup_tick_backs_up_both_stores_and_preserves_seven_day_history(self):
+    def test_cleanup_tick_backs_up_three_stores_and_preserves_seven_day_history(self):
+        server.naming_store.list_rules()
         now = datetime.now(timezone.utc)
         keys = []
         for age in (3, 8):
@@ -210,7 +215,9 @@ class DatabaseBackupTest(unittest.TestCase):
         for extension in ('.jpg', '.json'):
             self.assertIn(keys[0] + extension, self.bucket.objects)
             self.assertNotIn(keys[1] + extension, self.bucket.objects)
-        self.assertEqual(len([key for key in self.bucket.objects if key.startswith(PREFIX)]), 2)
+        backups = [key for key in self.bucket.objects if key.startswith(PREFIX)]
+        self.assertEqual(len(backups), 3)
+        self.assertTrue(any(key.endswith('-naming.sqlite3.gz') for key in backups))
         self.assertTrue(self.state.is_file())
 
 
@@ -276,7 +283,7 @@ class BatchRetentionTest(unittest.TestCase):
             self.assertFalse(old.exists())
             archive.return_value.__enter__.return_value.purge_expired.assert_called_once_with()
             scheduler.maybe_run.assert_called_once_with(bucket, bucket.sdk, {
-                'studio': server.studio_store.db_path, 'accounts': server.account_store.path,
+                'studio': server.studio_store.db_path, 'accounts': server.account_store.path, 'naming': server.naming_store.path,
             })
             archive.side_effect = OSError('offline')
             scheduler.maybe_run.side_effect = None

@@ -44,6 +44,8 @@ from food_compositor.accounts import AccountStore, accounts_path
 from food_compositor.composition_archive import CompositionArchive, OWNER_ID, RECORD_ID, history_time, history_day, history_timestamp
 from food_compositor.archive_thumbs import ArchiveThumbCache, archive_thumb_key
 from food_compositor.db_backup import DailyBackupScheduler
+from food_compositor.naming_api import create_naming_router
+from food_compositor.naming_store import NamingStore
 from food_compositor.execution import submit_composition, worker_count, estimate_memory, shutdown_executor
 from food_compositor.record_cache import CatalogPending, RecordCache, read_records
 from food_compositor.request_limits import RequestLimits
@@ -89,6 +91,7 @@ ARCHIVE_ZIP_MAX_ITEMS = 200
 ARCHIVE_ZIP_MAX_BYTES = 120 * 1024 * 1024
 archive_thumbs = ArchiveThumbCache()
 account_store = AccountStore(accounts_path())
+naming_store = NamingStore()
 _db_backup_scheduler = DailyBackupScheduler()
 BEIJING_TIME = timezone(timedelta(hours=8))
 _batch_locks = [Lock() for _ in range(64)]
@@ -154,10 +157,11 @@ class RequireAccount:
             if path.startswith("/api/") and not path.startswith("/api/auth/") and path not in {"/api/health", "/api/ready"}:
                 request = Request(scope)
                 account = await run_in_threadpool(current_account, account_store, request)
+                varies_by_account = path.startswith(("/api/composition-archive", "/api/naming/"))
                 if account is None:
                     response = JSONResponse({"detail": "请先登录账号"}, status_code=401,
                                             headers={"Cache-Control": "private, no-store", "Vary": "Cookie"}
-                                            if path.startswith("/api/composition-archive") else {"Cache-Control": "no-store"})
+                                            if varies_by_account else {"Cache-Control": "no-store"})
                     await response(scope, receive, send)
                     return
                 request.state.account = account
@@ -169,7 +173,7 @@ class RequireAccount:
                         headers.setdefault("Cache-Control", "private, no-store")
                         if "max-age" in headers["Cache-Control"]:
                             headers["Cache-Control"] = headers["Cache-Control"].replace("public", "private")
-                        private_cache = "max-age" in headers["Cache-Control"] or path.startswith("/api/composition-archive")
+                        private_cache = "max-age" in headers["Cache-Control"] or varies_by_account
                         if private_cache and "cookie" not in headers.get("Vary", "").lower():
                             headers.add_vary_header("Cookie")
                     await send(message)
@@ -372,7 +376,7 @@ def _purge_composition_storage() -> None:
         LOGGER.warning("合成空间站未能清理 OSS：%s", exc.detail if isinstance(exc, HTTPException) else type(exc).__name__)
     try:
         _db_backup_scheduler.maybe_run(_oss_bucket(), _oss_sdk(), {
-            "studio": studio_store.db_path, "accounts": account_store.path,
+            "studio": studio_store.db_path, "accounts": account_store.path, "naming": naming_store.path,
         })
     except Exception as exc:
         LOGGER.warning("无法启动数据库热备 (%s)", type(exc).__name__)
@@ -2519,6 +2523,7 @@ studio_jobs = StudioJobs(
 app.include_router(conversion_jobs.router)
 app.include_router(studio_jobs.router)
 app.include_router(create_account_router(account_store))
+app.include_router(create_naming_router(naming_store))
 
 
 if WEB_DIST.is_dir():

@@ -61,7 +61,7 @@ export function folderItems(listing: FolderListing, session: Session) {
     for (const source of group.sources) {
       if (source.origin?.root && source.origin.root !== listing.root) continue
       const path = source.path || listing.name + '/' + source.name
-      used.set(path, group.product)
+      used.set(path, group.product || '本组')
     }
   }
   return [...listing.entries.keys()].sort(compare).map(path => ({ path, usedBy: used.get(path) }))

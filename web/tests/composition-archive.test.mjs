@@ -96,9 +96,28 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   URL.revokeObjectURL = url => { revoked.push(url); revoke(url) }
   HTMLAnchorElement.prototype.click = function () { downloads.push([this.href, this.download]) }
   let failZip = false
+  const namingProducts = [], namingRules = []
   window.fetch = async (url, init = {}) => {
     const { pathname, searchParams } = new URL(url, location.href)
     if (pathname === '/api/auth/session') return Response.json({ account })
+    if (pathname === '/api/naming/rules') {
+      if (init.method === 'POST') {
+        const rule = { ...JSON.parse(init.body), id: 'team', builtin: false }
+        namingRules.push(rule)
+        return Response.json({ rule }, { status: 201 })
+      }
+      return Response.json({ rules: [{ id: 'guangyi', name: '广义新视频', builtin: true }, ...namingRules] })
+    }
+    if (pathname === '/api/naming/products') {
+      if (init.method === 'POST') {
+        const body = JSON.parse(init.body)
+        check(Object.keys(body).sort().join() === 'product,product_id', 'only product metadata leaves browser')
+        const product = { ...body, id: 'tea' }
+        namingProducts.splice(0, namingProducts.length, product)
+        return Response.json({ product })
+      }
+      return Response.json({ products: namingProducts })
+    }
     if (pathname === '/api/composition-archive') {
       reads.push(searchParams)
       check(searchParams.get('scope') === 'team' && !searchParams.has('viewer'), 'shared team request')
@@ -144,15 +163,38 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   const root = createRoot($('#root'))
   flushSync(() => root.render(createElement(App)))
   await until(() => button('命名器'))
+  const workbench = $('main.app-shell')
+  const key = name => flushSync(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })))
   click(button('命名器'))
-  await until(() => $('.nm-rule'))
-  click($('.nm-rule'))
+  await until(() => $('.naming-studio-page') && !button('规则管理')?.disabled)
+  const naming = () => $('.naming-studio-page')
+  check(workbench.inert && !workbench.contains(naming()) && location.hash === '#naming-tool', 'full screen naming workspace')
+  check($('.nm-rules strong').textContent === '广义新视频' && !$('dialog[open]'), 'only built-in rule, no blocker')
+  function namingFits() {
+    for (const selector of ['.naming-studio-page', '.nm-header', '.nm-scroll', '.nm-editor', '.nm-queue',
+      '.nm-footer', '.nm-review', '.nm-manager', '.nm-rule-body', '.nm-preview', '.nm-folder', '.nm-confirm']) {
+      const node = $(selector)
+      if (!node) continue
+      const r = node.getBoundingClientRect()
+      check(r.left >= -1 && r.right <= innerWidth + 1 && node.scrollWidth <= node.clientWidth + 1,
+        selector + ' overflows ' + [r.left, r.right, node.scrollWidth, node.clientWidth])
+    }
+    const box = selector => $(selector).getBoundingClientRect()
+    check(box('.nm-header').bottom <= box('.nm-scroll').top + 1 && box('.nm-footer').top >= box('.nm-scroll').bottom - 1, 'separate navigation and dock')
+    check(innerWidth > 880 ? box('.nm-editor').right < box('.nm-queue').left : box('.nm-editor').bottom < box('.nm-queue').top, 'responsive layout')
+  }
+  namingFits()
   const fields = () => all('.nm-fields input')
-  const fill = (index, text) => {
-    const input = fields()[index]
+  const typeText = (input, text) => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text)
     flushSync(() => input.dispatchEvent(new Event('input', { bubbles: true })))
   }
+  const fill = (index, text) => typeText(fields()[index], text)
+  click(button('规则管理'))
+  check($('.nm-manager[open]').textContent.includes('内置保护') && !button('删除', '.nm-manager button'), 'built-in protected')
+  namingFits()
+  key('Escape')
+  check(!$('.nm-manager') && naming(), 'close only manager')
   check(fields()[1].value === username && fields()[1].placeholder === '例如 ' + username, 'creator prefill')
   fill(0, '茶')
   fill(1, '')
@@ -162,29 +204,113 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   fill(1, 'ww')
   click(button('清除本组'))
   check(fields()[1].value === 'ww', 'clear keeps a manual creator')
-  fill(0, '茶')
-  fill(2, '123')
-  const picker = $('.nm-drop input[type=file]')
+  check(!button('选择文件', '.nm-drop button').matches(':disabled') &&
+    !button('选择文件夹', '.nm-drop button').matches(':disabled'), 'select files without metadata')
   const transfer = new DataTransfer()
-  transfer.items.add(new File(['sample'], 'clip.mp4'))
-  picker.files = transfer.files
-  flushSync(() => picker.dispatchEvent(new Event('change', { bubbles: true })))
+  for (const n of [10, 2]) transfer.items.add(new File(['sample' + n], 'clip' + n + '.mp4'))
+  flushSync(() => $('.nm-drop').dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer, cancelable: true })))
+  const sourceNames = () => all('.nm-editor .nm-names small').map(s => s.textContent).join()
+  await until(() => sourceNames() === 'clip10.mp4,clip2.mp4')
+  check($('.nm-stage').disabled, 'cannot stage without fields')
+  click(button('按原名自然排序'))
+  check(sourceNames() === 'clip2.mp4,clip10.mp4', 'natural order')
+  click($('[aria-label="下移 clip2.mp4"]'))
+  check(sourceNames() === 'clip10.mp4,clip2.mp4', 'move down')
+  click($('[aria-label="上移 clip2.mp4"]'))
+  check(sourceNames() === 'clip2.mp4,clip10.mp4', 'move up')
+  fill(0, ' 茶 ')
+  check(fields()[0].value === ' 茶 ' && $('.nm-segments .is-invalid'), 'literal spaces preserved')
+  click(button('一键清除空格/全角字符'))
+  const clipboardData = new DataTransfer()
+  clipboardData.setData('text/plain', '１２\n3')
+  flushSync(() => fields()[2].dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true })))
+  check(!fields()[2].value && $('.nm-field-error').textContent.includes('换行符'), 'reject multiline paste')
+  click(button('一键清除空格/全角字符'))
+  check(fields()[0].value === '茶' && fields()[2].value === '123', 'explicit cleanup')
+  click(button('+ 收藏当前商品'))
+  await until(() => $('.nm-presets button'))
+  fill(0, '水')
+  fill(2, '999')
+  click($('.nm-presets button'))
+  check(fields()[0].value === '茶' && fields()[2].value === '123', 'catalog fills both fields')
+  click($('.nm-advanced summary'))
+  fill(3, '20260229')
+  check($('.nm-stage').disabled, 'impossible date')
+  fill(3, '20280229')
+  fill(4, '12')
+  check($('.nm-fullname').textContent.includes('20280229-12+123.mp4'), 'advanced preview')
+  namingFits()
   await until(() => !$('.nm-stage').disabled)
   check($('.nm-preview').textContent.includes('-AN-ww-'), 'manual creator in preview')
   click($('.nm-stage'))
   check(fields()[1].value === 'ww' && !fields()[0].value, 'next group creator')
+  click(button('检查全部命名'))
+  await until(() => $('.nm-review .nm-report'))
+  check($('.nm-review-name').textContent.includes('20280229-12+123.mp4'), 'checked names match')
+  namingFits()
+  key('Escape')
+  check(!$('.nm-review') && naming(), 'close only check')
+  click(button('编辑', '.nm-group button'))
+  fill(0, '水')
+  click(button('保存修改'))
+  check($('.nm-group').textContent.includes('水') && $('.nm-group').textContent.includes('20280229'), 'save edit with date')
   click(button('编辑', '.nm-group button'))
   click(button('取消编辑'))
   check(fields()[1].value === username && $('.nm-group').textContent.includes('ww'), 'cancel keeps original group')
   click(button('清空本次任务'))
-  click($('.nm-rule'))
   check(fields()[1].value === username && !$('.nm-group'), 'new task creator')
-  click($('.nm-close'))
+  click(button('规则管理'))
+  typeText($('.nm-manager input'), '封面')
+  typeText(all('.nm-manager input')[1], '静图')
+  click($('.nm-manager input[type=checkbox]'))
+  click(button('保存并使用'))
+  await until(() => !$('.nm-manager') && $('.nm-rules select')?.value === 'team')
+  check(!$('.nm-fields input[placeholder="输入商品数字 ID"]') && $('.nm-fullname').textContent.startsWith('静图-'), 'custom ID-free rule')
+  click($('[aria-label="暗夜玻璃"]'))
+  check(naming().classList.contains('theme-dark') && localStorage.getItem('space-station:theme') === 'dark', 'naming dark theme')
+  const original = new File(['original'], '片段-20260222-01+009.mp4')
+  const handle = { name: original.name, kind: 'file', getFile: async () => original, isSameEntry: async other => other === handle }
+  let writeAttempts = 0
+  window.showDirectoryPicker = async () => ({
+    name: '工作目录', async *values() { yield handle },
+    async getFileHandle(name, options) {
+      if (options?.create) writeAttempts++
+      if (name === original.name) return handle
+      throw new DOMException('missing', 'NotFoundError')
+    },
+    async requestPermission() { writeAttempts++; return 'denied' },
+  })
+  click(button('选择文件夹', '.nm-drop button'))
+  await until(() => $('.nm-folder[open]'))
+  namingFits()
+  key('Escape')
+  check(!$('.nm-folder') && naming(), 'close only folder')
+  click(button('从原文件夹选取'))
+  await until(() => $('.nm-folder-list input'))
+  click($('.nm-folder-list input'))
+  click($('.nm-folder .nm-export'))
+  await until(() => $('.nm-names small') && !$('.nm-editor').disabled)
+  fill(0, '封面')
+  click($('.nm-stage'))
+  click(button('规则管理'))
+  check(button('删除', '.nm-manager button').disabled && $('.nm-manager').textContent.includes('待导出清单正在使用'), 'cannot delete active rule')
+  key('Escape')
+  click(button('检查全部命名'))
+  await until(() => $('.nm-review .nm-report'))
+  click(button('核对原路径改名', '.nm-review button'))
+  await until(() => $('.nm-confirm[open]'))
+  namingFits()
+  check($('.nm-confirm .nm-export').disabled && !writeAttempts, 'old ID removal requires confirmation')
+  click($('.nm-id-warning input'))
+  check(!$('.nm-confirm .nm-export').disabled && !writeAttempts, 'checking ID does not write')
+  key('Escape')
+  check(!$('.nm-confirm') && naming() && !writeAttempts, 'escape cancels rename without write access')
+  key('Escape')
+  check(!naming() && !location.hash && !workbench.inert && document.activeElement === button('命名器'), 'restore focus')
 
   const page = () => $('.space-station-page')
   const cards = () => all('.ss-poster-card')
   const press = label => click(button(label, '.space-station-page button'))
-  const key = name => flushSync(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })))
   const search = text => {
     const input = $('.ss-search input')
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text)
@@ -205,10 +331,11 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
       if (r.top > 0 && r.bottom < innerHeight) check(art.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)), 'art is clickable')
     }
   }
-  const workbench = $('main.app-shell')
   click($('.archive-entry'))
   await until(() => cards().length === 7)
   check(location.hash === '#space-station' && workbench.inert && !workbench.contains(page()), 'independent full-screen workspace')
+  check(page().classList.contains('theme-dark'), 'station inherits naming theme')
+  click($('[aria-label="晨光玻璃"]'))
   check(page().classList.contains('theme-light') && $('.ss-tabs [aria-pressed=true]').textContent === '我的作品', 'direct to my work')
   check(getComputedStyle($('.ss-headline h1')).color === getComputedStyle(page()).color, 'heading inherits station contrast')
   check($('.ss-dates').textContent.includes('全部 7 天') && $('.ss-dates').textContent.includes('今天1批 · 55张'), 'day summaries')
@@ -308,5 +435,10 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   check(page().classList.contains('theme-light'), 'toggle light theme')
   location.hash = ''
   await until(() => !page() && revoked.includes(downloads[0][0]))
+  location.hash = 'naming-tool'
+  await until(() => naming()?.classList.contains('theme-light'))
+  check($('.nm-rules select').value === 'team' && workbench.inert, 'remember rule and station theme on hash navigation')
+  click($('.nm-back'))
+  check(!naming() && !workbench.inert && $('main.app-shell') === workbench, 'return without remounting')
   root.unmount()
 }

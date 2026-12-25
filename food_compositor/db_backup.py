@@ -1,4 +1,4 @@
-"""Daily SQLite online snapshots for the two workbench databases."""
+"""Daily SQLite online snapshots for the workbench databases."""
 from __future__ import annotations
 
 import gzip
@@ -171,15 +171,16 @@ class DailyBackupScheduler:
 def main() -> int:
     # Use the same credentials, transport and DB locations as the running service.
     try:
-        from server import _oss_bucket, _oss_sdk, account_store, studio_store
-        paths = {"studio": studio_store.db_path, "accounts": account_store.path}
+        from server import _oss_bucket, _oss_sdk, account_store, naming_store, studio_store
+        paths = {"studio": studio_store.db_path, "accounts": account_store.path, "naming": naming_store.path}
         result = DailyBackupScheduler().maybe_run(_oss_bucket(), _oss_sdk(), paths, force=True)
         if result is not None:
             print(json.dumps(result, ensure_ascii=False))
-            return 0 if result["uploaded"] and not result["skipped"] else 1
+            failed = [name for name in result["skipped"] if name != "naming" or paths[name].is_file()]
+            return 0 if result["uploaded"] and not failed else 1
     except Exception as exc:
         LOGGER.warning("无法启动数据库备份，请检查 OSS 配置 (%s)", type(exc).__name__)
-    print(json.dumps({"uploaded": [], "deleted": [], "skipped": ["studio", "accounts"]}))
+    print(json.dumps({"uploaded": [], "deleted": [], "skipped": ["studio", "accounts", "naming"]}))
     return 1
 
 

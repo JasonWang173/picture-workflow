@@ -1,8 +1,16 @@
 import type { Account } from './authEvents'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { ArrowLeft, ArrowDown, ArrowUp, ArrowUpDown, Files, FolderOpen, ListChecks, Moon, Settings2, ShieldCheck, Sun, Tag, X } from 'lucide-react'
+import { useGlassTheme } from './styles/useGlassTheme'
+import './styles/liquidGlass.css'
+import './naming.css'
+import FilenameAnatomy from './naming/FilenameAnatomy'
+import RuleManagerModal from './naming/RuleManagerModal'
+import ProductCatalogStrip from './naming/ProductCatalogStrip'
+import { BUILTIN_RULE, fetchNamingRules, naturalSortSources, sanitizeFieldInput, type NamingField, type NamingRule } from './namingRules'
 import {
-  acceptMedia, beijingDay, blankGroup, buildPlan, collectFiles, emptySession, extension, fieldProblems, filename,
-  inspect, namingType, pending, previewRows, relink, remember, restore, serial,
+  acceptMedia, beijingDay, blankGroup, buildPlan, collectFiles, emptySession, fieldProblems,
+  inspect, matchesRule, pending, previewRows, productKey, relink, remember, restore, serial,
   stage, type Group, type Inspection, type Issue, type MediaInput, type Row, type Session,
 } from './naming'
 import NamingCheck, { CheckReport, ConfirmRename } from './NamingCheck'
@@ -20,18 +28,16 @@ function sizeLabel(bytes: number) {
   return (bytes / 1024 ** i).toFixed(1) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][i]
 }
 
-function TagIcon() {
-  return <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round">
-    <path d="M3 4h9l9 9-8 8-10-10z"/><circle cx="8" cy="9" r="1.4" />
-  </svg>
-}
-
-function Names({ rows, remove }: { rows: Row[]; remove?: (index: number) => void }) {
+function Names({ rows, move, remove }: { rows: Row[]; move?: (index: number, offset: number) => void; remove?: (index: number) => void }) {
   return <ol className="nm-names">{rows.map((row, index) =>
     <li key={index}>
       <b>{serial(row.sequence)}</b>
       <div><small>{row.source.file ? '' : '待关联 · '}{row.source.name}</small><span>{row.name}</span></div>
-      {remove && <button type="button" aria-label={`移除 ${row.source.name}`} onClick={() => remove(index)}>×</button>}
+      {move && <>
+        <button aria-label={'上移 ' + row.source.name} disabled={!index} onClick={() => move(index, -1)}><ArrowUp size={15}/></button>
+        <button aria-label={'下移 ' + row.source.name} disabled={index === rows.length - 1} onClick={() => move(index, 1)}><ArrowDown size={15}/></button>
+      </>}
+      {remove && <button type="button" aria-label={`移除 ${row.source.name}`} onClick={() => remove(index)}><X size={15}/></button>}
     </li>)}</ol>
 }
 
@@ -49,7 +55,21 @@ function nextDayDelay() {
 }
 
 export default function NamingTool({ account, open, onClose }: { account: Account; open: boolean; onClose: () => void }) {
-  const [session, setSession] = useState<Session>(() => restore(account.username))
+  const [session, setSession] = useState<Session>(() => {
+    const saved = restore(account.username)
+    return { ...saved, type: saved.type || BUILTIN_RULE.name, ruleId: saved.ruleId ?? BUILTIN_RULE.id }
+  })
+  const { dark, toggleTheme } = useGlassTheme(open)
+  const [rules, setRules] = useState<NamingRule[]>([BUILTIN_RULE])
+  const [rulesError, setRulesError] = useState('')
+  const [loadingRules, setLoadingRules] = useState(true)
+  const [managerOpen, setManagerOpen] = useState(false)
+  const [focusedField, setFocusedField] = useState<NamingField>()
+  const [paste, setPaste] = useState<{ field: NamingField; text: string; at: number }>()
+  const [seqText, setSeqText] = useState<string>()
+  const selected = rules.find(r => r.id === session.ruleId)
+  const rule = selected ?? BUILTIN_RULE
+  const unavailable = !selected || !matchesRule(session, selected)
   const [today, setToday] = useState(beijingDay)
   const [busy, setBusy] = useState('')
   const [progress, setProgress] = useState(0)
@@ -67,30 +87,37 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   const [undo, setUndo] = useState<Undo>()
   const retryFiles = useRef<HTMLInputElement>(null)
   const approval = report?.approval ?? null
-  const root = originalRoot(approval?.rows ?? []) ?? verifiedRoot
-  const inPlace = inPlaceChoice ?? !!root
   const issues = report?.issues ?? []
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [memoryOK, setMemoryOK] = useState(true)
   const [drag, setDrag] = useState(false)
-  const modal = useRef<HTMLDialogElement>(null)
+  const workspace = useRef<HTMLElement>(null)
   const productInput = useRef<HTMLInputElement>(null)
   const pickFiles = useRef<HTMLInputElement>(null)
   const pickFolder = useRef<HTMLInputElement>(null)
   const matchFiles = useRef<HTMLInputElement>(null)
   const matchFolder = useRef<HTMLInputElement>(null)
   const { groups, draft, editing } = session
-  const saved = useMemo(() => buildPlan(groups), [groups])
+  const saved = useMemo(() => buildPlan(groups, rule), [groups, rule])
+  const root = useMemo(() => originalRoot(saved.flat()) ?? verifiedRoot, [saved, verifiedRoot])
+  const inPlace = inPlaceChoice ?? !!root
   const history = useMemo(() => new Map(groups.map(g => [g.product, g.id])), [groups])
   const items = useMemo(() => folderOpen && folder ? folderItems(folder, session) : [], [folderOpen, folder, session])
 
   useEffect(() => {
     if (!open) return
-    const dialog = modal.current!
+    let active = true
+    setLoadingRules(true)
+    setRulesError('')
+    fetchNamingRules().then(items => {
+      if (!active) return
+      const next = [BUILTIN_RULE, ...items.filter(item => item.id !== BUILTIN_RULE.id)]
+      setRules(next)
+    }).catch(() => { if (active) setRulesError('团队规则暂时无法加载，本机仍可使用内置规则。') })
+      .finally(() => { if (active) setLoadingRules(false) })
     const overflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-    dialog.showModal()
     let timer: number
     const syncDay = () => {
       setToday(beijingDay())
@@ -103,7 +130,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
       window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', syncDay)
       document.body.style.overflow = overflow
-      dialog.close()
+      active = false
     }
   }, [open])
 
@@ -115,36 +142,66 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   }, [busy])
 
   useEffect(() => {
-    if (open && report && !reviewOpen && !plan) modal.current?.querySelector(retry ? '.nm-failures' : '.nm-report')?.scrollIntoView({ block: 'nearest' })
+    if (open && report && !reviewOpen && !plan) workspace.current?.querySelector(retry ? '.nm-failures' : '.nm-report')?.scrollIntoView({ block: 'nearest' })
   }, [report, open, retry, reviewOpen, plan])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+      event.preventDefault()
+      const dialog = workspace.current?.querySelector('dialog[open]')
+      if (dialog) dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+      else if (!busy) { setDrag(false); onClose() }
+    }
+    document.addEventListener('keydown', escape)
+    return () => document.removeEventListener('keydown', escape)
+  }, [open, busy, onClose])
 
   if (!open) return null
 
   const count = groups.reduce((sum, g) => sum + g.sources.length, 0)
   const bytes = groups.reduce((sum, g) => g.sources.reduce((total, s) => total + s.size, sum), 0)
   const missing = [...groups, draft].some(g => g.sources.some(s => !s.file))
-  const day = draft.date || today
-  const previous = groups.slice(0, editing ?? groups.length).reduce((n, g) => n + (draft.id === g.id ? g.sources.length : 0), 0)
+  const defaultDay = editing === null ? today : groups[editing].date
+  const day = draft.date || defaultDay
+  const previous = saved.slice(0, editing ?? groups.length).reduce((n, rows, i) =>
+    productKey(groups[i], rule) === productKey(draft, rule) && rows.length ? Math.max(n, rows[rows.length - 1].sequence) : n, 0)
   const current = { ...draft, date: day }
-  const problems = fieldProblems(draft)
+  const problems = fieldProblems(draft, rule)
   const errorInFields = problems[0]?.message
-  const invalid = problems.filter(p => draft[p.field])
-  function fieldState(field: 'product' | 'creator' | 'id') {
-    return invalid.some(p => p.field === field)
-      ? { 'aria-invalid': true, 'aria-describedby': 'nm-error-' + field } : {}
+  const invalid = problems.filter(p => p.field === 'startSeq' || draft[p.field])
+  const errors = invalid.map(p => p.field)
+  if (paste) errors.push(paste.field)
+  function fieldState(field: NamingField) {
+    return {
+      'aria-invalid': errors.includes(field),
+      'aria-describedby': errors.includes(field) ? 'nm-error-' + field : undefined,
+      onFocus: () => setFocusedField(field), onBlur: () => setFocusedField(undefined),
+      onPaste: (event: React.ClipboardEvent<HTMLInputElement>) => {
+        const text = event.clipboardData.getData('text/plain')
+        const at = text.search(/[\r\n]/)
+        if (at < 0) return
+        event.preventDefault()
+        const input = event.currentTarget
+        const next = input.value.slice(0, input.selectionStart ?? 0) + text + input.value.slice(input.selectionEnd ?? input.value.length)
+        setPaste({ field, text: next, at: Array.from(text.slice(0, at)).length + 1 })
+      },
+    }
   }
-  const hasInput = pending(session)
-  const hasPreview = !!(draft.product && draft.creator && draft.id)
-  const checked = approval?.session === session
-  const draftRows = previewRows(current, editing ?? groups.length, previous)
-  const quantity = `${history.size} 个商品 · ${count} 个文件 · ${sizeLabel(bytes)}`
+  const hasInput = pending(session) || !!paste
+  const checked = approval?.session === session && !unavailable && !paste
+  const draftRows = previewRows(current, editing ?? groups.length, previous, rule)
+  const sequence = draft.startSeq ?? previous + 1
+  const productCount = new Set(groups.map(group => productKey(group, rule))).size
+  const quantity = `${productCount} 个商品 · ${count} 个文件 · ${sizeLabel(bytes)}`
 
   function change(next: Session) {
     if (busy || plan) return
-    if (!next.type) setFolder(undefined)
+    setPaste(undefined)
+    if (next.draft.startSeq === undefined || next.editing !== editing) setSeqText(undefined)
     setVerifiedRoot(undefined)
     setUndo(undefined)
-    setInPlace(undefined)
     setReviewOpen(false)
     setReport(null)
     setRetry(undefined)
@@ -156,6 +213,26 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
 
   function update(values: Partial<Group>) {
     change({ ...session, draft: { ...draft, ...values } })
+  }
+
+  function setField(field: NamingField, value: string) {
+    if (field === 'startSeq') {
+      setSeqText(value)
+      update({ startSeq: !value ? undefined : /^[0-9]{1,4}$/.test(value) ? Number(value) : 0 })
+    } else update({ [field]: value })
+  }
+
+  function switchRule(next: NamingRule) {
+    if (next === selected && !unavailable) return
+    if (groups.length && !window.confirm('切换规则会重新生成全部待导出名称，需要再次检查。继续吗？')) return
+    change({ ...session, type: next.name, ruleId: next.id, ruleUpdatedAt: next.updated_at })
+  }
+
+  function move(index: number, offset: number) {
+    const sources = draft.sources.slice()
+    const [source] = sources.splice(index, 1)
+    sources.splice(index + offset, 0, source)
+    update({ sources })
   }
 
   function focusProduct() {
@@ -175,10 +252,6 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
 
   async function addFiles(files: MediaInput[]) {
     if (busy || !files.length) return
-    if (!session.type || errorInFields) {
-      setError(session.type ? errorInFields : '请先选择命名类型')
-      return
-    }
     start('核对文件内容', files.length)
     try {
       const { added, duplicates, invalid } = await collectFiles(session, files, setProgress)
@@ -226,11 +299,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   }
 
   async function drop(data: DataTransfer) {
-    if (busy || plan || folderOpen || reviewOpen) return
-    if (!session.type || errorInFields) {
-      setError(session.type ? errorInFields : '请先选择命名类型')
-      return
-    }
+    if (busy || plan || folderOpen || reviewOpen || managerOpen) return
     start('读取拖入的文件', 0)
     try {
       const result = await droppedMedia(data, folder?.root ?? verifiedRoot)
@@ -245,8 +314,8 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   }
 
   function stageGroup() {
-    if (errorInFields || !draft.sources.length) return
-    const next = stage(session, beijingDay(), account.username)
+    if (errorInFields || paste || unavailable || !draft.sources.length) return
+    const next = stage(session, beijingDay(), account.username, rule)
     change(next)
     setNotice(`已${editing === null ? '暂存' : '更新'}「${draft.product}」的 ${draft.sources.length} 个文件。可继续添加商品或检查全部命名。`)
     focusProduct()
@@ -296,7 +365,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   }
 
   async function checkAll() {
-    if (busy || !count || hasInput) return
+    if (busy || !count || hasInput || unavailable) return
     if (retry && !window.confirm('重新检查将结束本次失败重试。再次导出会处理全部文件。继续吗？')) return
     start('检查', count)
     setRetry(undefined)
@@ -312,7 +381,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
         lastUpdate = now
         setProgress(done)
         setLiveIssues(issues.slice())
-      })
+      }, rule)
       setProgress(result.count)
       setReport(result)
     } catch {
@@ -328,7 +397,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     try {
       const pending = revert
         ? await prepareUndo(session, revert, setProgress)
-        : await prepareRename(session, approval, setProgress, root ? async () => root : undefined)
+        : await prepareRename(session, approval, setProgress, root ? async () => root : undefined, rule)
       if (!revert) setVerifiedRoot(pending.root)
       if (pending.pairs.length) setPlan(pending)
       else setNotice('所有文件名已经符合要求，没有修改文件。')
@@ -370,7 +439,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     setReviewOpen(false)
     start(verify ? '导出并逐字节校验' : '导出', retry?.failures.length ?? count)
     try {
-      const folder = await exportApproved(session, approval, setProgress, undefined, verify, retry)
+      const folder = await exportApproved(session, approval, setProgress, undefined, verify, retry, rule)
       setRetry(undefined)
       setNotice(`已导出 ${count} 个文件至「${folder}」。${verify ? '逐字节校验全部一致。' : '文件大小核对一致。'}原文件已保留。`)
     } catch (reason) {
@@ -387,89 +456,115 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     } finally { setBusy('') }
   }
 
-  const exportLabel = !inPlace ? '确认一键导出' : root ? '核对原路径改名' : '选择原文件夹'
+  const exportLabel = inPlace ? '核对原路径改名' : '确认一键导出'
   const exportOptions = <div className="nm-export-options">
     <div role="radiogroup" aria-label="导出方式">
-      <label><input type="radio" name="nm-destination" checked={!inPlace} disabled={!!busy}
-        onChange={() => setInPlace(false)} />新建文件夹</label>
       <label><input type="radio" name="nm-destination" checked={inPlace} disabled={!!busy}
-        onChange={() => setInPlace(true)} />原路径重命名</label>
+        onChange={() => setInPlace(true)} />原路径改名</label>
+      <label><input type="radio" name="nm-destination" checked={!inPlace} disabled={!!busy}
+        onChange={() => setInPlace(false)} />另存新文件夹</label>
     </div>
     {inPlace ? <small className="nm-source-hint" title={root?.name}>
-      {root ? `原文件夹 · ${root.name}` : '请选择存放这批文件的原文件夹'} · 重名时停止
+      {root ? '原文件夹 · ' + root.name : '确认前将选择原文件夹'} · 重名时停止
     </small>
       : <label className="nm-verify"><input type="checkbox" checked={verify} disabled={!!busy}
-        onChange={e => setVerify(e.target.checked)} />导出后逐字节校验 <small>保留原文件</small></label>}
+        onChange={e => setVerify(e.target.checked)} />导出后逐字节校验</label>}
   </div>
-  const close = () => { if (!busy && !plan && !folderOpen) { setDrag(false); onClose() } }
-  return <dialog ref={modal} className={`nm-dialog${session.type ? '' : ' nm-intro'}`}
-    aria-labelledby="nm-title" onCancel={e => { e.preventDefault(); close() }}
+  const step = checked || undo || plan ? 3 : count && !hasInput ? 2 : 1
+  const theme = dark ? '晨光玻璃' : '暗夜玻璃'
+  const lockRule = !!busy || loadingRules || !!plan
+  return <section ref={workspace} className={'naming-studio-page theme-' + (dark ? 'dark' : 'light')}
+    aria-labelledby="nm-title"
     onDragOver={e => { e.preventDefault(); if (!busy) setDrag(true) }}
     onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrag(false) }}
     onDrop={e => { e.preventDefault(); setDrag(false); void drop(e.dataTransfer) }}>
+    <div className="ss-atmosphere" aria-hidden="true"><i/><i/><i/><i/></div>
     <header className="nm-header">
-      <span className="nm-mark"><TagIcon /></span>
-      <h2 id="nm-title">命名器</h2>
-      <span className="nm-local">{account.username} · 仅在本机处理</span>
-      <button type="button" className="nm-close" onClick={close} disabled={!!busy} aria-label="关闭命名器">×</button>
+      <div className="nm-nav">
+        <button className="nm-back ss-glass-capsule" autoFocus onClick={onClose} disabled={!!busy} aria-label="关闭命名器">
+          <ArrowLeft size={17}/>海报合成</button>
+        <span className="nm-local ss-glass-capsule"><ShieldCheck size={16}/>仅在本机处理</span>
+      </div>
+      <nav className="nm-rules ss-glass-capsule" aria-label="命名规则">
+        {rules.length > 1 || unavailable
+          ? <select aria-label="切换命名规则" disabled={lockRule} value={unavailable ? '' : rule.id}
+            onChange={e => switchRule(rules.find(r => r.id === e.target.value)!)}>
+            {unavailable && <option disabled value="">{session.type}</option>}
+            {rules.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select> : <strong>{rule.name}</strong>}
+        <button disabled={lockRule} onClick={() => setManagerOpen(true)}><Settings2 size={15}/>规则管理</button>
+      </nav>
+      <div className="nm-tools ss-glass-capsule">
+        <button aria-label={theme} title={'切换至' + theme} onClick={toggleTheme}>{dark ? <Sun size={18}/> : <Moon size={18}/>}</button>
+        <span title={account.username} aria-label={account.username}>{account.username[0].toUpperCase()}</span>
+      </div>
     </header>
-    {!session.type ? <div className="nm-choose">
-      <h3>选择命名类型</h3>
-      <button className="nm-rule" onClick={() => { change({ ...session, type: namingType, draft: blankGroup(account.username) }); focusProduct() }}>
-        <span><strong>{namingType}</strong><small>按商品分别编号，保留文件原格式</small></span>
-        <b aria-hidden="true">→</b>
-      </button>
-      <p>填写商品名称、创作者和商品 ID 后，即可预览完整文件名。</p>
-      {error && <p role="alert">{error}</p>}
-    </div> : <>
+    <div className="nm-scroll">
+      <div className="nm-heading">
+        <h1 id="nm-title"><Tag size={26}/>命名器</h1>
+        <ol className="nm-steps">
+          {['组货与排序', '智能核验', '安全改名/导出'].map((label, i) =>
+            <li key={label} aria-current={step === i + 1 ? 'step' : undefined}><b>{i + 1}</b>{label}</li>)}
+        </ol>
+      </div>
+      {rulesError && <p className="nm-warning" role="alert">{rulesError}</p>}
+      {unavailable && <p className="nm-warning" role="status">{loadingRules ? '正在恢复命名规则…' : '原规则已更改或无法使用，请在顶部重新选择规则后核对清单。'}</p>}
       <div className="nm-body">
-        <fieldset className="nm-editor" disabled={!!busy}>
-          <div className="nm-section"><h3>{editing === null ? '添加商品' : `编辑第 ${editing + 1} 组`}</h3>
-            <span className="nm-rule-name">{namingType}</span>
+        <fieldset className="nm-editor ss-glass-capsule" disabled={!!busy}>
+          <div className="nm-section">
+            <h2>{editing === null ? '添加商品' : '编辑第 ' + (editing + 1) + ' 组'}</h2>
+            <small>北京时间 · {today}</small>
           </div>
-          <div className="nm-fields" onPaste={event => {
-            // Single-line inputs silently strip CR/LF before onChange.
-            const text = event.clipboardData.getData('text/plain')
-            const at = text.search(/[\r\n]/)
-            if (at === -1) return
-            event.preventDefault()
-            setError(`粘贴内容第 ${Array.from(text.slice(0, at)).length + 1} 位有换行符，未粘贴。请复制单行文字。`)
-          }}>
+          <div className="nm-fields">
             <label>商品名称
-              <input ref={productInput} list="nm-products" value={draft.product} placeholder="例如 洁柔抽纸" autoComplete="off" {...fieldState('product')}
-                onChange={e => {
-                  const product = e.target.value
-                  const known = history.get(product)
-                  const old = history.get(draft.product)
-                  update({ product, id: known ?? (draft.id === old ? '' : draft.id) })
-                }} />
+              <input ref={productInput} list="nm-products" value={draft.product} placeholder="输入商品名称" autoComplete="off" {...fieldState('product')}
+                onChange={e => setField('product', e.target.value)} />
               <datalist id="nm-products">{[...history].map(([name, id]) => <option key={name} value={name}>{id}</option>)}</datalist>
             </label>
-            <label>创作者<input value={draft.creator} placeholder={`例如 ${account.username}`} autoComplete="off" {...fieldState('creator')}
-              onChange={e => update({ creator: e.target.value })}/></label>
-            <label>商品 ID<input value={draft.id} inputMode="numeric" placeholder="输入商品数字 ID" autoComplete="off" {...fieldState('id')}
-              onChange={e => update({ id: e.target.value })}/></label>
+            <label>创作者<input value={draft.creator} placeholder={'例如 ' + account.username} autoComplete="off" {...fieldState('creator')}
+              onChange={e => setField('creator', e.target.value)}/></label>
+            {rule.require_id && <label>商品 ID<input value={draft.id} inputMode="numeric" placeholder="输入商品数字 ID" autoComplete="off" {...fieldState('id')}
+              onChange={e => setField('id', e.target.value)}/></label>}
           </div>
           <div className="nm-guidance" aria-live="polite">
-            {invalid.length ? invalid.map(p =>
-              <p key={p.field} id={'nm-error-' + p.field} className="nm-field-error">{p.message}</p>)
-              : <small>{hasInput && errorInFields ? errorInFields : '请勿输入空格或符号，商品 ID 仅用数字 0–9。'}</small>}
+            {paste && <p id={'nm-error-' + paste.field} className="nm-field-error">
+              粘贴内容第 {paste.at} 位有换行符，未粘贴。
+              <button onClick={() => setField(paste.field, sanitizeFieldInput(paste.field, paste.text))}>一键清除空格/全角字符</button>
+              <button onClick={() => setPaste(undefined)}>放弃粘贴</button>
+            </p>}
+            {invalid.filter(p => p.field !== paste?.field).map(({ field, message }) => {
+              const raw = field === 'startSeq' ? seqText ?? String(draft.startSeq) : draft[field]
+              const canClean = field === 'product' || field === 'creator' || /[^0-9]/.test(raw)
+              return <p key={field} id={'nm-error-' + field} className="nm-field-error">{message}
+                {canClean && <button onClick={() => setField(field, sanitizeFieldInput(field, raw))}>一键清除空格/全角字符</button>}
+              </p>
+            })}
+            {!errors.length && hasInput && errorInFields && <small>{errorInFields}</small>}
+            {rule.require_id && !draft.id && history.get(draft.product) &&
+              <button className="nm-plain" onClick={() => update({ id: history.get(draft.product)! })}>
+                使用清单中的 ID {history.get(draft.product)}</button>}
           </div>
-          <div className="nm-preview">
-            <div><span>命名预览</span><small>北京时间 · {day}</small></div>
-            <strong aria-live="polite">{hasPreview ? filename(current, previous + 1,
-              extension(draft.sources[0]?.name || '示例.mp4')) : '填写上方三项信息后显示完整文件名'}</strong>
-            <small>{draft.sources.length ? '按添加顺序编号，保留每个文件的原后缀' : '暂以 .mp4 为例，添加文件后以原后缀为准'}</small>
-          </div>
-          <div className={`nm-drop${drag ? ' is-dragging' : ''}`}>
-            <strong>拖入视频或图片</strong>
+          {rule.require_id && <ProductCatalogStrip draft={draft} previous={groups[groups.length - 1]} onChoose={update}/>}
+          <details className="nm-advanced">
+            <summary>高级微调 <small>{draft.date || '默认当天'} · {draft.startSeq === undefined ? '自动续编' : '从 ' + draft.startSeq + ' 开始'}</small></summary>
+            <div className="nm-fields">
+              <label>自定义日期（YYYYMMDD）<input inputMode="numeric" value={draft.date} placeholder={defaultDay} {...fieldState('date')}
+                onChange={e => setField('date', e.target.value)} /></label>
+              <label>起始序号<input inputMode="numeric" value={seqText ?? draft.startSeq ?? ''} placeholder="自动续编" {...fieldState('startSeq')}
+                onChange={e => setField('startSeq', e.target.value)} /></label>
+              <button onClick={() => update({ date: editing === null ? '' : today, startSeq: undefined })}>恢复默认</button>
+            </div>
+          </details>
+          <FilenameAnatomy rule={rule} group={current} sequence={sequence} focusedField={focusedField} errors={errors}/>
+          <div className={'nm-drop' + (drag ? ' is-dragging' : '')}>
+            <strong><Files size={21}/>拖入视频或图片</strong>
             <div>
-              <button type="button" disabled={!!errorInFields} onClick={() => pickFiles.current?.click()}>选择文件</button>
-              <button type="button" disabled={!!errorInFields} onClick={() => void browseFolder()}>{folder ? '从原文件夹选取' : '选择文件夹'}</button>
+              <button type="button" onClick={() => pickFiles.current?.click()}>选择文件</button>
+              <button type="button" onClick={() => void browseFolder()}><FolderOpen size={15}/>{folder ? '从原文件夹选取' : '选择文件夹'}</button>
             </div>
             {folder && <div className="nm-source">
               <small title={folder.name}>{folder.name}</small>
-              <button type="button" className="nm-plain" disabled={!!errorInFields} onClick={() => void browseFolder(false, true)}>更换文件夹</button>
+              <button type="button" className="nm-plain" onClick={() => void browseFolder(false, true)}>更换文件夹</button>
             </div>}
             <input ref={pickFiles} type="file" multiple hidden accept={acceptMedia}
               onChange={e => { addFiles(Array.from(e.target.files || [])); e.target.value = '' }} />
@@ -480,23 +575,29 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
                 if (files.length) { setFolder(listLegacyFiles(files)); setFolderOpen(true) }
               }} />
           </div>
-          {draftRows.length > 0 && <><p className="nm-subtitle">本组 {draftRows.length} 个文件 · 原名与新名称</p>
-            <Names rows={draftRows} remove={index => update({ sources: draft.sources.filter((_, n) => n !== index) })} /></>}
+          {draftRows.length > 0 && <><div className="nm-section nm-subtitle"><strong>本组 {draftRows.length} 个文件</strong>
+            <button className="nm-plain" onClick={() => update({ sources: naturalSortSources(draft.sources) })}>
+              <ArrowUpDown size={14}/>按原名自然排序</button></div>
+            <Names rows={draftRows} move={move} remove={index => update({ sources: draft.sources.filter((_, n) => n !== index) })} /></>}
           <div className="nm-actions">
             {hasInput && <button onClick={() => {
               if (draft.sources.length && !window.confirm('放弃本组未暂存的修改？')) return
               const creator = editing === null && draft.creator ? draft.creator : account.username
               change({ ...session, editing: null, draft: blankGroup(creator) })
             }}>{editing === null ? '清除本组' : '取消编辑'}</button>}
-            <button className="nm-stage" disabled={!!errorInFields || !draft.sources.length} onClick={stageGroup}>
-              {editing === null ? '确认命名并暂存' : '保存修改'}</button>
+            <button className="nm-stage" disabled={unavailable || !!paste || !!errorInFields || !draft.sources.length} onClick={stageGroup}>
+              {editing === null ? '确认命名并加入清单' : '保存修改'}</button>
           </div>
         </fieldset>
-        <section className="nm-queue" aria-label="待导出清单">
+        <section className="nm-queue ss-glass-capsule" aria-label="待导出清单">
           <div className="nm-section">
-            <h3>待导出清单 <span>{groups.length} 组</span></h3>
+            <h2>待导出清单 <span>{groups.length} 组</span></h2>
             <button className="nm-plain" disabled={!!busy} onClick={() => {
-              if (window.confirm('清空本次任务？暂存的命名、文件关联和未保存的输入都会移除，电脑里的文件不会删除。')) change(emptySession(account.username))
+              if (window.confirm('清空本次任务？暂存的命名、文件关联和未保存的输入都会移除，电脑里的文件不会删除。')) {
+                setFolder(undefined)
+                setInPlace(undefined)
+                change({ ...emptySession(account.username), type: rule.name, ruleId: rule.id, ruleUpdatedAt: rule.updated_at })
+              }
             }}>清空本次任务</button>
           </div>
           {retry && <section className="nm-failures" aria-label="导出失败明细">
@@ -517,16 +618,16 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
             <input hidden type="file" multiple ref={matchFolder} {...{ webkitdirectory: '', directory: '' }} onChange={e => reconnect(e.target)} />
           </div>}
           {!groups.length ? <div className="nm-empty">
-            <span aria-hidden="true"><TagIcon /></span>
+            <span aria-hidden="true"><ListChecks size={32}/></span>
             <strong>暂存的商品将显示在这里</strong>
-            <p>每个商品从 01 开始编号，同一商品继续编号。<br />全部暂存后，检查命名再一起导出。</p>
+            <p>同一商品自动续编，可在高级微调中设置起始序号。<br />全部暂存后，检查命名再一起导出。</p>
           </div> : <div className="nm-groups">{groups.map((g, index) => {
             const rows = saved[index]
             const messages = issues.filter(i => i.group === index)
             return <article className={`nm-group${messages.length ? ' nm-invalid' : ''}${editing === index ? ' nm-editing' : ''}`} key={index}>
               <div className="nm-group-head">
                 <b>{serial(index + 1)}</b>
-                <div><strong>{g.product}</strong><small>{g.creator} · ID {g.id} · {g.date}</small></div>
+                <div><strong>{g.product}</strong><small>{g.creator}{rule.require_id && ' · ID ' + g.id} · {g.date}</small></div>
                 <button className="nm-plain" disabled={!!busy || index === editing} onClick={() => editGroup(index)}>{editing === index ? '编辑中' : '编辑'}</button>
                 <button className="nm-plain" disabled={!!busy || editing !== null} onClick={() => removeGroup(index)}>移除</button>
               </div>
@@ -536,7 +637,8 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
           })}</div>}
         </section>
       </div>
-      <footer className="nm-footer">
+    </div>
+    <footer className="nm-footer ss-glass-capsule">
         <div aria-live="polite">
           {!memoryOK && <p role="alert">浏览器无法保存本次清单，刷新网页将丢失文件关联。</p>}
           {error && <p role="alert">{error}</p>}
@@ -552,21 +654,22 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
         </div>}
         <div className="nm-bottom">
           <div><strong>{quantity}</strong>
-            {checked && !retry && !reviewOpen ? exportOptions
-              : <small>{hasInput ? '有未暂存的内容，请先保存或清除本组' : retry ? '仅重试失败项，原文件夹和序号不变' : '检查通过后可选择新建文件夹或原路径重命名'}</small>}
+            <small>{hasInput ? '请先保存或清除本组' : retry ? '仅重试失败项，原文件夹和序号不变' : '原路径改名将逐字节核验'}</small>
           </div>
+          {!retry && !reviewOpen && exportOptions}
           {busy === '检查' ? <button className="nm-check" onClick={() => setReviewOpen(true)}>查看检查进度</button>
-            : <button disabled={!!busy || !count || hasInput} className="nm-check" onClick={() => void checkAll()}>检查全部命名</button>}
+            : <button disabled={!!busy || !count || hasInput || unavailable} className="nm-check" onClick={() => void checkAll()}>检查全部命名</button>}
           <button disabled={!!busy || !checked} className="nm-export" onClick={() => void exportFiles()}>{retry ? `仅重试失败项（${retry.failures.length}）` : exportLabel}</button>
         </div>
       </footer>
-      {folderOpen && folder && <NamingFolderPicker folder={folder.name} product={draft.product} id={draft.id}
+      {managerOpen && <RuleManagerModal rules={rules} activeId={unavailable ? '' : rule.id} inUse={!!groups.length}
+        onChange={(next, select) => { setRules(next); if (select) switchRule(select) }} onClose={() => setManagerOpen(false)}/>}
+      {folderOpen && folder && <NamingFolderPicker folder={folder.name} product={draft.product} id={rule.require_id ? draft.id : ''}
         items={items} onCancel={() => setFolderOpen(false)} onAdd={paths => void addFromFolder(paths)} />}
       {reviewOpen && <NamingCheck groups={groups} plan={saved} count={count}
         done={report?.count ?? progress} issues={report?.issues ?? liveIssues} report={report}
         options={exportOptions} exportLabel={exportLabel} onClose={() => setReviewOpen(false)} onExport={() => void exportFiles()} />}
       {plan && <ConfirmRename plan={plan} onCancel={() => { setPlan(undefined); setNotice('已取消，未修改文件。') }}
         onConfirm={() => void applyRename()} />}
-    </>}
-  </dialog>
+  </section>
 }
