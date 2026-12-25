@@ -1,4 +1,5 @@
-import { supportedMedia, type MediaInput, type Session } from './naming'
+import { groupTitle, supportedMedia, type MediaInput, type Session } from './naming'
+import { BUILTIN_RULE } from './namingRules'
 
 type Folder = FileSystemDirectoryHandle
 type Browser = Window & {
@@ -55,13 +56,15 @@ export function listLegacyFiles(files: File[]): FolderListing {
 
 const compare = new Intl.Collator('zh-CN', { numeric: true }).compare
 
-export function folderItems(listing: FolderListing, session: Session) {
+export function folderItems(listing: FolderListing, session: Session, rule = BUILTIN_RULE) {
   const used = new Map<string, string>()
-  for (const group of [...session.groups.filter((_, i) => i !== session.editing), session.draft]) {
+  for (const [i, group] of [...session.groups, session.draft].entries()) {
+    if (i === session.editing) continue
+    const title = groupTitle(group, group === session.draft ? session.editing ?? i : i, rule)
     for (const source of group.sources) {
       if (source.origin?.root && source.origin.root !== listing.root) continue
       const path = source.path || listing.name + '/' + source.name
-      used.set(path, group.product || '本组')
+      used.set(path, title)
     }
   }
   return [...listing.entries.keys()].sort(compare).map(path => ({ path, usedBy: used.get(path) }))

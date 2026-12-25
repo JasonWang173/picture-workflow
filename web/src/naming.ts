@@ -1,5 +1,7 @@
 import { fingerprint, readableFile, sameBytes } from './namingFiles'
-import { BUILTIN_RULE, buildFilenameSegments, type NamingField, type NamingRule } from './namingRules'
+import { BUILTIN_RULE, buildFilenameSegments, mediaSuffix, ruleBlocks, ruleFieldValue, ruleHasProductIdPair,
+  type FieldCharset, type NamingRule } from './namingRules'
+export { ruleFieldValue, setRuleFieldValue, ruleHasProductIdPair } from './namingRules'
 
 // Only the live tab has file and directory handles. Recovery records never
 // grant access to the user's filesystem.
@@ -9,7 +11,7 @@ export const acceptMedia = 'video/*,image/*,.mkv,.mov,.m4v,.mts,.m2ts,.avi,.flv,
 type Origin = { handle: FileSystemFileHandle; root?: FileSystemDirectoryHandle }
 export type MediaInput = File | { file: File; path: string; origin: Origin }
 export type Source = { name: string; size: number; modified: number; path: string; file?: File; fingerprint?: string; origin?: Origin }
-export type Group = { product: string; creator: string; id: string; date: string; startSeq?: number; sources: Source[] }
+export type Group = { product: string; creator: string; id: string; date: string; values?: Record<string, string>; startSeq?: number; sources: Source[] }
 export type Session = {
   type: string; ruleId?: string; ruleUpdatedAt?: string
   groups: Group[]; draft: Group; editing: number | null; skippedDuplicates?: number
@@ -80,23 +82,23 @@ export function extension(name: string) {
 }
 
 export function supportedMedia(name: string) {
-  return /^\.(mp4|mov|webm|avi|mkv|m4v|wmv|flv|mpg|mpeg|mpe|rmvb|rm|ts|mts|m2ts|3gp|3g2|mxf|ogv|vob|asf|m2v|f4v|m4s|jpg|jpeg|jfif|jpe|png|apng|webp|avif|heic|heif|gif|bmp|tiff?|jxl|dng|cr[23]|arw|nef|ico|svg)$/i.test(extension(name))
+  return mediaSuffix.test(extension(name))
 }
 
 export function serial(sequence: number) {
   return String(sequence).padStart(2, '0')
 }
 
-export function filename(group: Group, sequence: number, suffix: string, rule = BUILTIN_RULE) {
-  return buildFilenameSegments(rule, group, sequence, suffix).map(part => part.text).join('')
+export function filename(group: Group, sequence: number, suffix: string, rule = BUILTIN_RULE, sourceName?: string) {
+  return buildFilenameSegments(rule, group, sequence, suffix, sourceName).map(part => part.text).join('')
 }
 
 const nameChar = /[\p{Unified_Ideograph}〇A-Za-z0-9]/u
-const fields = [
-  { key: 'product', label: '商品名称', allowed: nameChar },
-  { key: 'creator', label: '创作者', allowed: nameChar },
-  { key: 'id', label: '商品 ID', allowed: /[0-9]/ },
-] as const
+const charsets: Record<FieldCharset, [RegExp, string]> = {
+  alnum_cn: [nameChar, '汉字、英文字母和半角数字'],
+  alnum: [/[A-Za-z0-9]/, '英文字母和半角数字'],
+  digits: [/[0-9]/, '半角数字 0–9'],
+}
 
 function describeChar(char: string) {
   switch (char) {
@@ -119,10 +121,18 @@ function describeChar(char: string) {
 // Validate the literal input, before trimming or Unicode normalization can
 // conceal whitespace, lookalike separators or full-width characters.
 export function fieldProblems(group: Group, rule = BUILTIN_RULE) {
-  const problems: { field: NamingField; message: string }[] = []
-  for (const { key, label, allowed } of fields) {
-    if (key === 'id' && !rule.require_id) continue
-    const value = group[key]
+  const problems: { field: string; message: string }[] = []
+  for (const block of ruleBlocks(rule)) {
+    const key = block.id
+    if (block.kind === 'date' && group.date && !validDay(group.date))
+      problems.push({ field: key, message: '日期无效，请输入真实日期（YYYYMMDD）' })
+    if (block.kind === 'seq' && group.startSeq !== undefined &&
+        (!Number.isInteger(group.startSeq) || group.startSeq < 1 || group.startSeq > 9999))
+      problems.push({ field: key, message: '起始序号应为 1–9999 的整数' })
+    if (block.kind !== 'creator' && block.kind !== 'field') continue
+    const [allowed, description] = charsets[block.kind === 'creator' ? 'alnum_cn' : block.charset]
+    const label = block.kind === 'creator' ? '创作者' : block.label === '商品ID' ? '商品 ID' : block.label
+    const value = block.kind === 'creator' ? group.creator : ruleFieldValue(group, block)
     if (!value) {
       problems.push({ field: key, message: `请填写${label}` })
       continue
@@ -137,13 +147,9 @@ export function fieldProblems(group: Group, rule = BUILTIN_RULE) {
     }
     if (invalid) {
       const more = invalid > details.length ? `等 ${invalid} 处` : ''
-      const rule = key === 'id' ? '半角数字 0–9' : '汉字、英文字母和半角数字'
-      problems.push({ field: key, message: `${label} ${details.join('、')}${more}不符合要求，仅支持${rule}。` })
+      problems.push({ field: key, message: `${label} ${details.join('、')}${more}不符合要求，仅支持${description}。` })
     }
   }
-  if (group.date && !validDay(group.date)) problems.push({ field: 'date', message: '日期无效，请输入真实日期（YYYYMMDD）' })
-  if (group.startSeq !== undefined && (!Number.isInteger(group.startSeq) || group.startSeq < 1 || group.startSeq > 9999))
-    problems.push({ field: 'startSeq', message: '起始序号应为 1–9999 的整数' })
   return problems
 }
 
@@ -162,14 +168,24 @@ function nameMismatch(actual: string, expected: string, pos: number) {
 }
 
 export function previewRows(group: Group, groupIndex: number, previous: number, rule = BUILTIN_RULE): Row[] {
+  const start = ruleBlocks(rule).some(b => b.kind === 'seq') ? group.startSeq : undefined
   return group.sources.map((source, offset) => {
-    const sequence = (group.startSeq ?? previous + 1) + offset
-    return { group: groupIndex, source, sequence, name: filename(group, sequence, extension(source.name), rule) }
+    const sequence = (start ?? previous + 1) + offset
+    return { group: groupIndex, source, sequence, name: filename(group, sequence, extension(source.name), rule, source.name) }
   })
 }
 
-export function productKey(group: Group, rule: NamingRule) {
-  return rule.require_id ? group.id : group.product.toLowerCase()
+export function productKey(group: Group, rule = BUILTIN_RULE) {
+  const fields = ruleBlocks(rule).filter(b => b.kind === 'field')
+  const grouped = fields.filter(b => b.group_by)
+  const keys = (grouped.length ? grouped : fields).map(b => ruleFieldValue(group, b).toLowerCase())
+  return keys.length > 1 ? JSON.stringify(keys) : keys[0] ?? ''
+}
+
+export function groupTitle(group: Group, index: number, rule: NamingRule) {
+  const fields = ruleBlocks(rule).filter(b => b.kind === 'field')
+  const main = fields.find(b => b.id === 'product') ?? fields[0]
+  return (main && ruleFieldValue(group, main)) || ('第 ' + (index + 1) + ' 组 · ' + rule.name)
 }
 
 export function buildPlan(groups: Group[], rule = BUILTIN_RULE) {
@@ -183,9 +199,11 @@ export function buildPlan(groups: Group[], rule = BUILTIN_RULE) {
   })
 }
 
-export function pending(session: Session) {
+export function pending(session: Session, rule = BUILTIN_RULE) {
   const { draft, editing } = session
-  return editing !== null || !!(draft.product || draft.id || draft.sources.length || draft.date || draft.startSeq !== undefined)
+  return editing !== null || !!draft.sources.length || ruleBlocks(rule).some(b =>
+    (b.kind === 'field' && !!ruleFieldValue(draft, b)) ||
+    (b.kind === 'date' && !!draft.date) || (b.kind === 'seq' && draft.startSeq !== undefined))
 }
 
 export function matchesRule(session: Session, rule: NamingRule) {
@@ -200,6 +218,10 @@ export function stage(session: Session, day = beijingDay(), defaultCreator = '',
   if (!type || !matchesRule(session, rule) || !draft.sources.length) throw new Error('请先选择命名类型并添加文件')
   // Preserve the original date and position when editing an existing group.
   const saved = { ...draft, date: draft.date || (editing === null ? day : groups[editing].date) }
+  if (draft.values) {
+    saved.product = ruleFieldValue(draft, { id: 'product' })
+    saved.id = ruleFieldValue(draft, { id: 'id' })
+  }
   const next = groups.slice()
   next[editing ?? next.length] = saved
   return { ...session, ruleId: rule.id, ruleUpdatedAt: rule.updated_at,
@@ -223,10 +245,16 @@ export function validatePlan(session: Session, plan?: Row[][], rule = BUILTIN_RU
     seen.add(key)
   }
   if (!matchesRule(session, rule)) flag(-1, '命名规则已更改，请重新选择规则并检查')
-  if (!session.groups.length || pending(session)) {
-    flag(-1, '请先暂存全部商品，或清除未暂存的内容')
+  if (!session.groups.length || pending(session, rule)) {
+    flag(-1, '请先暂存全部文件，或清除未暂存的内容')
   }
-  if (session.groups.length !== plan.length) flag(-1, '待导出商品组数不符', 'sequence')
+  if (session.groups.length !== plan.length) flag(-1, '待导出文件组数不符', 'sequence')
+  const blocks = ruleBlocks(rule)
+  const pair = ruleHasProductIdPair(rule)
+  const creator = blocks.some(b => b.kind === 'creator')
+  const date = blocks.some(b => b.kind === 'date')
+  const seq = blocks.find(b => b.kind === 'seq')
+  const id = blocks.find(b => b.kind === 'field' && b.id === 'id')
   const byId = new Map<string, string>()
   const byName = new Map<string, string>()
   const conflictingIds = new Set<string>()
@@ -237,48 +265,53 @@ export function validatePlan(session: Session, plan?: Row[][], rule = BUILTIN_RU
   const encoder = new TextEncoder()
   session.groups.forEach((g, i) => {
     for (const problem of fieldProblems(g, rule)) {
-      flag(i, problem.message, problem.field === 'id' ? 'id' : problem.field === 'startSeq' ? 'sequence' : 'format')
+      flag(i, problem.message, problem.field === id?.id ? 'id' : problem.field === seq?.id ? 'sequence' : 'format')
     }
-    if (!g.date) flag(i, '请编辑该组并填写日期')
+    if (date && !g.date) flag(i, '请编辑该组并填写日期')
     if (!g.sources.length || plan[i]?.length !== g.sources.length) flag(i, '待导出文件数量不符', 'sequence')
-    if (g.creator !== session.groups[0].creator) flag(i, '创作者与第 1 组不一致，请核对')
-    const product = g.product.toLowerCase()
-    if (rule.require_id) {
-      if (byId.has(g.id) && byId.get(g.id) !== g.product) conflictingIds.add(g.id)
-      if (byName.has(product) && byName.get(product) !== g.id) conflictingNames.add(product)
-      byName.set(product, g.id)
-      byId.set(g.id, g.product)
+    if (creator && g.creator !== session.groups[0].creator) flag(i, '创作者与第 1 组不一致，请核对')
+    if (pair) {
+      const product = ruleFieldValue(g, { id: 'product' })
+      const productId = ruleFieldValue(g, { id: 'id' })
+      const key = product.toLowerCase()
+      if (byId.has(productId) && byId.get(productId) !== product) conflictingIds.add(productId)
+      if (byName.has(key) && byName.get(key) !== productId) conflictingNames.add(key)
+      byName.set(key, productId)
+      byId.set(productId, product)
     }
     const identity = productKey(g, rule)
-    const first = g.startSeq ?? (counts.get(identity) || 0) + 1
+    const first = (seq && g.startSeq) ?? (counts.get(identity) || 0) + 1
     for (const [position, row] of (plan[i] || []).entries()) {
       // Check the actual export names against the ordered inputs, independently
       // of the counter used to build the preview.
       const pos = first + position
       counts.set(identity, Math.max(counts.get(identity) || 0, pos))
-      const sequenceKey = identity + ':' + pos
-      if (sequences.has(sequenceKey)) flag(i, '同一商品序号重复，请调整起始序号', 'sequence', pos)
-      sequences.add(sequenceKey)
+      if (seq) {
+        const sequenceKey = identity + ':' + pos
+        if (sequences.has(sequenceKey)) flag(i, pair ? '同一商品序号重复，请调整起始序号' : '同组序号重复，请调整起始序号', 'sequence', pos)
+        sequences.add(sequenceKey)
+      }
       const src = row.source
       const suffix = extension(src.name)
       if (!supportedMedia(src.name) || !src.size) flag(i, '空文件或不支持的扩展名', 'format', row.sequence)
       if (!src.file) flag(i, '需要重新关联原文件', 'readable', row.sequence)
-      const expected = [rule.prefix, g.product, ...(rule.mid_tag ? [rule.mid_tag] : []),
-        g.creator, g.date, String(pos).padStart(rule.seq_pad, '0')].join(rule.separator)
-        + (rule.require_id ? rule.id_separator + g.id : '') + suffix
-      if (row.group !== i || src !== g.sources[position] || row.sequence !== pos)
+      const expected = filename(g, pos, suffix, rule, src.name)
+      if (row.group !== i || src !== g.sources[position] || (seq && row.sequence !== pos))
         flag(i, '文件顺序或序号异常', 'sequence', row.sequence)
       if (row.name !== expected) flag(i, nameMismatch(row.name, expected, pos), 'format', row.sequence)
+      if (/[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(row.name)
+        || /[. ]$/.test(row.name) || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(row.name))
+        flag(i, '文件名包含 Windows 非法字符或保留名称', 'format', row.sequence)
       const key = row.name.normalize('NFC').toLowerCase()
       if (names.has(key)) flag(i, '存在重名文件', 'format', row.sequence)
       names.add(key)
-      if (encoder.encode(row.name).length > 255) flag(i, '文件名过长，请缩短商品名称或创作者', 'format', row.sequence)
+      if (encoder.encode(row.name).length > 255) flag(i, '文件名超过 255 字节，请缩短字段或固定文字', 'format', row.sequence)
     }
   })
   // Surface both sides of a conflict, including any earlier batches of this product.
   session.groups.forEach((g, i) => {
-    if (conflictingIds.has(g.id)) flag(i, '同一个商品 ID 对应了不同商品名称或大小写', 'product')
-    if (conflictingNames.has(g.product.toLowerCase())) flag(i, '同一个商品名称对应了不同 ID', 'product')
+    if (conflictingIds.has(ruleFieldValue(g, { id: 'id' }))) flag(i, '同一个商品 ID 对应了不同商品名称或大小写', 'product')
+    if (conflictingNames.has(ruleFieldValue(g, { id: 'product' }).toLowerCase())) flag(i, '同一个商品名称对应了不同 ID', 'product')
   })
   return issues
 }
@@ -311,7 +344,9 @@ export async function inspect(session: Session, progress: (done: number, issues:
   return {
     issues, approval: issues.length ? null : { session, rows },
     products: new Set(session.groups.map(g => productKey(g, rule))).size, count: rows.length,
-    requireId: rule.require_id, customSequence: session.groups.some(g => g.startSeq !== undefined),
+    groups: session.groups.length, hasProduct: ruleBlocks(rule).some(b => b.kind === 'field' && b.id === 'product'),
+    requireId: ruleBlocks(rule).some(b => b.kind === 'field' && b.id === 'id'),
+    hasSequence: ruleBlocks(rule).some(b => b.kind === 'seq'), customSequence: session.groups.some(g => g.startSeq !== undefined),
     readable, duplicates, skipped: session.skippedDuplicates ?? 0,
   }
 }
@@ -323,11 +358,12 @@ export function checkSummary(report: Inspection) {
   const invalidFormat = failed.has('format') || failed.has('id')
   const invalidProduct = failed.has('product') || failed.has('id')
   return [
-    { label: '商品数量', value: `${products} 个`, bad: !products },
+    report.hasProduct ? { label: '商品数量', value: `${products} 个`, bad: !products }
+      : { label: '文件组数', value: `${report.groups} 组`, bad: !report.groups },
     { label: '文件总数', value: `${count} 个`, bad: !count },
     { label: '命名格式', value: invalidFormat ? '需核对' : '全部正确', bad: invalidFormat },
     { label: '商品 ID', value: !report.requireId ? '无需填写' : invalidProduct ? '需核对' : '对应一致', bad: invalidProduct },
-    { label: '文件序号', value: failed.has('sequence') ? '需核对' : report.customSequence ? '按指定序号' : '连续无缺失', bad: failed.has('sequence') },
+    { label: '文件序号', value: !report.hasSequence ? '无需编号' : failed.has('sequence') ? '需核对' : report.customSequence ? '按指定序号' : '连续无缺失', bad: failed.has('sequence') },
     { label: '重复文件', value: incomplete ? (duplicates ? `至少 ${duplicates} 个` : '未检查完整') : `${duplicates} 个`, bad: incomplete || duplicates > 0 },
     { label: '文件可读性', value: incomplete ? `${readable} / ${count} 正常` : '全部正常', bad: incomplete },
   ]
@@ -337,7 +373,10 @@ export function remember(session: Session, username = '') {
   const key = username ? storageKey + ':' + username : storageKey
   try {
     if (!session.type) sessionStorage.removeItem(key)
-    else sessionStorage.setItem(key, JSON.stringify(session, (key, value) => key === 'file' || key === 'origin' ? undefined : value))
+    else {
+      const metadata = (group: Group) => ({ ...group, sources: group.sources.map(({ file, origin, ...source }) => source) })
+      sessionStorage.setItem(key, JSON.stringify({ ...session, draft: metadata(session.draft), groups: session.groups.map(metadata) }))
+    }
     return true
   } catch {
     try { sessionStorage.removeItem(key) } catch { /* storage disabled */ }
@@ -349,17 +388,28 @@ export function restore(username = ''): Session {
   try {
     const raw = sessionStorage.getItem(username ? storageKey + ':' + username : storageKey)
     if (!raw) return emptySession(username)
-    const value: Session = JSON.parse(raw, (key, v) => key === 'file' || key === 'origin' ? undefined : v)
+    const value: Session = JSON.parse(raw)
     if (typeof value.type !== 'string' || !value.type || (!value.ruleId && value.type !== namingType)
       || (value.ruleId !== undefined && typeof value.ruleId !== 'string') || !Array.isArray(value.groups)
       || (value.skippedDuplicates !== undefined && (!Number.isSafeInteger(value.skippedDuplicates) || value.skippedDuplicates < 0))
       || (value.editing !== null && (!Number.isInteger(value.editing) || !value.groups[value.editing]))) return emptySession(username)
     for (const g of [...value.groups, value.draft]) {
+      if (g.values !== undefined) {
+        if (!g.values || typeof g.values !== 'object' || Array.isArray(g.values) ||
+          !Object.entries(g.values).every(([key, value]) => /^[a-zA-Z0-9_-]{1,32}$/.test(key) && typeof value === 'string'))
+          return emptySession(username)
+        g.product = ruleFieldValue(g, { id: 'product' })
+        g.id = ruleFieldValue(g, { id: 'id' })
+      }
       if (![g.product, g.creator, g.id, g.date].every(v => typeof v === 'string') || !Array.isArray(g.sources)
         || (g.startSeq !== undefined && typeof g.startSeq !== 'number')
         || !g.sources.every(s => typeof s.name === 'string' && typeof s.path === 'string'
           && (s.fingerprint === undefined || /^[0-9a-f]{64}$/.test(s.fingerprint))
           && Number.isSafeInteger(s.size) && s.size > 0 && Number.isFinite(s.modified))) return emptySession(username)
+      for (const source of g.sources) {
+        delete source.file
+        delete source.origin
+      }
     }
     if (!value.draft.creator && username) value.draft.creator = username
     return value

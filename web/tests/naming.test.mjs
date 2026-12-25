@@ -723,3 +723,143 @@ test('relinking a moved folder uses the newly selected relative path for in-plac
   assert.equal(plan.pairs[0].from, 'new/sub/one.mp4')
   assert.equal(dest.writes.length, 0)
 })
+
+const { smartParseExample, formatRuleDate, sourceStem, ruleBlocks } = await load('namingRules')
+const { ruleFieldValue, setRuleFieldValue, ruleHasProductIdPair, fieldProblems, pending, productKey, groupTitle } = await load('naming')
+const free = blocks => ({ id: 'any', name: '自由命名', builtin: false, blocks })
+const freeQueue = (rule, ...groups) => ({ ...queue(...groups), type: rule.name, ruleId: rule.id })
+const noSlots = (...names) => ({
+  ...blankGroup(), sources: names.map((name, i) => mediaSource(file(name, name + i))),
+})
+
+test('examples preserve connectors and strip media extensions, with optional unique inferred identities', () => {
+  const blocks = smartParseExample('  20261225-美团买药-感冒立减_001+009876-lh-审核版.MOV  ')
+  assert.deepEqual(blocks.map(b => b.kind), ['date', 'fixed', 'fixed', 'seq', 'field', 'creator', 'fixed'])
+  assert.deepEqual(blocks.map(b => b.joiner), ['', '-', '-', '_', '+', '-', '-'])
+  assert.equal(blocks[0].format, 'YYYYMMDD')
+  assert.equal(blocks[3].pad, 3)
+  assert.equal(blocks[4].label, '编号ID')
+  assert.equal(blocks[4].charset, 'digits')
+  assert.equal(blocks[4].group_by, true)
+  assert.equal(blocks[6].text, '审核版')
+  assert.equal(new Set(blocks.map(b => b.id)).size, blocks.length)
+  const draft = setRuleFieldValue({ ...blankGroup('lh'), date: '20261225' }, blocks[4].id, '009876')
+  assert.equal(filename(draft, 1, '.MOV', free(blocks)), '20261225-美团买药-感冒立减_001+009876-lh-审核版.MOV')
+  for (const ext of ['.mp4', '.jpg', '.png', '.WEBP', '']) {
+    const parsed = smartParseExample('0102+abcd-zz_01' + ext)
+    assert.deepEqual(parsed.map(b => b.kind), ['date', 'creator', 'fixed', 'seq'])
+    assert.equal(parsed[0].format, 'MMDD')
+    assert.equal(parsed[3].pad, 2)
+  }
+  assert.deepEqual(smartParseExample('  '), [])
+  assert.equal(smartParseExample('0001')[0].pad, 4)
+  assert.equal(smartParseExample('20261332')[0].kind, 'field')
+  assert.equal(smartParseExample('封面.txt')[0].text, '封面.txt')
+  for (const raw of ['-开头--中间_+结尾+', '++', '甲-乙++丙']) {
+    assert.equal(filename(blankGroup(), 1, '', free(smartParseExample(raw))), raw)
+  }
+})
+
+test('automatic blocks skip absent form checks and number the entire batch continuously', async () => {
+  const rule = free(smartParseExample('20261225-审核版_001.mp4'))
+  const draft = { ...noSlots('v.mp4', 'y.jpg'), creator: '??', product: ' ', id: 'bad' }
+  assert.equal(productKey(draft, rule), '')
+  assert.equal(ruleHasProductIdPair(rule), false)
+  const first = stage({ ...freeQueue(rule), draft }, day, 'lh', rule)
+  const q = stage({ ...first, draft: noSlots('z.PNG') }, day, 'lh', rule)
+  const report = await inspect(q, noop, rule)
+  assert.deepEqual(report.approval.rows.map(row => row.name),
+    ['20261215-审核版_001.mp4', '20261215-审核版_002.jpg', '20261215-审核版_003.PNG'])
+  assert.equal(checkSummary(report).find(i => i.label === '商品 ID').value, '无需填写')
+  assert.equal(checkSummary(report).find(i => i.label === '文件组数').value, '2 组')
+  const listing = { name: '目录', entries: new Map([['目录/z.PNG', null]]) }
+  assert.equal(folderItems(listing, q, rule)[0].usedBy, '第 2 组 · 自由命名')
+  assert.equal(groupTitle(draft, 1, rule), '第 2 组 · 自由命名')
+  for (const [format, output] of Object.entries({
+    YYYYMMDD: day, YYMMDD: '261215', MMDD: '1215', 'YYYY-MM-DD': '2026-12-15',
+  })) {
+    assert.equal(formatRuleDate(day, format), output)
+    assert.equal(filename({ ...draft, date: day }, 1, '.png', free([{ ...rule.blocks[0], format }])), output + '.png')
+  }
+  assert.equal(pending({ ...q, draft: { ...blankGroup(), id: 'ignored' } }, rule), false)
+})
+
+test('custom fields validate literal inputs and group sequences by a collision-free tuple', async () => {
+  const blocks = [
+    { id: 'campaign', kind: 'field', label: '活动', charset: 'alnum_cn', joiner: '' },
+    { id: 'store', kind: 'field', label: '门店', charset: 'alnum', joiner: '_', group_by: true },
+    { id: 'code', kind: 'field', label: '代码', charset: 'digits', joiner: '+', group_by: true },
+    { id: 'n', kind: 'seq', pad: 4, joiner: '-' },
+    { id: 'end', kind: 'fixed', text: '审核版', joiner: '' },
+  ]
+  const rule = free(blocks)
+  const input = (campaign, store, code) => ({ ...noSlots(campaign + store + code + '.MOV'), values: { campaign, store, code } })
+  const a = input('春季', 'A1', '23'), b = input('冬季', 'A12', '3'), c = input('冬季', 'a1', '23')
+  const plan = buildPlan([a, b, c], rule)
+  assert.deepEqual(plan.flat().map(row => row.name),
+    ['春季_A1+23-0001审核版.MOV', '冬季_A12+3-0001审核版.MOV', '冬季_a1+23-0002审核版.MOV'])
+  assert.ok((await inspect(freeQueue(rule, a, b, c), noop, rule)).approval)
+  assert.equal(groupTitle(a, 0, rule), '春季')
+  assert.equal(pending({ ...freeQueue(rule), draft: { ...blankGroup(), values: { code: '7' } } }, rule), true)
+  const ungrouped = free(blocks.map(b => ({ ...b, group_by: false })))
+  assert.notEqual(productKey(a, ungrouped), productKey(c, ungrouped))
+  const issues = fieldProblems(input('促 销', 'A一', '０1'), rule)
+  assert.deepEqual(issues.map(i => i.field), ['campaign', 'store', 'code'])
+  assert.match(issues[1].message, /门店.*第 2 位/)
+  assert.equal(sanitizeFieldInput('alnum', '中文Ａ２.- X'), 'A2X')
+  assert.equal(sanitizeFieldInput('digits', ' ID０３ '), '03')
+  assert.equal(sanitizeFieldInput('alnum_cn', ' 春季A +２'), '春季A2')
+  assert.equal(ruleFieldValue(setRuleFieldValue(a, 'store', ''), blocks[1]), '')
+  assert.equal(ruleFieldValue(a, blocks[1]), 'A1')
+  const segments = buildFilenameSegments(rule, a, 1, '.MOV')
+  assert.deepEqual(segments.filter(s => !['ext','sep'].includes(s.kind)).map(s => s.blockId), blocks.map(b => b.id))
+  assert.equal(segments.map(s => s.text).join(''), plan[0][0].name)
+})
+
+test('per-source original names are retained, with global Windows, length and normalized collision guards even without seq', async () => {
+  const original = { id: 'raw', kind: 'original', joiner: '' }
+  const rule = free([original, { id: 'end', kind: 'fixed', text: '审核版', joiner: '+' }])
+  const g = { ...noSlots('A.b.MOV', 'Z.jpeg'), startSeq: -5, date: 'invalid' }
+  const q = freeQueue(rule, g)
+  const report = await inspect(q, noop, rule)
+  assert.deepEqual(report.approval.rows.map(row => row.name), ['A.b+审核版.MOV', 'Z+审核版.jpeg'])
+  assert.equal(checkSummary(report).find(i => i.label === '文件序号').value, '无需编号')
+  assert.equal(sourceStem('dir\\sub/a.b.mp4'), 'a.b')
+  const target = folderStore()
+  const folder = await exportApproved(q, report.approval, noop, async () => target, false, undefined, rule)
+  assert.deepEqual([...target.folders.get(folder).files.keys()], ['A.b+审核版.MOV', 'Z+审核版.jpeg'])
+  const identity = free([original])
+  for (const names of [['a.jpg', 'A.JPG'], ['e\u0301.jpg', 'é.JPG'], ['a:b.mp4'], ['x\u202e.jpg'],
+    ['x?.jpg'], ['CON.mp4'], ['NUL.txt.jpg'], ['长'.repeat(84) + '.jpg']]) {
+    const invalid = freeQueue(identity, noSlots(...names))
+    assert.equal((await inspect(invalid, noop, identity)).approval, null, names.join())
+  }
+  const same = free([{ kind: 'fixed', text: '静图', id: 'f', joiner: '' }])
+  const issues = validatePlan(freeQueue(same, noSlots('x.png'), noSlots('y.PNG')), undefined, same)
+  assert.ok(issues.some(i => i.message.includes('重名')))
+  assert.ok(!issues.some(i => i.kind === 'sequence'))
+})
+
+test('block values override old slots, survive metadata recovery and reject bad storage', () => {
+  const { blocks, ...legacy } = BUILTIN_RULE
+  assert.deepEqual(ruleBlocks(legacy), blocks)
+  assert.equal(ruleHasProductIdPair(legacy), true)
+  const updated = setRuleFieldValue(setRuleFieldValue(group(), 'product', '纸'), 'id', '001')
+  assert.equal(updated.product, updated.values.product)
+  assert.equal(updated.id, updated.values.id)
+  assert.equal(productKey(updated), '001')
+  assert.ok(validatePlan(queue(updated, { ...updated, values: { product: '水', id: '001' } })).some(i => i.kind === 'product'))
+  const entries = new Map()
+  globalThis.sessionStorage = { setItem:(k,v) => entries.set(k,v), getItem:k => entries.get(k), removeItem:k => entries.delete(k) }
+  try {
+    const draft = setRuleFieldValue(setRuleFieldValue(updated, 'file', '名称'), 'origin', '来源')
+    const q = { ...queue(), draft }
+    remember(q)
+    assert.deepEqual(restore().draft.values, draft.values)
+    assert.equal(restore().draft.sources[0].file, undefined)
+    for (const values of [[], null, { field: 123 }, { 'bad/key': 'x' }, { file: {} }]) {
+      entries.set(storageKey, JSON.stringify({ ...q, draft: { ...draft, values } }))
+      assert.deepEqual(restore(), emptySession())
+    }
+  } finally { delete globalThis.sessionStorage }
+})

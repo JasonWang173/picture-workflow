@@ -1,15 +1,20 @@
 import { useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 import { extension, type Group } from '../naming'
-import { buildFilenameSegments, type NamingField, type NamingRule } from '../namingRules'
+import { buildFilenameSegments, ruleBlocks, type NamingRule } from '../namingRules'
 
 export default function FilenameAnatomy({ rule, group, sequence, focusedField, errors }: {
-  rule: NamingRule; group: Group; sequence: number; focusedField?: NamingField; errors: NamingField[]
+  rule: NamingRule; group: Group; sequence: number; focusedField?: string; errors: string[]
 }) {
   const [copied, setCopied] = useState('')
-  const parts = buildFilenameSegments(rule, {
-    ...group, product: group.product || '{商品名称}', creator: group.creator || '{创作者}', id: group.id || '{商品ID}',
-  }, sequence, extension(group.sources[0]?.name || 'file.mp4'))
+  const sourceName = group.sources[0]?.name
+  const blocks = ruleBlocks(rule)
+  const parts = buildFilenameSegments(rule, group, sequence, extension(sourceName || 'file.mp4'), sourceName)
+    .map(part => {
+      if (part.text) return part
+      const block = blocks.find(b => b.id === part.blockId)
+      return { ...part, text: block?.kind === 'field' ? '{' + block.label + '}' : '{创作者}' }
+    })
   const name = parts.map(part => part.text).join('')
   async function copy() {
     try {
@@ -27,11 +32,14 @@ export default function FilenameAnatomy({ rule, group, sequence, focusedField, e
       </button>
     </div>
     <div className="nm-segments" aria-hidden="true">
-      {parts.map(({ kind, text }, index) => {
-        const field = kind === 'seq' ? 'startSeq' : kind
-        const invalid = errors.some(error => error === field)
-        return <span key={index} data-kind={kind}
-          className={(field === focusedField ? 'is-focused ' : '') + (invalid ? 'is-invalid' : '')}>{text}</span>
+      {parts.map(({ kind, text, blockId }, index) => {
+        const field = kind !== 'sep' && kind !== 'ext'
+        const focused = field && blockId === focusedField
+        const invalid = field && errors.includes(blockId)
+        return <span key={index} data-kind={kind} data-block-id={field ? blockId : undefined}
+          className={(focused ? 'is-focused ' : '') + (invalid ? 'is-invalid' : '')}>
+          <span key={text} className="nm-segment-text">{text}</span>
+        </span>
       })}
     </div>
     <div className="nm-fullname" aria-live="polite">{name}</div>

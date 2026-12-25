@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { checkSummary, previousProductId, serial, type Group, type Inspection, type Issue, type Row } from './naming'
+import { checkSummary, groupTitle, previousProductId, serial, type Group, type Inspection, type Issue, type Row } from './naming'
+import type { NamingRule } from './namingRules'
 import type { RenamePlan } from './namingRename'
 
 export function ConfirmRename({ plan, onCancel, onConfirm }: {
@@ -14,7 +15,7 @@ export function ConfirmRename({ plan, onCancel, onConfirm }: {
   const action = plan.reverting ? '恢复原名' : '原路径重命名'
   const [confirmed, setConfirmed] = useState(false)
   const conflicts = plan.pairs.map(({ from, id }) => {
-    const old = previousProductId(from)
+    const old = id && previousProductId(from)
     return !plan.reverting && old && old !== id
   })
   const count = conflicts.filter(Boolean).length
@@ -61,6 +62,7 @@ export function CheckReport({ report, onDetails }: { report: Inspection; onDetai
 }
 
 type CheckProps = {
+  rule: NamingRule
   groups: Group[]
   plan: Row[][]
   count: number
@@ -74,7 +76,7 @@ type CheckProps = {
 }
 
 export default function NamingCheck({
-  groups, plan, count, done, issues, report, options, exportLabel, onClose, onExport,
+  rule, groups, plan, count, done, issues, report, options, exportLabel, onClose, onExport,
 }: CheckProps) {
   const modal = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
@@ -112,7 +114,7 @@ export default function NamingCheck({
         {plan.map((rows, index) => {
           const groupIssues = problems.get(String(index))
           return <section key={index}>
-            <h3><span>{serial(index + 1)}</span>{groups[index].product}<small>{rows.length} 个文件</small></h3>
+            <h3><span>{serial(index + 1)}</span>{groupTitle(groups[index], index, rule)}<small>{rows.length} 个文件</small></h3>
             {groupIssues?.map(message => <p className="nm-review-error" key={message}>{message}</p>)}
             <ol>{rows.map(row => {
               const number = ++position

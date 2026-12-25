@@ -1,13 +1,13 @@
-import { mediaSource, type Approved, type Row, type Session, type Source } from './naming'
+import { groupTitle, mediaSource, ruleFieldValue, type Approved, type Row, type Session, type Source } from './naming'
 import { approvedRows, FileProblem, requireVacant, writeOriginal } from './namingExport'
 import { fingerprint, readableFile } from './namingFiles'
 import { pickFolder } from './namingFolders'
-import { BUILTIN_RULE } from './namingRules'
+import { BUILTIN_RULE, ruleBlocks, type NamingRule } from './namingRules'
 
 type Progress = (done: number) => void
 type Folder = FileSystemDirectoryHandle
 type Job = { dir: Folder; source: Source; name: string; digest: string; group: number }
-type Batch = { session: Session; root: Folder; jobs: Job[] }
+type Batch = { session: Session; root: Folder; jobs: Job[]; rule: NamingRule }
 export type Undo = Batch
 export type RenamePlan = {
   folder: string
@@ -94,7 +94,7 @@ export async function prepareRename(session: Session, approval: Approved | null,
     }
     progress(i + 1)
   }
-  return ready({ session, root, jobs }, false, rule.require_id)
+  return ready({ session, root, jobs, rule }, false)
 }
 
 export async function prepareUndo(session: Session, undo: Undo, progress: Progress): Promise<RenamePlan> {
@@ -111,13 +111,15 @@ export async function prepareUndo(session: Session, undo: Undo, progress: Progre
   return ready(undo, true)
 }
 
-function ready(batch: Batch, reverting: boolean, requireId = true): RenamePlan {
-  const { session, jobs, root } = batch
+function ready(batch: Batch, reverting: boolean): RenamePlan {
+  const { session, jobs, root, rule } = batch
+  const id = ruleBlocks(rule).find(b => b.kind === 'field' && b.id === 'id')
   let used = false
   return {
     root, folder: root.name, reverting,
     pairs: jobs.map(({ source, name, group }) => ({
-      from: source.path || source.name, to: name, product: session.groups[group].product, id: requireId ? session.groups[group].id : '',
+      from: source.path || source.name, to: name, product: groupTitle(session.groups[group], group, rule),
+      id: id ? ruleFieldValue(session.groups[group], id) : '',
     })),
     async apply(current, progress) {
       if (used || current !== session) throw new FileProblem('清单已改变，请重新检查。')
@@ -164,7 +166,7 @@ function ready(batch: Batch, reverting: boolean, requireId = true): RenamePlan {
         ...g, sources: g.sources.map(s => replacements.get(s) ?? s),
       })) } : session
       const remaining = reverting ? jobs.slice(completed) : reverse
-      const undo = remaining.length ? { session: next, root, jobs: remaining } : undefined
+      const undo = remaining.length ? { session: next, root, jobs: remaining, rule } : undefined
       return { session: next, completed, error, undo }
     },
   }

@@ -7,9 +7,10 @@ import './naming.css'
 import FilenameAnatomy from './naming/FilenameAnatomy'
 import RuleManagerModal from './naming/RuleManagerModal'
 import ProductCatalogStrip from './naming/ProductCatalogStrip'
-import { BUILTIN_RULE, fetchNamingRules, naturalSortSources, sanitizeFieldInput, type NamingField, type NamingRule } from './namingRules'
+import { BUILTIN_RULE, fetchNamingRules, formatRuleDate, naturalSortSources, ruleBlocks, ruleFieldValue,
+  ruleHasProductIdPair, sanitizeFieldInput, setRuleFieldValue, type NamingRule } from './namingRules'
 import {
-  acceptMedia, beijingDay, blankGroup, buildPlan, collectFiles, emptySession, fieldProblems,
+  acceptMedia, beijingDay, blankGroup, buildPlan, collectFiles, emptySession, fieldProblems, groupTitle,
   inspect, matchesRule, pending, previewRows, productKey, relink, remember, restore, serial,
   stage, type Group, type Inspection, type Issue, type MediaInput, type Row, type Session,
 } from './naming'
@@ -41,11 +42,12 @@ function Names({ rows, move, remove }: { rows: Row[]; move?: (index: number, off
     </li>)}</ol>
 }
 
-function GroupDetails({ rows }: { rows: Row[] }) {
+function GroupDetails({ rows, pad }: { rows: Row[]; pad?: number }) {
   const [expanded, setExpanded] = useState(false)
   if (!rows.length) return null
   return <details onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary>{rows.length} 个文件 · 序号 {serial(rows[0].sequence)}{rows.length > 1 && '–' + serial(rows[rows.length - 1].sequence)} · 查看明细</summary>
+    <summary>{rows.length} 个文件{pad && ' · 序号 ' + String(rows[0].sequence).padStart(pad, '0') +
+      (rows.length > 1 ? '–' + String(rows[rows.length - 1].sequence).padStart(pad, '0') : '')} · 查看明细</summary>
     {expanded && <Names rows={rows} />}
   </details>
 }
@@ -64,11 +66,17 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   const [rulesError, setRulesError] = useState('')
   const [loadingRules, setLoadingRules] = useState(true)
   const [managerOpen, setManagerOpen] = useState(false)
-  const [focusedField, setFocusedField] = useState<NamingField>()
-  const [paste, setPaste] = useState<{ field: NamingField; text: string; at: number }>()
+  const [focusedField, setFocusedField] = useState<string>()
+  const [paste, setPaste] = useState<{ field: string; text: string; at: number }>()
   const [seqText, setSeqText] = useState<string>()
   const selected = rules.find(r => r.id === session.ruleId)
   const rule = selected ?? BUILTIN_RULE
+  const blocks = ruleBlocks(rule)
+  const pair = ruleHasProductIdPair(rule)
+  const inputs = blocks.filter(b => b.kind === 'field' || b.kind === 'creator')
+  const date = blocks.find(b => b.kind === 'date')
+  const seq = blocks.find(b => b.kind === 'seq')
+  const productId = inputs.find(b => b.kind === 'field' && b.id === 'id')
   const unavailable = !selected || !matchesRule(session, selected)
   const [today, setToday] = useState(beijingDay)
   const [busy, setBusy] = useState('')
@@ -103,7 +111,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   const root = useMemo(() => originalRoot(saved.flat()) ?? verifiedRoot, [saved, verifiedRoot])
   const inPlace = inPlaceChoice ?? !!root
   const history = useMemo(() => new Map(groups.map(g => [g.product, g.id])), [groups])
-  const items = useMemo(() => folderOpen && folder ? folderItems(folder, session) : [], [folderOpen, folder, session])
+  const items = useMemo(() => folderOpen && folder ? folderItems(folder, session, rule) : [], [folderOpen, folder, session, rule])
 
   useEffect(() => {
     if (!open) return
@@ -170,10 +178,16 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   const current = { ...draft, date: day }
   const problems = fieldProblems(draft, rule)
   const errorInFields = problems[0]?.message
-  const invalid = problems.filter(p => p.field === 'startSeq' || draft[p.field])
+  function rawValue(field: string) {
+    if (seq?.id === field) return seqText ?? String(draft.startSeq ?? '')
+    if (date?.id === field) return draft.date
+    const block = inputs.find(b => b.id === field)
+    return block?.kind === 'creator' ? draft.creator : ruleFieldValue(draft, { id: field })
+  }
+  const invalid = problems.filter(p => rawValue(p.field))
   const errors = invalid.map(p => p.field)
   if (paste) errors.push(paste.field)
-  function fieldState(field: NamingField) {
+  function fieldState(field: string) {
     return {
       'aria-invalid': errors.includes(field),
       'aria-describedby': errors.includes(field) ? 'nm-error-' + field : undefined,
@@ -189,12 +203,12 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
       },
     }
   }
-  const hasInput = pending(session) || !!paste
+  const hasInput = pending(session, rule) || !!paste
   const checked = approval?.session === session && !unavailable && !paste
   const draftRows = previewRows(current, editing ?? groups.length, previous, rule)
   const sequence = draft.startSeq ?? previous + 1
   const productCount = new Set(groups.map(group => productKey(group, rule))).size
-  const quantity = `${productCount} 个商品 · ${count} 个文件 · ${sizeLabel(bytes)}`
+  const quantity = `${pair ? productCount + ' 个商品' : groups.length + ' 组'} · ${count} 个文件 · ${sizeLabel(bytes)}`
 
   function change(next: Session) {
     if (busy || plan) return
@@ -215,11 +229,20 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     change({ ...session, draft: { ...draft, ...values } })
   }
 
-  function setField(field: NamingField, value: string) {
-    if (field === 'startSeq') {
+  function setField(field: string, value: string) {
+    const block = blocks.find(b => b.id === field)
+    if (block?.kind === 'seq') {
       setSeqText(value)
       update({ startSeq: !value ? undefined : /^[0-9]{1,4}$/.test(value) ? Number(value) : 0 })
-    } else update({ [field]: value })
+    } else if (block?.kind === 'field') update(setRuleFieldValue(draft, field, value))
+    else if (block?.kind === 'date' || block?.kind === 'creator') update({ [block.kind]: value })
+  }
+
+  function clean(field: string, raw: string) {
+    const block = blocks.find(b => b.id === field)
+    if (!block || block.kind === 'fixed' || block.kind === 'original') return
+    const charset = block.kind === 'field' ? block.charset : block.kind === 'seq' ? 'startSeq' : block.kind
+    setField(field, sanitizeFieldInput(charset, raw))
   }
 
   function switchRule(next: NamingRule) {
@@ -317,7 +340,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     if (errorInFields || paste || unavailable || !draft.sources.length) return
     const next = stage(session, beijingDay(), account.username, rule)
     change(next)
-    setNotice(`已${editing === null ? '暂存' : '更新'}「${draft.product}」的 ${draft.sources.length} 个文件。可继续添加商品或检查全部命名。`)
+    setNotice(`已${editing === null ? '暂存' : '更新'}「${groupTitle(draft, editing ?? groups.length, rule)}」的 ${draft.sources.length} 个文件。可继续添加文件或检查全部命名。`)
     focusProduct()
   }
 
@@ -354,13 +377,13 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   }
 
   function editGroup(index: number) {
-    if (hasInput && !window.confirm('有尚未暂存的修改。放弃这些修改并编辑所选商品？')) return
+    if (hasInput && !window.confirm('有尚未暂存的修改。放弃这些修改并编辑所选文件组？')) return
     change({ ...session, editing: index, draft: groups[index] })
     focusProduct()
   }
 
   function removeGroup(index: number) {
-    if (!window.confirm(`从清单移除第 ${index + 1} 组「${groups[index].product}」？原文件不受影响。`)) return
+    if (!window.confirm(`从清单移除「${groupTitle(groups[index], index, rule)}」？原文件不受影响。`)) return
     change({ ...session, groups: groups.filter((_, n) => n !== index) })
   }
 
@@ -512,49 +535,54 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
       <div className="nm-body">
         <fieldset className="nm-editor ss-glass-capsule" disabled={!!busy}>
           <div className="nm-section">
-            <h2>{editing === null ? '添加商品' : '编辑第 ' + (editing + 1) + ' 组'}</h2>
-            <small>北京时间 · {today}</small>
+            <h2>{editing === null ? (pair ? '添加商品' : '添加文件组') : '编辑第 ' + (editing + 1) + ' 组'}</h2>
+            {date && <small>北京时间 · {today}</small>}
           </div>
-          <div className="nm-fields">
-            <label>商品名称
-              <input ref={productInput} list="nm-products" value={draft.product} placeholder="输入商品名称" autoComplete="off" {...fieldState('product')}
-                onChange={e => setField('product', e.target.value)} />
-              <datalist id="nm-products">{[...history].map(([name, id]) => <option key={name} value={name}>{id}</option>)}</datalist>
-            </label>
-            <label>创作者<input value={draft.creator} placeholder={'例如 ' + account.username} autoComplete="off" {...fieldState('creator')}
-              onChange={e => setField('creator', e.target.value)}/></label>
-            {rule.require_id && <label>商品 ID<input value={draft.id} inputMode="numeric" placeholder="输入商品数字 ID" autoComplete="off" {...fieldState('id')}
-              onChange={e => setField('id', e.target.value)}/></label>}
-          </div>
+          {inputs.length ? <div className="nm-fields nm-dynamic">
+            {inputs.map((block, i) => {
+              const creator = block.kind === 'creator'
+              const label = creator ? '创作者' : block.label
+              const product = pair && block.id === 'product'
+              return <label key={block.id}>{label}
+                <input ref={i === 0 ? productInput : undefined} list={product ? 'nm-products' : undefined}
+                  inputMode={!creator && block.charset === 'digits' ? 'numeric' : undefined}
+                  value={rawValue(block.id)} placeholder={creator ? '例如 ' + account.username : '输入' + label}
+                  autoComplete="off" {...fieldState(block.id)} onChange={e => setField(block.id, e.target.value)}/>
+              </label>
+            })}
+            {pair && <datalist id="nm-products">{[...history].map(([name, id]) => <option key={name} value={name}>{id}</option>)}</datalist>}
+          </div> : <div className="nm-automatic"><ListChecks size={18}/>当前规则为全自动规则，无需填写字段，直接拖入文件即可加入清单。</div>}
           <div className="nm-guidance" aria-live="polite">
             {paste && <p id={'nm-error-' + paste.field} className="nm-field-error">
               粘贴内容第 {paste.at} 位有换行符，未粘贴。
-              <button onClick={() => setField(paste.field, sanitizeFieldInput(paste.field, paste.text))}>一键清除空格/全角字符</button>
+              <button onClick={() => clean(paste.field, paste.text)}>一键清除空格/全角字符</button>
               <button onClick={() => setPaste(undefined)}>放弃粘贴</button>
             </p>}
             {invalid.filter(p => p.field !== paste?.field).map(({ field, message }) => {
-              const raw = field === 'startSeq' ? seqText ?? String(draft.startSeq) : draft[field]
-              const canClean = field === 'product' || field === 'creator' || /[^0-9]/.test(raw)
+              const raw = rawValue(field)
+              const canClean = (field !== seq?.id && field !== date?.id) || /[^0-9]/.test(raw)
               return <p key={field} id={'nm-error-' + field} className="nm-field-error">{message}
-                {canClean && <button onClick={() => setField(field, sanitizeFieldInput(field, raw))}>一键清除空格/全角字符</button>}
+                {canClean && <button onClick={() => clean(field, raw)}>一键清除空格/全角字符</button>}
               </p>
             })}
             {!errors.length && hasInput && errorInFields && <small>{errorInFields}</small>}
-            {rule.require_id && !draft.id && history.get(draft.product) &&
-              <button className="nm-plain" onClick={() => update({ id: history.get(draft.product)! })}>
+            {pair && !draft.id && history.get(draft.product) &&
+              <button className="nm-plain" onClick={() => setField('id', history.get(draft.product)!)}>
                 使用清单中的 ID {history.get(draft.product)}</button>}
           </div>
-          {rule.require_id && <ProductCatalogStrip draft={draft} previous={groups[groups.length - 1]} onChoose={update}/>}
-          <details className="nm-advanced">
-            <summary>高级微调 <small>{draft.date || '默认当天'} · {draft.startSeq === undefined ? '自动续编' : '从 ' + draft.startSeq + ' 开始'}</small></summary>
+          {pair && <ProductCatalogStrip draft={draft} previous={groups[groups.length - 1]} onChoose={({ product, id }) =>
+            update(setRuleFieldValue(setRuleFieldValue(draft, 'product', product), 'id', id))}/>}
+          {(date || seq) && <details key={rule.id} className="nm-advanced">
+            <summary>高级微调 <small>{[date && (draft.date || '默认当天'),
+              seq && (draft.startSeq === undefined ? '自动续编' : '从 ' + draft.startSeq + ' 开始')].filter(Boolean).join(' · ')}</small></summary>
             <div className="nm-fields">
-              <label>自定义日期（YYYYMMDD）<input inputMode="numeric" value={draft.date} placeholder={defaultDay} {...fieldState('date')}
-                onChange={e => setField('date', e.target.value)} /></label>
-              <label>起始序号<input inputMode="numeric" value={seqText ?? draft.startSeq ?? ''} placeholder="自动续编" {...fieldState('startSeq')}
-                onChange={e => setField('startSeq', e.target.value)} /></label>
-              <button onClick={() => update({ date: editing === null ? '' : today, startSeq: undefined })}>恢复默认</button>
+              {date && <label>自定义日期（YYYYMMDD）<input inputMode="numeric" value={draft.date} placeholder={defaultDay} {...fieldState(date.id)}
+                onChange={e => setField(date.id, e.target.value)} /></label>}
+              {seq && <label>起始序号<input inputMode="numeric" value={rawValue(seq.id)} placeholder="自动续编" {...fieldState(seq.id)}
+                onChange={e => setField(seq.id, e.target.value)} /></label>}
+              <button onClick={() => update({ ...(date && { date: editing === null ? '' : today }), ...(seq && { startSeq: undefined }) })}>恢复默认</button>
             </div>
-          </details>
+          </details>}
           <FilenameAnatomy rule={rule} group={current} sequence={sequence} focusedField={focusedField} errors={errors}/>
           <div className={'nm-drop' + (drag ? ' is-dragging' : '')}>
             <strong><Files size={21}/>拖入视频或图片</strong>
@@ -619,20 +647,23 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
           </div>}
           {!groups.length ? <div className="nm-empty">
             <span aria-hidden="true"><ListChecks size={32}/></span>
-            <strong>暂存的商品将显示在这里</strong>
-            <p>同一商品自动续编，可在高级微调中设置起始序号。<br />全部暂存后，检查命名再一起导出。</p>
+            <strong>暂存的文件组将显示在这里</strong>
+            <p>{seq ? '同组文件自动续编，可在高级微调中设置起始序号。' : '当前规则不含序号，请确保每个文件名唯一。'}<br />全部暂存后，检查命名再一起导出。</p>
           </div> : <div className="nm-groups">{groups.map((g, index) => {
             const rows = saved[index]
             const messages = issues.filter(i => i.group === index)
             return <article className={`nm-group${messages.length ? ' nm-invalid' : ''}${editing === index ? ' nm-editing' : ''}`} key={index}>
               <div className="nm-group-head">
                 <b>{serial(index + 1)}</b>
-                <div><strong>{g.product}</strong><small>{g.creator}{rule.require_id && ' · ID ' + g.id} · {g.date}</small></div>
+                <div><strong>{groupTitle(g, index, rule)}</strong>
+                  <small>{[inputs.some(b => b.kind === 'creator') && g.creator,
+                    productId && 'ID ' + ruleFieldValue(g, productId), date && formatRuleDate(g.date, date.format)]
+                    .filter(Boolean).join(' · ')}</small></div>
                 <button className="nm-plain" disabled={!!busy || index === editing} onClick={() => editGroup(index)}>{editing === index ? '编辑中' : '编辑'}</button>
                 <button className="nm-plain" disabled={!!busy || editing !== null} onClick={() => removeGroup(index)}>移除</button>
               </div>
               {[...new Set(messages.map(m => m.message))].map(message => <p key={message} className="nm-field-error">{message}</p>)}
-              <GroupDetails rows={rows} />
+              <GroupDetails rows={rows} pad={seq?.pad} />
             </article>
           })}</div>}
         </section>
@@ -662,11 +693,11 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
           <button disabled={!!busy || !checked} className="nm-export" onClick={() => void exportFiles()}>{retry ? `仅重试失败项（${retry.failures.length}）` : exportLabel}</button>
         </div>
       </footer>
-      {managerOpen && <RuleManagerModal rules={rules} activeId={unavailable ? '' : rule.id} inUse={!!groups.length}
+      {managerOpen && <RuleManagerModal username={account.username} rules={rules} activeId={unavailable ? '' : rule.id} inUse={!!groups.length}
         onChange={(next, select) => { setRules(next); if (select) switchRule(select) }} onClose={() => setManagerOpen(false)}/>}
-      {folderOpen && folder && <NamingFolderPicker folder={folder.name} product={draft.product} id={rule.require_id ? draft.id : ''}
+      {folderOpen && folder && <NamingFolderPicker folder={folder.name} product={groupTitle(draft, editing ?? groups.length, rule)} id={productId ? draft.id : ''}
         items={items} onCancel={() => setFolderOpen(false)} onAdd={paths => void addFromFolder(paths)} />}
-      {reviewOpen && <NamingCheck groups={groups} plan={saved} count={count}
+      {reviewOpen && <NamingCheck rule={rule} groups={groups} plan={saved} count={count}
         done={report?.count ?? progress} issues={report?.issues ?? liveIssues} report={report}
         options={exportOptions} exportLabel={exportLabel} onClose={() => setReviewOpen(false)} onExport={() => void exportFiles()} />}
       {plan && <ConfirmRename plan={plan} onCancel={() => { setPlan(undefined); setNotice('已取消，未修改文件。') }}

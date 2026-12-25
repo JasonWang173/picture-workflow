@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
 from contextlib import closing, contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -27,19 +29,127 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def _legacy_to_blocks(data: dict) -> list[dict]:
+    sep = data.get("separator", "-")
+    blocks = [
+        {"id": "prefix", "joiner": "", "kind": "fixed", "text": data["prefix"]},
+        {"id": "product", "joiner": sep, "kind": "field", "label": "商品名称",
+         "charset": "alnum_cn", "group_by": False},
+    ]
+    if data.get("mid_tag"):
+        blocks.append({"id": "mid", "joiner": sep, "kind": "fixed", "text": data["mid_tag"]})
+    blocks.extend([
+        {"id": "creator", "joiner": sep, "kind": "creator"},
+        {"id": "date", "joiner": sep, "kind": "date", "format": "YYYYMMDD"},
+        {"id": "seq", "joiner": sep, "kind": "seq", "pad": data.get("seq_pad", 2)},
+    ])
+    if data.get("require_id", True):
+        blocks.append({"id": "id", "joiner": data.get("id_separator", "+"), "kind": "field",
+                       "label": "商品ID", "charset": "digits", "group_by": True})
+    return blocks
+
+
+BUILTIN_RULE["blocks"] = _legacy_to_blocks(BUILTIN_RULE)
+_LEGACY_KEYS = {"prefix", "mid_tag", "separator", "id_separator", "seq_pad", "require_id"}
+
+
+def _block_text(value, label: str, limit: int) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= limit:
+        raise ValueError(f"{label}长度应为 1–{limit} 个字符")
+    if value != value.strip() or _INVALID.search(value):
+        raise ValueError(f"{label}不能包含首尾空格或非法文件名字符")
+    return value
+
+
+def _validate_blocks(blocks: list) -> list[dict]:
+    if not isinstance(blocks, list) or not 1 <= len(blocks) <= 20:
+        raise ValueError("规则应包含 1–20 个积木")
+    seen = set()
+    unique = set()
+    fields = 0
+    result = []
+    for i, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            raise ValueError("积木格式无效")
+        key, kind, joiner = block.get("id"), block.get("kind"), block.get("joiner")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", key) or key in seen:
+            raise ValueError("积木 ID 无效或重复")
+        seen.add(key)
+        if joiner not in ("", "-", "_", "+") or (i == 0 and joiner != ""):
+            raise ValueError("分隔符无效，首块不能有分隔符")
+        item = {"id": key, "joiner": joiner, "kind": kind}
+        if kind == "fixed":
+            item["text"] = _block_text(block.get("text"), "固定文字", 60)
+        elif kind == "field":
+            fields += 1
+            if fields > 6:
+                raise ValueError("最多添加 6 个手动输入项")
+            item["label"] = _block_text(block.get("label"), "字段名称", 24)
+            if block.get("charset") not in ("alnum_cn", "digits", "alnum"):
+                raise ValueError("字段字符规则无效")
+            item["charset"] = block["charset"]
+            if "group_by" in block:
+                if not isinstance(block["group_by"], bool):
+                    raise ValueError("分组依据必须为布尔值")
+                item["group_by"] = block["group_by"]
+        elif kind in ("creator", "date", "seq", "original"):
+            if kind in unique:
+                raise ValueError("创作者、日期、序号和原文件名各只能出现一次")
+            unique.add(kind)
+            if kind == "date":
+                if block.get("format") not in ("YYYYMMDD", "YYMMDD", "MMDD", "YYYY-MM-DD"):
+                    raise ValueError("日期格式无效")
+                item["format"] = block["format"]
+            elif kind == "seq":
+                if type(block.get("pad")) is not int or block["pad"] not in (1, 2, 3, 4):
+                    raise ValueError("序号位数只能为 1–4")
+                item["pad"] = block["pad"]
+        else:
+            raise ValueError("积木类型无效")
+        result.append(item)
+    if all(b["kind"] == "fixed" for b in result):
+        stem = "".join(b["joiner"] + b["text"] for b in result)
+        if stem in (".", "..") or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", stem, re.I):
+            raise ValueError("不能使用保留文件名")
+    return result
+
+
+def _summary(blocks: list[dict]) -> dict:
+    fixed = [b["text"] for b in blocks if b["kind"] == "fixed"]
+    product_id = next((b for b in blocks if b["kind"] == "field" and b["id"] == "id"), None)
+    return {
+        "prefix": fixed[0] if fixed else "", "mid_tag": fixed[1] if len(fixed) > 1 else "",
+        "separator": next((b["joiner"] for b in blocks if b["joiner"] in ("-", "_")), "-"),
+        "id_separator": (product_id and product_id["joiner"]) or "+",
+        "seq_pad": next((b["pad"] for b in blocks if b["kind"] == "seq"), 2),
+        "require_id": product_id is not None,
+    }
+
+
 def _rule_fields(data: dict) -> dict:
     if data.get("id") == BUILTIN_RULE["id"] or data.get("builtin"):
         raise ValueError("内置规则受保护")
+    name = _block_text(data.get("name"), "规则名称", 40)
+    if name == BUILTIN_RULE["name"] or name in (".", ".."):
+        raise ValueError("规则名称保留或与内置规则重名")
+    if "blocks" in data:
+        blocks = _validate_blocks(data["blocks"])
+        fields = _summary(blocks)
+    else:
+        fields = _legacy_fields(data)
+        blocks = _legacy_to_blocks(fields)
+    return dict(fields, name=name, blocks_json=json.dumps(blocks, ensure_ascii=False))
+
+
+def _legacy_fields(data: dict) -> dict:
     fields = {}
-    for key, label, limit in (("name", "规则名称", 40), ("prefix", "前缀", 60), ("mid_tag", "渠道标签", 60)):
+    for key, label, limit in (("prefix", "前缀", 60), ("mid_tag", "渠道标签", 60)):
         value = data.get(key, "")
         if not isinstance(value, str) or (not value and key != "mid_tag") or len(value) > limit:
             raise ValueError(f"{label}长度应为 {0 if key == 'mid_tag' else 1}–{limit} 个字符")
         if value.strip() != value or _INVALID.search(value) or value in {".", ".."}:
             raise ValueError(f"{label}不能包含首尾空格或非法文件名字符")
         fields[key] = value
-    if fields["name"] == BUILTIN_RULE["name"]:
-        raise ValueError("不能与内置规则重名")
     fields["separator"] = data.get("separator", "-")
     fields["id_separator"] = data.get("id_separator", "+")
     fields["seq_pad"] = data.get("seq_pad", 2)
@@ -54,8 +164,11 @@ def _rule_fields(data: dict) -> dict:
     return fields
 
 
-def _rule(row: sqlite3.Row) -> dict:
-    return dict(row, builtin=False, require_id=bool(row["require_id"]))
+def _rule(row: sqlite3.Row | dict) -> dict:
+    data = dict(row, builtin=False, require_id=bool(row["require_id"]))
+    encoded = data.pop("blocks_json")
+    data["blocks"] = json.loads(encoded) if encoded else _legacy_to_blocks(data)
+    return data
 
 
 class NamingStore:
@@ -106,11 +219,16 @@ class NamingStore:
                 UNIQUE(product COLLATE NOCASE, product_id)
             );
         """)
+        # Serialize the check and migration across processes on first use.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if "blocks_json" not in {r[1] for r in db.execute("PRAGMA table_info(naming_rules)")}:
+                db.execute("ALTER TABLE naming_rules ADD COLUMN blocks_json TEXT")
 
     def list_rules(self) -> list[dict]:
         with self._connect() as db:
             rows = db.execute("SELECT * FROM naming_rules ORDER BY created_at, rowid")
-            return [BUILTIN_RULE.copy(), *map(_rule, rows)]
+            return [deepcopy(BUILTIN_RULE), *map(_rule, rows)]
 
     def create_rule(self, payload: dict, username: str) -> dict:
         fields = _rule_fields(payload)
@@ -121,12 +239,12 @@ class NamingStore:
             fields.update(id=uuid4().hex, created_by=username, created_at=now, updated_at=now)
             try:
                 db.execute("""INSERT INTO naming_rules
-                    (id, name, prefix, mid_tag, separator, id_separator, seq_pad, require_id, created_by, created_at, updated_at)
+                    (id, name, prefix, mid_tag, separator, id_separator, seq_pad, require_id, blocks_json, created_by, created_at, updated_at)
                     VALUES (:id, :name, :prefix, :mid_tag, :separator, :id_separator, :seq_pad, :require_id,
-                            :created_by, :created_at, :updated_at)""", fields)
+                            :blocks_json, :created_by, :created_at, :updated_at)""", fields)
             except sqlite3.IntegrityError:
                 raise ValueError("规则名称已存在") from None
-            return dict(fields, builtin=False)
+            return _rule(fields)
 
     def update_rule(self, rule_id: str, payload: dict, username: str) -> dict:
         if rule_id == BUILTIN_RULE["id"]:
@@ -135,15 +253,20 @@ class NamingStore:
             row = db.execute("SELECT * FROM naming_rules WHERE id=?", (rule_id,)).fetchone()
             if row is None:
                 raise KeyError(rule_id)
-            fields = _rule_fields({**_rule(row), **payload})
+            current = dict(row)
+            # A name-only edit must retain the complete chain. Explicit legacy
+            # fields without blocks still use the old client's update semantics.
+            if current["blocks_json"] and not _LEGACY_KEYS.intersection(payload) and "blocks" not in payload:
+                current["blocks"] = json.loads(current["blocks_json"])
+            fields = _rule_fields({**current, **payload})
             fields.update(id=rule_id, updated_at=_now())
             try:
                 db.execute("""UPDATE naming_rules SET name=:name, prefix=:prefix, mid_tag=:mid_tag,
                     separator=:separator, id_separator=:id_separator, seq_pad=:seq_pad,
-                    require_id=:require_id, updated_at=:updated_at WHERE id=:id""", fields)
+                    require_id=:require_id, blocks_json=:blocks_json, updated_at=:updated_at WHERE id=:id""", fields)
             except sqlite3.IntegrityError:
                 raise ValueError("规则名称已存在") from None
-            return {**_rule(row), **fields}
+            return _rule({**current, **fields})
 
     def delete_rule(self, rule_id: str) -> bool:
         if rule_id == BUILTIN_RULE["id"]:
