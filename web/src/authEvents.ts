@@ -1,5 +1,7 @@
-export type Account = { username: string; display_name: string }
+export type Account = { username: string; display_name: string; phone_masked?: string | null }
 export type Session = { account: Account | null; remembered?: Account | null; session_expires_at?: number }
+export const phonePattern = /^1[3-9]\d{9}$/
+export const phoneError = '请输入有效的 11 位中国大陆手机号'
 export const sessionChange = 'workbench-session-change'
 export const expiredMessage = '登录已失效，请重新登录'
 export const authExpired = 'workbench-auth-expired'
@@ -46,7 +48,7 @@ export async function accountRequest(endpoint: string, payload?: object): Promis
     signal: AbortSignal.timeout(15_000), cache: 'no-store',
     ...(payload && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }),
   })
-  if (response.status === 401 && endpoint === 'change-password') notifyAuthExpired()
+  if (response.status === 401 && (endpoint === 'change-password' || endpoint === 'bind-phone')) notifyAuthExpired()
   const data = await response.json().catch(() => null)
   if (!response.ok || !data || typeof data !== 'object' || !('account' in data)) {
     throw new Error(typeof data?.detail === 'string' ? data.detail : '账号服务暂时无法连接，请重试')

@@ -207,9 +207,9 @@ class BatchCompositionTest(unittest.TestCase):
                 patch.object(server, 'compose', side_effect=mixed_output), patch.object(server, 'datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 22, 16, 1, tzinfo=timezone.utc)
             password = 'fixture password for initials'
-            self.assertEqual(client.post('/api/auth/register', json={'username': 'ZS', 'password': password}).status_code, 201)
+            self.assertEqual(client.post('/api/auth/register', json={'phone': '13812345678', 'username': 'ZS', 'password': password}).status_code, 201)
             reserved = client.post('/api/batches/reserve').json()['batch_id']
-            self.assertEqual(client.post('/api/auth/register', json={'username': 'ww', 'password': password}).status_code, 201)
+            self.assertEqual(client.post('/api/auth/register', json={'phone': '13812345678', 'username': 'ww', 'password': password}).status_code, 201)
             rejected = client.post('/api/compose-batch', files=files, data={'batch_id': reserved})
             self.assertEqual(rejected.status_code, 404)
             client.post('/api/auth/login', json={'username': 'zs', 'password': password}).raise_for_status()
@@ -256,7 +256,7 @@ class BatchCompositionTest(unittest.TestCase):
         with patch.object(server.account_store, 'path', Path(self.directory.name) / 'accounts.sqlite3'), \
                 patch.object(server, 'compose', compose), patch.object(server, 'datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 22, 16, 1, tzinfo=timezone.utc)
-            client.post('/api/auth/register', json={'username': 'zs', 'password': 'fixture password for initials'}).raise_for_status()
+            client.post('/api/auth/register', json={'phone': '13812345678', 'username': 'zs', 'password': 'fixture password for initials'}).raise_for_status()
             for width, height, orientation in [(1080, 1920, '竖版'), (1280, 720, '横板'), (96, 96, '方版')]:
                 response = client.post('/api/compose', files=files, data={'size': f'{width}x{height}', 'mode': 'overlay'})
                 self.assertEqual(response.status_code, 200)
@@ -390,11 +390,11 @@ class BatchCompositionTest(unittest.TestCase):
         with patch.object(server.account_store, 'path', Path(self.directory.name) / 'shared-accounts.sqlite3'):
             password = 'device sync test password'
             for device, username in ((first, 'zs'), (second, 'wl')):
-                response = device.post('/api/auth/register', json={'username': username, 'password': password})
+                response = device.post('/api/auth/register', json={'phone': '13812345678', 'username': username, 'password': password})
                 self.assertEqual(response.status_code, 201, response.text)
             self.assertEqual(same_account.post('/api/auth/login', json={'username': 'zs', 'password': password}).status_code, 200)
             self.assertEqual(teammate.get('/api/idle-gallery').status_code, 401)
-            teammate.post('/api/auth/register', json={'username': 'team', 'password': password}).raise_for_status()
+            teammate.post('/api/auth/register', json={'phone': '13812345678', 'username': 'team', 'password': password}).raise_for_status()
             with server._composition_archive() as archive:
                 gallery = IdleGallery(Path(self.directory.name) / 'wall-sync', lambda: archive.list(None),
                                       lambda ref: archive.read_image(*ref.split('~'), download=True)[1],
@@ -545,7 +545,7 @@ class BatchCompositionTest(unittest.TestCase):
             legacy = {'items': [record], 'filename': record['download_folder'] + '.zip'}
             teammate = authenticated_client(self, 'team')
             for member, name in [(alice, 'alice'), (bob, 'bob')]:
-                response = member.post('/api/auth/register', json={'username': name, 'password': 'shared archive test fixture'})
+                response = member.post('/api/auth/register', json={'phone': '13812345678', 'username': name, 'password': 'shared archive test fixture'})
                 self.assertEqual(response.status_code, 201, response.text)
                 self.assertEqual(member.get(archive, params={'scope': 'team'}).json()['items'][0]['id'], legacy['items'][0]['id'])
             new, active_batch = download_batch(alice)

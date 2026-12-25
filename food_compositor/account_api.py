@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from .accounts import AccountStore, DuplicateAccount, REMEMBER_SECONDS
+from .accounts import AccountStore, DuplicateAccount, REMEMBER_SECONDS, normalize_phone
 
 _HTTPS_COOKIE = "__Host-workflow_session"
 _LOCAL_COOKIE = "workflow_local_session"
@@ -36,6 +36,16 @@ def _cookie_name(request: Request) -> str | None:
 def current_account(store: AccountStore, request: Request):
     cookie = _cookie_name(request)
     return store.session(request.cookies.get(cookie, "")) if cookie else None
+
+
+def account_payload(details: dict) -> dict:
+    return {key: details[key] for key in ("username", "display_name", "phone_masked")}
+
+
+def _active_session(details: dict) -> JSONResponse:
+    account = account_payload(details)
+    return JSONResponse({"account": account, "remembered": account if details["remembered"] else None,
+                         "session_expires_at": details["expires_at"]}, headers=_PRIVATE_HEADERS)
 
 
 def _session_response(cookie: str, account, remembered, *, session_token: str = "", status: int = 200,
@@ -85,6 +95,23 @@ async def _auth_payload(request: Request) -> dict:
     return data
 
 
+def _phone(payload: dict) -> str:
+    try:
+        return normalize_phone(payload.get("phone"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc), headers=_PRIVATE_HEADERS) from None
+
+
+def _required_text(value, message: str, max_length: int = _MAX_AUTH_BODY_BYTES) -> str:
+    try:
+        if not isinstance(value, str) or not value or len(value) > max_length:
+            raise ValueError()
+        value.encode("utf-8")
+    except ValueError:
+        raise HTTPException(status_code=400, detail=message, headers=_PRIVATE_HEADERS) from None
+    return value
+
+
 class _LoginLimits:
     def __init__(self):
         self.lock = Lock()
@@ -129,13 +156,14 @@ def create_account_router(store: AccountStore) -> APIRouter:
         result = store.resume(device, username, previous)
         if not result:
             return None
-        account, token = result
+        _, token = result
         details = store.session_details(token)
         if not details:
             return None
         remaining = details["expires_at"] - int(time.time())
         if remaining <= 0:
             return None
+        account = account_payload(details)
         return _session_response(cookie, account, account, session_token=token, max_age=remaining,
                                  expires_at=details["expires_at"])
 
@@ -146,9 +174,7 @@ def create_account_router(store: AccountStore) -> APIRouter:
             token = request.cookies.get(cookie, "")
             details = store.session_details(token)
             if details:
-                account = {"username": details["username"], "display_name": details["display_name"]}
-                return JSONResponse({"account": account, "remembered": account if details["remembered"] else None,
-                                     "session_expires_at": details["expires_at"]}, headers=_PRIVATE_HEADERS)
+                return _active_session(details)
             device = request.cookies.get(cookie + "_device", "")
             if device:
                 restored = resumed_session(cookie, device, token)
@@ -159,6 +185,7 @@ def create_account_router(store: AccountStore) -> APIRouter:
     async def authenticate(request: Request, *, register: bool):
         cookie = _require_auth_post(request)
         payload = await _auth_payload(request)
+        phone = _phone(payload) if register else ""
         try:
             username, password = payload["username"], payload["password"]
             remember = payload.get("remember_device", True)
@@ -175,7 +202,8 @@ def create_account_router(store: AccountStore) -> APIRouter:
             device_args = dict(previous_device=request.cookies.get(cookie + "_device", ""), new_device=device)
             if register:
                 try:
-                    result = await run_in_threadpool(store.create, username, "", password, previous_token=previous_token, **device_args)
+                    result = await run_in_threadpool(store.create, username, "", password, phone=phone,
+                                                     previous_token=previous_token, **device_args)
                 except DuplicateAccount as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from None
                 except ValueError as exc:
@@ -184,10 +212,11 @@ def create_account_router(store: AccountStore) -> APIRouter:
                 result = await run_in_threadpool(store.sign_in, username, password, previous_token, **device_args)
         if result is None:
             raise HTTPException(status_code=401, detail="账号或密码错误")
-        account, token = result
+        _, token = result
         details = await run_in_threadpool(store.session_details, token)
         if not details:
             raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
+        account = account_payload(details)
         response = _session_response(cookie, account, account if remember else None, session_token=token,
                                      max_age=REMEMBER_SECONDS if remember else None, expires_at=details["expires_at"],
                                      status=201 if register else 200)
@@ -205,6 +234,46 @@ def create_account_router(store: AccountStore) -> APIRouter:
     @router.post("/register")
     async def register(request: Request):
         return await authenticate(request, register=True)
+
+    @router.post("/reset-password")
+    async def reset_password(request: Request):
+        cookie = _require_auth_post(request)
+        payload = await _auth_payload(request)
+        username = _required_text(payload.get("username"), "请输入有效的账号", 64).strip()
+        if not username:
+            raise HTTPException(status_code=400, detail="请输入有效的账号", headers=_PRIVATE_HEADERS)
+        phone = _phone(payload)
+        password = _required_text(payload.get("new_password"), "请输入新密码")
+        ip = request.client.host if request.client else "unknown"
+        with credential_attempt([(("reset-ip", ip), 15), (("reset-account", username.lower()), 5)]):
+            changed = await run_in_threadpool(store.reset_password_by_phone, username, phone, password)
+        if not changed:
+            raise HTTPException(status_code=401, detail="账号或绑定手机号不正确，无法重置密码", headers=_PRIVATE_HEADERS)
+        return _session_response(cookie, None, None)
+
+    @router.post("/bind-phone")
+    async def bind_phone(request: Request):
+        cookie = _require_auth_post(request)
+        token = request.cookies.get(cookie, "")
+        details = await run_in_threadpool(store.session_details, token)
+        if not details:
+            raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
+        payload = await _auth_payload(request)
+        username = details["username"]
+        if payload.get("username") != username:
+            raise HTTPException(status_code=409, detail="当前登录账号已变化，请重新打开绑定手机号", headers=_PRIVATE_HEADERS)
+        phone = _phone(payload)
+        current = _required_text(payload.get("current_password"), "请输入原密码")
+        ip = request.client.host if request.client else "unknown"
+        # Both forms verify the same current password and share the same attempt budget.
+        with credential_attempt([(("change-ip", ip), 40), (("change-account", username), 12)]):
+            try:
+                masked = await run_in_threadpool(store.update_phone, token, username, current, phone)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc), headers=_PRIVATE_HEADERS) from None
+        if masked is None:
+            raise HTTPException(status_code=401, detail="登录已失效，请重新登录", headers=_PRIVATE_HEADERS)
+        return _active_session({**details, "phone_masked": masked})
 
     @router.post("/change-password")
     async def change_password(request: Request):

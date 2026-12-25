@@ -15,6 +15,7 @@ from pathlib import Path
 SESSION_SECONDS = 7 * 24 * 3600
 REMEMBER_SECONDS = 30 * 24 * 3600
 _INITIALS = re.compile(r"[A-Za-z]{1,32}")
+_PHONE = re.compile(r"1[3-9]\d{9}", re.ASCII)
 # Older accounts can contain digits and punctuation. They still work for sign-in and maintenance.
 _EXISTING_USERNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 _TOKEN = re.compile(r"[0-9a-f]{64}")
@@ -23,6 +24,19 @@ _DUMMY_SALT = b"\0" * 16
 
 class DuplicateAccount(ValueError):
     pass
+
+
+def normalize_phone(phone: str) -> str:
+    value = "".join(phone.split()) if isinstance(phone, str) else ""
+    if not _PHONE.fullmatch(value):
+        raise ValueError("请输入有效的 11 位中国大陆手机号")
+    return value
+
+
+def mask_phone(phone: str | None) -> str | None:
+    if isinstance(phone, str) and _PHONE.fullmatch(phone):
+        return f"{phone[:3]}****{phone[-4:]}"
+    return None
 
 
 def accounts_path() -> Path:
@@ -96,9 +110,12 @@ class AccountStore:
                     display_name TEXT NOT NULL,
                     salt BLOB NOT NULL,
                     password_hash BLOB NOT NULL,
-                    enabled INTEGER NOT NULL DEFAULT 1
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    phone TEXT NOT NULL DEFAULT ''
                 )
             """)
+            if "phone" not in {r["name"] for r in database.execute("PRAGMA table_info(accounts)")}:
+                database.execute("ALTER TABLE accounts ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
             database.execute("""
                 CREATE TABLE IF NOT EXISTS remembered_devices (
                     token_hash TEXT PRIMARY KEY,
@@ -124,7 +141,7 @@ class AccountStore:
             key = self._current_schema_key(database)
         self._schema_key = key
 
-    def create(self, username: str, display_name: str, password: str, *,
+    def create(self, username: str, display_name: str, password: str, *, phone: str = "",
                previous_token: str | None = None, previous_device: str = "", new_device: str = "") -> tuple[dict, str] | None:
         username = username.strip()
         if not _INITIALS.fullmatch(username):
@@ -133,11 +150,14 @@ class AccountStore:
         display_name = display_name.strip() or username
         if len(display_name) > 40 or not display_name.isprintable():
             raise ValueError("显示名称需为不超过 40 个可打印字符")
+        if phone != "":
+            phone = normalize_phone(phone)
         salt, digest = _new_password(password)
         with self._connect() as database:
             try:
-                inserted = database.execute("INSERT INTO accounts(username, display_name, salt, password_hash) VALUES (?, ?, ?, ?)",
-                                            (username, display_name, salt, digest))
+                inserted = database.execute("""
+                    INSERT INTO accounts(username, display_name, salt, password_hash, phone) VALUES (?, ?, ?, ?, ?)
+                """, (username, display_name, salt, digest, phone))
             except sqlite3.IntegrityError:
                 raise DuplicateAccount("该缩写已被使用，可以多加一个英文字母区分") from None
             if previous_token is not None:
@@ -189,20 +209,65 @@ class AccountStore:
                 raise ValueError("账号不存在")
             self._revoke_account_logins(database, username)
 
+    def reset_password_by_phone(self, username: str, phone: str, new_password: str) -> bool:
+        if not new_password:
+            raise ValueError("请输入新密码")
+        phone = normalize_phone(phone)
+        try:
+            username = _validated_username(username)
+        except ValueError:
+            return False
+        # Do the same expensive work for unknown, disabled and unbound accounts.
+        salt, digest = _new_password(new_password)
+        with self._connect() as database:
+            database.execute("BEGIN IMMEDIATE")
+            row = database.execute("SELECT id, enabled, phone FROM accounts WHERE username = ?", (username,)).fetchone()
+            stored = row["phone"] if row else ""
+            matches = hmac.compare_digest(stored or "00000000000", phone)
+            if not row or not row["enabled"] or not stored or not matches:
+                return False
+            database.execute("UPDATE accounts SET salt = ?, password_hash = ? WHERE id = ?", (salt, digest, row["id"]))
+            self._revoke_account_logins(database, username)
+            return True
+
+    @staticmethod
+    def _verified_password_hash(database, token_hash: str, username: str, current_password: str) -> bytes | None:
+        account = database.execute("""
+            SELECT a.salt, a.password_hash FROM accounts a JOIN account_sessions s ON a.id = s.account_id
+            WHERE s.token_hash = ? AND s.expires_at > ? AND a.username = ? AND a.enabled = 1
+        """, (token_hash, int(time.time()), username)).fetchone()
+        if not account:
+            return None
+        if not hmac.compare_digest(_password_hash(current_password, account["salt"]), account["password_hash"]):
+            raise ValueError("原密码不正确")
+        return account["password_hash"]
+
+    def update_phone(self, token: str, username: str, current_password: str, phone: str) -> str | None:
+        phone = normalize_phone(phone)
+        token_hash = _token_hash(token)
+        if token_hash is None or not self.path.is_file():
+            return None
+        with self._connect() as database:
+            verified = self._verified_password_hash(database, token_hash, username, current_password)
+            if verified is None:
+                return None
+            database.execute("BEGIN IMMEDIATE")
+            updated = database.execute("""
+                UPDATE accounts SET phone = ?
+                WHERE username = ? AND enabled = 1 AND password_hash = ?
+                AND id IN (SELECT account_id FROM account_sessions WHERE token_hash = ? AND expires_at > ?)
+            """, (phone, username, verified, token_hash, int(time.time())))
+            return mask_phone(phone) if updated.rowcount else None
+
     def change_password(self, token: str, username: str, current_password: str, new_password: str) -> bool:
         """Change only the account owning this session. False means the session is no longer valid."""
         token_hash = _token_hash(token)
         if token_hash is None or not self.path.is_file():
             return False
         with self._connect() as database:
-            account = database.execute("""
-                SELECT a.salt, a.password_hash FROM accounts a JOIN account_sessions s ON a.id = s.account_id
-                WHERE s.token_hash = ? AND s.expires_at > ? AND a.username = ? AND a.enabled = 1
-            """, (token_hash, int(time.time()), username)).fetchone()
-            if not account:
+            verified = self._verified_password_hash(database, token_hash, username, current_password)
+            if verified is None:
                 return False
-            if not hmac.compare_digest(_password_hash(current_password, account["salt"]), account["password_hash"]):
-                raise ValueError("原密码不正确")
             if new_password == current_password:
                 raise ValueError("新密码须与原密码不同")
             salt, digest = _new_password(new_password)
@@ -212,7 +277,7 @@ class AccountStore:
                 UPDATE accounts SET salt = ?, password_hash = ?
                 WHERE username = ? AND enabled = 1 AND password_hash = ?
                 AND id IN (SELECT account_id FROM account_sessions WHERE token_hash = ? AND expires_at > ?)
-            """, (salt, digest, username, account["password_hash"], token_hash, int(time.time())))
+            """, (salt, digest, username, verified, token_hash, int(time.time())))
             if not updated.rowcount:
                 return False
             self._revoke_account_logins(database, username)
@@ -291,12 +356,16 @@ class AccountStore:
             return None
         with self._connect() as database:
             account = database.execute("""
-                SELECT accounts.username, accounts.display_name, account_sessions.expires_at,
+                SELECT accounts.username, accounts.display_name, accounts.phone, account_sessions.expires_at,
                        device_hash IS NOT NULL AS remembered
                 FROM account_sessions JOIN accounts ON accounts.id = account_sessions.account_id
                 WHERE token_hash = ? AND expires_at > ? AND enabled = 1
             """, (digest, int(time.time()))).fetchone()
-            return {**account, "remembered": bool(account["remembered"])} if account else None
+            if not account:
+                return None
+            return {"username": account["username"], "display_name": account["display_name"],
+                    "phone_masked": mask_phone(account["phone"]), "expires_at": account["expires_at"],
+                    "remembered": bool(account["remembered"])}
 
     def sign_out(self, token: str, *, device: str = "", forget: bool = True) -> None:
         digest = _token_hash(token)

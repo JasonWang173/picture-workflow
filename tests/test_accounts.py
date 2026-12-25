@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from food_compositor.account_api import create_account_router
-from food_compositor.accounts import AccountStore, REMEMBER_SECONDS, SESSION_SECONDS
+from food_compositor.accounts import AccountStore, REMEMBER_SECONDS, SESSION_SECONDS, mask_phone, normalize_phone
 import server
 from auth_helpers import authenticated_client, temporary_accounts
 
@@ -23,6 +24,10 @@ SITE = 'https://workbench.test'
 COOKIE = '__Host-workflow_session'
 DEVICE = COOKIE + '_device'
 PASSWORD = 'only a test password 25'
+PHONE = '13812345678'
+OTHER_PHONE = '15900004321'
+RESET = '/api/auth/reset-password'
+BIND = '/api/auth/bind-phone'
 
 
 class MandatoryLoginTest(unittest.TestCase):
@@ -93,7 +98,7 @@ class MandatoryLoginTest(unittest.TestCase):
             with self.subTest(action=action):
                 name = action.replace('-', '')
                 with patch('food_compositor.accounts.time.time', return_value=now):
-                    response = self.client.post('/api/auth/register', json={'username': name, 'password': PASSWORD})
+                    response = self.client.post('/api/auth/register', json={'phone': PHONE, 'username': name, 'password': PASSWORD})
                 self.assertEqual(response.status_code, 201)
                 self.assertEqual(response.json()['session_expires_at'], now + REMEMBER_SECONDS)
                 self.assertEqual(response.headers['set-cookie'].count('Max-Age=2592000'), 2)
@@ -137,6 +142,41 @@ class AccountSchemaTest(unittest.TestCase):
         self.assertIsNone(self.store.resume(token, 'alice', token))
         self.store.sign_out(token, device=token)
         self.assertFalse(self.path.exists())
+
+    def test_phone_column_migration_is_idempotent_and_preserves_accounts_and_sessions(self):
+        account, token = self.store.create('alice', '小李', PASSWORD, previous_token='', new_device='d' * 64)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE legacy (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+                salt BLOB NOT NULL, password_hash BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 1
+            )""")
+            db.execute("INSERT INTO legacy SELECT id, username, display_name, salt, password_hash, enabled FROM accounts")
+            db.execute("DROP TABLE accounts")
+            db.execute("ALTER TABLE legacy RENAME TO accounts")
+        for _ in range(2):
+            upgraded = AccountStore(self.path)
+            self.assertEqual(upgraded.session(token), account)
+            self.assertIsNone(upgraded.session_details(token)['phone_masked'])
+            self.assertEqual(upgraded.remembered_account('d' * 64), account)
+        self.assertEqual(upgraded.sign_in('alice', PASSWORD)[0], account)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT phone FROM accounts").fetchone(), ('',))
+            columns = [r for r in db.execute("PRAGMA table_info(accounts)") if r[1] == 'phone']
+            self.assertEqual([r[2:5] for r in columns], [('TEXT', 1, "''")])
+
+    def test_phone_normalization_masking_and_store_validation(self):
+        self.assertEqual(normalize_phone(' \t138 1234\n5678 '), PHONE)
+        self.assertEqual(mask_phone(PHONE), '138****5678')
+        for invalid in (None, '', '138', '12812345678', '138123456789', '1381234567９', '138-1234-5678', 13812345678):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(mask_phone(invalid))
+                with self.assertRaisesRegex(ValueError, '请输入有效的 11 位中国大陆手机号'):
+                    normalize_phone(invalid)
+        with self.assertRaisesRegex(ValueError, '手机号'):
+            self.store.create('alice', '', PASSWORD, phone='bad')
+        with self.assertRaisesRegex(ValueError, '请输入新密码'):
+            self.store.reset_password_by_phone('alice', PHONE, '')
+        self.assertFalse(self.store.reset_password_by_phone('not valid', PHONE, PASSWORD))
 
     def test_wal_and_cached_schema_keep_session_reads_free_of_ddl_and_write_transactions(self):
         device = 'a' * 64
@@ -203,6 +243,137 @@ class AccountTest(unittest.TestCase):
     def login(self, client=None, password=PASSWORD, username='Alice'):
         return (client or self.client).post('/api/auth/login', json={'username': username, 'password': password})
 
+    def test_registration_requires_phone_and_all_session_responses_mask_it(self):
+        register = '/api/auth/register'
+        payload = {'username': 'zs', 'password': PASSWORD}
+        for fields in ({}, {'phone': None}, {'phone': 13812345678}, {'phone': ''}, {'phone': '12812345678'},
+                       {'phone': '1381234567８'}, {'phone': '138123456789'}):
+            response = self.client.post(register, json={**payload, **fields})
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.json(), {'detail': '请输入有效的 11 位中国大陆手机号'})
+        created = self.client.post(register, json={**payload, 'phone': ' 138 1234 5678 '})
+        self.assertEqual(created.status_code, 201, created.text)
+        token = self.client.cookies[COOKIE]
+        self.assertEqual(self.store.session(token), {'username': 'zs', 'display_name': 'zs'})
+        self.assertNotIn('phone', self.store.session_details(token))
+        checked = self.client.get('/api/auth/session')
+        self.client.cookies.delete(COOKIE)
+        automatic = self.client.get('/api/auth/session')
+        resumed = self.client.post('/api/auth/resume/zs', json={})
+        for result in (created, checked, automatic, resumed, self.login(username='zs')):
+            self.assertTrue(result.is_success, result.text)
+            self.assertNotIn(PHONE, result.text)
+            self.assertEqual(result.headers['cache-control'], 'no-store')
+            expected = {'username': 'zs', 'display_name': 'zs', 'phone_masked': '138****5678'}
+            self.assertEqual(result.json()['account'], expected)
+            self.assertEqual(result.json()['remembered'], expected)
+
+    def test_phone_reset_revokes_only_target_account_on_every_device(self):
+        self.store.create('zs', '', PASSWORD, phone=PHONE)
+        other, temporary, unrelated = self.make_client(), self.make_client(), self.make_client()
+        for client in (self.client, other):
+            self.login(client, username='zs').raise_for_status()
+        self.login(unrelated).raise_for_status()
+        temporary.post('/api/auth/login', json={'username': 'zs', 'password': PASSWORD, 'remember_device': False}).raise_for_status()
+        sessions = [client.cookies[COOKIE] for client in (self.client, other, temporary)]
+        devices = [client.cookies[DEVICE] for client in (self.client, other)]
+        result = self.client.post(RESET, json={'username': ' ZS ', 'phone': '138 1234 5678', 'new_password': '更改后的密码'})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json(), {'account': None, 'remembered': None})
+        self.assertEqual(result.headers['set-cookie'].count('Max-Age=0'), 2)
+        self.assertIsNone(self.client.cookies.get(COOKIE))
+        self.assertIsNone(self.client.cookies.get(DEVICE))
+        for token in sessions:
+            self.assertIsNone(self.store.session(token))
+        for device in devices:
+            self.assertIsNone(self.store.remembered_account(device))
+        self.assertIsNone(other.get('/api/auth/session').json()['account'])
+        self.assertEqual(other.post('/api/auth/resume/zs', json={}).status_code, 401)
+        self.assertEqual(unrelated.get('/api/auth/session').json()['account']['username'], 'alice')
+        self.assertEqual(self.login(username='zs').status_code, 401)
+        self.assertEqual(self.login(username='zs', password='更改后的密码').json()['account']['phone_masked'], '138****5678')
+
+    def test_phone_reset_failure_does_not_disclose_account_state_or_revoke_credentials(self):
+        self.store.create('disabled', '', PASSWORD, phone=PHONE)
+        self.store.set_enabled('disabled', False)
+        self.store.create('bound', '', PASSWORD, phone=OTHER_PHONE)
+        self.login(username='bound').raise_for_status()
+        original = self.client.cookies[COOKIE]
+        for username in ('missing', 'disabled', 'alice', 'bound', 'bad name'):
+            result = self.client.post(RESET, json={'username': username, 'phone': PHONE, 'new_password': 'updated'})
+            self.assertEqual(result.status_code, 401)
+            self.assertEqual(result.json(), {'detail': '账号或绑定手机号不正确，无法重置密码'})
+            self.assertEqual(result.headers['cache-control'], 'no-store')
+            self.assertNotIn('set-cookie', result.headers)
+        self.assertEqual(self.store.session(original)['username'], 'bound')
+        self.login(username='bound').raise_for_status()
+
+    def test_reset_and_bind_require_secure_transport_same_origin_json_and_valid_fields(self):
+        insecure = self.make_client('http://workbench.test')
+        for endpoint in (RESET, BIND):
+            self.assertEqual(insecure.post(endpoint, json={}).status_code, 403)
+            self.assertEqual(self.client.post(endpoint, json={}, headers={'Origin': 'https://elsewhere.test'}).status_code, 403)
+            self.assertEqual(self.client.post(endpoint, json={}, headers={'Sec-Fetch-Site': 'cross-site'}).status_code, 403)
+            self.assertEqual(self.client.post(endpoint, data={'abc': '123'}).status_code, 415)
+        payload = {'username': 'alice', 'phone': PHONE, 'new_password': 'updated'}
+        for invalid in ({'username': '  '}, {'username': 'a' * 65}, {'username': 42}, {'phone': '138'},
+                        {'phone': 13812345678}, {'new_password': ''}, {'new_password': 1}, {'new_password': '\ud800'}):
+            response = self.client.post(RESET, content=json.dumps({**payload, **invalid}),
+                                        headers={'Content-Type': 'application/json'})
+            self.assertEqual(response.status_code, 400, response.text)
+        self.assertEqual(self.client.post(RESET, json=[]).status_code, 400)
+
+    def test_phone_reset_limits_normalized_account_and_ip_independently(self):
+        payload = {'phone': PHONE, 'new_password': 'new'}
+        with patch.object(AccountStore, 'reset_password_by_phone', return_value=False) as reset:
+            for index in range(5):
+                name = ' ALIce ' if index % 2 else 'alice'
+                self.assertEqual(self.client.post(RESET, json={**payload, 'username': name}).status_code, 401)
+            blocked = self.client.post(RESET, json={**payload, 'username': 'Alice'})
+            self.assertEqual(blocked.status_code, 429)
+            self.assertEqual(blocked.headers['retry-after'], '300')
+            for index in range(10):
+                self.assertEqual(self.client.post(RESET, json={**payload, 'username': f'user{index}'}).status_code, 401)
+            self.assertEqual(self.client.post(RESET, json={**payload, 'username': 'fresh'}).status_code, 429)
+            self.assertEqual(reset.call_count, 15)
+
+    def test_bind_and_replace_phone_require_password_and_do_not_extend_session(self):
+        fields = {'username': 'alice', 'current_password': PASSWORD, 'phone': PHONE}
+        self.assertEqual(self.client.post(BIND, json=fields).status_code, 401)
+        initial = self.login().json()
+        self.assertIsNone(initial['account']['phone_masked'])
+        cookies = dict(self.client.cookies)
+        self.assertEqual(self.client.post(BIND, json={**fields, 'username': 'bob'}).status_code, 409)
+        for bad in ({'phone': 'bad'}, {'phone': None}, {'current_password': 'wrong'}, {'current_password': ''}):
+            self.assertEqual(self.client.post(BIND, json={**fields, **bad}).status_code, 400)
+        self.assertIsNone(self.client.get('/api/auth/session').json()['account']['phone_masked'])
+        for phone, masked in ((PHONE, '138****5678'), (OTHER_PHONE, '159****4321')):
+            response = self.client.post(BIND, json={**fields, 'phone': phone})
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn(phone, response.text)
+            self.assertEqual(response.json()['account']['phone_masked'], masked)
+            self.assertEqual(response.json(), self.client.get('/api/auth/session').json())
+            self.assertEqual(response.json()['session_expires_at'], initial['session_expires_at'])
+            self.assertEqual(dict(self.client.cookies), cookies)
+        reset = {'username': 'alice', 'new_password': 'updated'}
+        anonymous = self.make_client()
+        self.assertEqual(anonymous.post(RESET, json={**reset, 'phone': PHONE}).status_code, 401)
+        self.assertEqual(anonymous.post(RESET, json={**reset, 'phone': OTHER_PHONE}).status_code, 200)
+        self.assertIsNone(self.client.get('/api/auth/session').json()['account'])
+
+    def test_revocation_during_current_password_check_prevents_binding(self):
+        from food_compositor.accounts import _password_hash
+        self.login().raise_for_status()
+        token = self.client.cookies[COOKIE]
+
+        def revoked(password, salt):
+            self.store.sign_out(token)
+            return _password_hash(password, salt)
+
+        with patch('food_compositor.accounts._password_hash', side_effect=revoked):
+            self.assertIsNone(self.store.update_phone(token, 'alice', PASSWORD, PHONE))
+        self.assertIsNone(self.login().json()['account']['phone_masked'])
+
     def test_login_survives_reload_and_new_app_instance_then_logout_revokes_token(self):
         self.assertIsNone(self.client.get('/api/auth/session').json()['account'])
         wrong = self.login(password='incorrect')
@@ -210,7 +381,7 @@ class AccountTest(unittest.TestCase):
         self.assertEqual(wrong.json(), self.login(username='nobody').json())
         logged_in = self.login()
         self.assertEqual(logged_in.status_code, 200, logged_in.text)
-        expected = {'username': 'alice', 'display_name': '小李'}
+        expected = {'username': 'alice', 'display_name': '小李', 'phone_masked': None}
         self.assertEqual(logged_in.json()['account'], expected)
         for flag in ('HttpOnly', 'Secure', 'SameSite=strict', 'Path=/'):
             self.assertIn(flag, logged_in.headers['set-cookie'])
@@ -385,7 +556,7 @@ class AccountTest(unittest.TestCase):
         self.assertEqual(self.client.post('/api/auth/resume/alice', json={}).status_code, 200)
         self.assertEqual(self.login(username='unknown').status_code, 401)
         self.assertEqual(self.client.get('/api/auth/session').json()['remembered']['username'], 'alice')
-        replacement = self.client.post('/api/auth/register', json={'username': 'zs', 'password': 'x'})
+        replacement = self.client.post('/api/auth/register', json={'phone': PHONE, 'username': 'zs', 'password': 'x'})
         self.assertEqual(replacement.json()['remembered']['username'], 'zs')
         self.assertIsNone(self.store.remembered_account(device))
         replaced = self.client.cookies.get(DEVICE)
@@ -431,11 +602,11 @@ class AccountTest(unittest.TestCase):
 
     def test_registration_logs_in_and_rejects_duplicate_or_invalid_accounts(self):
         register = '/api/auth/register'
-        payload = {'username': 'Zs', 'password': PASSWORD}
+        payload = {'username': 'Zs', 'password': PASSWORD, 'phone': PHONE}
         self.assertEqual(self.client.post(register, json={**payload, 'password': ''}).status_code, 400)
         self.assertEqual(self.client.post(register, json=payload, headers={'Origin': 'https://other.test'}).status_code, 403)
         self.assertEqual(self.client.post(register, json=payload).status_code, 201)
-        expected = {'username': 'zs', 'display_name': 'zs'}
+        expected = {'username': 'zs', 'display_name': 'zs', 'phone_masked': '138****5678'}
         self.assertEqual(self.client.get('/api/auth/session').json()['account'], expected)
         self.assertEqual(self.client.post(register, json={**payload, 'username': 'ZS'}).status_code, 409)
         self.client.post('/api/auth/logout', json={})
@@ -444,7 +615,7 @@ class AccountTest(unittest.TestCase):
     def test_short_and_long_passwords_round_trip_without_truncation(self):
         for username, password in (('single', 'x'), ('longpass', '长🔑' * 6000 + '尾')):
             with self.subTest(username=username):
-                response = self.client.post('/api/auth/register', json={'username': username, 'password': password})
+                response = self.client.post('/api/auth/register', json={'phone': PHONE, 'username': username, 'password': password})
                 self.assertEqual(response.status_code, 201, response.text)
                 self.client.post('/api/auth/logout', json={})
                 self.assertEqual(self.login(username=username, password=password + '!').status_code, 401)
@@ -455,10 +626,10 @@ class AccountTest(unittest.TestCase):
     def test_new_accounts_accept_only_english_initials_including_one_letter(self):
         for name in ('zs1', 'z.s', 'z s', '张三', 'Ａ', 'K', '', 'a' * 33):
             with self.subTest(name=name):
-                response = self.client.post('/api/auth/register', json={'username': name, 'password': PASSWORD})
+                response = self.client.post('/api/auth/register', json={'phone': PHONE, 'username': name, 'password': PASSWORD})
                 self.assertEqual(response.status_code, 400)
         for name in ('Q', 'a' * 32):
-            response = self.client.post('/api/auth/register', json={'username': name, 'password': PASSWORD})
+            response = self.client.post('/api/auth/register', json={'phone': PHONE, 'username': name, 'password': PASSWORD})
             self.assertEqual(response.status_code, 201)
             self.assertEqual(self.login(username=name).json()['account']['username'], name.lower())
 

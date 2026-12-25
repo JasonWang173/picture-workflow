@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { ArrowRight, Check, CheckCircle2, Eye, EyeOff, LockKeyhole, ShieldCheck, SunMedium, UserRound, UsersRound } from 'lucide-react'
-import { accountRequest, calendarDay, type Session } from './authEvents'
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
+import { ArrowRight, Check, CheckCircle2, Eye, EyeOff, LockKeyhole, ShieldCheck, Smartphone, SunMedium, UserRound, UsersRound } from 'lucide-react'
+import { accountRequest, calendarDay, phoneError, phonePattern, type Session } from './authEvents'
 
 function Brand() {
   return <div className="morning-brand"><b aria-hidden="true">FF</b><strong>FRAME<span>/</span>FOOD</strong><span>· 海报合成与模板工坊</span></div>
@@ -69,12 +69,37 @@ function Gallery({ username, remember, day }: { username: string; remember: bool
   </section>
 }
 
-type Field = 'username' | 'password' | 'confirm'
+type Mode = 'login' | 'register' | 'reset'
+type Field = 'username' | 'phone' | 'password' | 'confirm'
 type Failure = { message: string; field: Field }
+const resetNotice = '密码已重置，请使用新密码登录'
+const modeCopy = {
+  login: {
+    title: '欢迎回来', description: '登录你的账号，继续今天的创作。', footer: '在公用电脑上使用时，请关闭免登录',
+    action: '登录工作台', pending: '正在验证身份…',
+  },
+  register: {
+    title: '创建团队账号', description: '使用英文缩写注册，作品将自动署上你的账号。', footer: '注册成功后将自动进入工作台',
+    action: '注册并登录', pending: '正在创建账号…',
+  },
+  reset: {
+    title: '重置登录密码', description: '验证你的账号缩写与绑定手机号，即可设置新密码。', footer: '未绑定手机号？请联系管理员找回密码',
+    action: '确认重置密码', pending: '正在重置密码…',
+  },
+}
 
-export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Session) => void; notice: string }) {
-  const [register, setRegister] = useState(false)
+function FormSection({ show, children }: { show: boolean; children: ReactNode }) {
+  return <div className="morning-section" aria-hidden={!show} inert={!show}><div>{children}</div></div>
+}
+
+export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Session, message?: string) => void; notice: string }) {
+  const [mode, setMode] = useState<Mode>('login')
+  const copy = modeCopy[mode]
+  const register = mode === 'register'
+  const resetting = mode === 'reset'
+  const login = mode === 'login'
   const [username, setUsername] = useState('')
+  const [phone, setPhone] = useState('')
   const [password, setPassword] = useState('')
   const [confirm, setConfirm] = useState('')
   const [visible, setVisible] = useState<Field | null>(null)
@@ -90,6 +115,7 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
   const initials = /^[a-zA-Z]{1,32}$/.test(trimmed)
   const valid = initials || (!register && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$/.test(trimmed))
   const name = valid ? trimmed.toLowerCase() : ''
+  const validPhone = phonePattern.test(phone)
   const deadline = calendarDay(now + 30 * 86400_000).slice(5)
 
   useEffect(() => {
@@ -104,54 +130,82 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
     return () => { clearInterval(timer); window.removeEventListener('pointermove', move) }
   }, [])
 
+  function focusField(field: Field) {
+    requestAnimationFrame(() => card.current?.querySelector<HTMLInputElement>(`[name="${field}"]`)?.focus())
+  }
+
+  function switchMode(next: Mode) {
+    if (next === mode) return
+    setMode(next)
+    setPhone('')
+    setPassword('')
+    setConfirm('')
+    setFailure(undefined)
+    setVisible(null)
+    setCaps(null)
+    if (next === 'reset') focusField(valid ? 'phone' : 'username')
+    if (resetting) focusField(valid ? 'password' : 'username')
+  }
+
   function fail(field: Field, message: string) {
     setFailure({ field, message })
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       card.current?.animate([0, -6, 5, -3, 2, 0].map(x => ({ transform: `translateX(${x}px)` })), { duration: 320 })
     }
-    requestAnimationFrame(() => card.current?.querySelector<HTMLInputElement>(`[name="${field}"]`)?.focus())
+    focusField(field)
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy) return
     if (!valid) return fail('username', register ? '请输入 1–32 个英文字母作为账号缩写' : '请输入有效的账号')
-    if (!password) return fail('password', '请输入密码')
-    if (register && confirm !== password) return fail('confirm', '两次输入的密码不一致')
+    if (!login && !validPhone) return fail('phone', phoneError)
+    if (!password) return fail('password', resetting ? '请输入新密码' : '请输入密码')
+    if (!login && confirm !== password) return fail('confirm', '两次输入的密码不一致')
     setFailure(undefined)
     setBusy(true)
     try {
-      const result = await accountRequest(register ? 'register' : 'login', { username: name, password, remember_device: remember })
+      if (resetting) {
+        const result = await accountRequest('reset-password', { username: name, phone, new_password: password })
+        if (!card.current) return
+        setBusy(false)
+        switchMode('login')
+        onSuccess(result, resetNotice)
+        return
+      }
+      const result = await accountRequest(mode, { username: name, password, remember_device: remember, ...(register && { phone }) })
       if (!result.account) throw new Error('登录未完成，请重试')
       setWelcome(result.account.display_name || name)
       if (!matchMedia('(prefers-reduced-motion: reduce)').matches) await new Promise(resolve => setTimeout(resolve, 420))
       if (card.current) onSuccess(result)
     } catch (cause) {
       setBusy(false)
-      fail(register ? 'username' : 'password', cause instanceof TypeError || !(cause instanceof Error)
+      fail(resetting ? 'phone' : register ? 'username' : 'password', cause instanceof TypeError || !(cause instanceof Error)
         ? '无法连接账号服务，请稍后重试' : cause.message)
     }
   }
 
   function passwordField(field: 'password' | 'confirm') {
     const isConfirm = field === 'confirm'
-    const label = isConfirm ? '确认密码' : '密码'
+    const label = (isConfirm ? '确认' : '') + (resetting ? '新密码' : '密码')
     const shown = visible === field
     const checkCaps = (e: KeyboardEvent<HTMLInputElement>) => setCaps(e.getModifierState('CapsLock') ? field : null)
     const invalid = failure?.field === field || (isConfirm && !!confirm && confirm !== password)
     return <div className="morning-field">
       <div><label htmlFor={'login-' + field}>{label}</label>
-        <small role="status" id={field + '-hint'}>
-          {caps === field ? <span className="morning-caps">大写锁定已开启</span> : isConfirm && confirm &&
-            <span className={invalid ? 'bad' : 'good'}>{invalid ? '两次输入不一致' : '密码一致 ✓'}</span>}
-        </small>
+        {login && !isConfirm && caps !== field
+          ? <button type="button" className="morning-forgot" onClick={() => switchMode('reset')}>忘记密码？</button>
+          : <small role="status" id={field + '-hint'}>
+              {caps === field ? <span className="morning-caps">大写锁定已开启</span> : isConfirm && confirm &&
+                <span className={invalid ? 'bad' : 'good'}>{invalid ? '两次输入不一致' : '密码一致 ✓'}</span>}
+            </small>}
       </div>
       <div className="morning-input">
         <LockKeyhole size={18} aria-hidden="true" />
-        <input name={field} id={'login-' + field} required disabled={isConfirm && !register}
-          type={shown ? 'text' : 'password'} autoComplete={register ? 'new-password' : 'current-password'}
-          placeholder={isConfirm ? '再次输入密码' : register ? '设置登录密码' : '请输入密码'}
-          aria-invalid={invalid} aria-describedby={field + '-hint'} spellCheck={false} autoCapitalize="none"
+        <input name={field} id={'login-' + field} required disabled={isConfirm && login}
+          type={shown ? 'text' : 'password'} autoComplete={login ? 'current-password' : 'new-password'}
+          placeholder={isConfirm ? '再次输入密码' : register ? '设置登录密码' : '请输入' + label}
+          aria-invalid={invalid} aria-describedby={caps === field || isConfirm ? field + '-hint' : undefined} spellCheck={false} autoCapitalize="none"
           value={isConfirm ? confirm : password} onKeyDown={checkCaps} onKeyUp={checkCaps} onBlur={() => setCaps(null)}
           onChange={e => { (isConfirm ? setConfirm : setPassword)(e.target.value); setFailure(undefined) }} />
         <button type="button" aria-pressed={shown} aria-controls={'login-' + field}
@@ -166,18 +220,18 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
     <header className="morning-top"><Brand /><span><UsersRound size={15} aria-hidden="true" />团队专属工作台</span></header>
     <div className="morning-main">
       <Gallery username={name || 'ff'} remember={remember} day={calendarDay(now)} />
-      <form className="morning-card" ref={card} aria-labelledby="login-heading" aria-busy={busy} onSubmit={submit} noValidate>
-        <div className="morning-title"><h2 id="login-heading">{register ? '创建团队账号' : '欢迎回来'}</h2><SunMedium size={30} aria-hidden="true" /></div>
-        <p>{register ? '使用英文缩写注册，作品将自动署上你的账号。' : '登录你的账号，继续今天的创作。'}</p>
+      <form className="morning-card" data-mode={mode} ref={card} aria-labelledby="login-heading" aria-busy={busy} onSubmit={submit} noValidate>
+        <div className="morning-title" key={mode}><h2 id="login-heading">{copy.title}</h2><SunMedium size={30} aria-hidden="true" /></div>
+        <p>{copy.description}</p>
         <fieldset disabled={busy}>
-          <div className="morning-tabs" role="group" aria-label="登录或注册" data-register={register}>
-            {['账号登录', '新成员注册'].map((label, i) => <button key={label} type="button" aria-pressed={register === !!i}
-              onClick={() => {
-                if (register === !!i) return
-                setRegister(!!i); setConfirm(''); setFailure(undefined); setVisible(null)
-              }}>{label}</button>)}
-          </div>
-          {failure ? <p className="morning-error" role="alert">{failure.message}</p> : notice && <p className="morning-notice" role="status">{notice}</p>}
+          <FormSection show={!resetting}>
+            <div className="morning-tabs" role="group" aria-label="登录或注册" data-register={register}>
+              {['账号登录', '新成员注册'].map((label, i) => <button key={label} type="button" aria-pressed={register === !!i}
+                onClick={() => switchMode(i ? 'register' : 'login')}>{label}</button>)}
+            </div>
+          </FormSection>
+          {failure ? <p className="morning-error" role="alert">{failure.message}</p> : login && notice &&
+            <p className="morning-notice" data-success={notice === resetNotice} role="status">{notice}</p>}
           <div className="morning-field">
             <div><label htmlFor="login-username">账号</label><small className="morning-suffix">命名后缀 · -{name || 'ff'}</small></div>
             <div className="morning-input">
@@ -188,21 +242,41 @@ export function LoginScreen({ onSuccess, notice }: { onSuccess: (session: Sessio
               <CheckCircle2 className="morning-valid" size={18} data-valid={initials} aria-hidden="true" />
             </div>
           </div>
+          <FormSection show={!login}>
+            <div className="morning-field">
+              <div><label htmlFor="login-phone">绑定手机号</label>
+                <small id="phone-hint">{resetting ? '输入完整的 11 位号码' : '用于忘记密码时找回'}</small>
+              </div>
+              <div className="morning-input">
+                <Smartphone size={18} aria-hidden="true" />
+                <input id="login-phone" name="phone" type="tel" inputMode="numeric" autoComplete="tel-national" maxLength={11}
+                  placeholder="请输入 11 位中国大陆手机号" required disabled={login} value={phone}
+                  aria-invalid={failure?.field === 'phone'} aria-describedby="phone-hint"
+                  onChange={e => { setPhone(e.target.value); setFailure(undefined) }} />
+                <CheckCircle2 className="morning-valid" size={18} data-valid={validPhone} aria-hidden="true" />
+              </div>
+            </div>
+          </FormSection>
           {passwordField('password')}
-          <div className="morning-confirm" aria-hidden={!register} inert={!register}><div>{passwordField('confirm')}</div></div>
-          <label className="morning-remember">
-            <input type="checkbox" name="remember_device" role="switch" checked={remember} onChange={e => setRemember(e.target.checked)} />
-            <span>30 天内免登录 <b>{remember ? '至 ' + deadline : '单次有效'}</b>
-              <small>{remember ? '记住这台电脑，到期后重新登录' : '适合公用电脑，关闭浏览器后需重新登录'}</small>
-            </span><i aria-hidden="true" />
-          </label>
+          <FormSection show={!login}>{passwordField('confirm')}</FormSection>
+          <FormSection show={!resetting}>
+            <label className="morning-remember">
+              <input type="checkbox" name="remember_device" role="switch" disabled={resetting} checked={remember} onChange={e => setRemember(e.target.checked)} />
+              <span>30 天内免登录 <b>{remember ? '至 ' + deadline : '单次有效'}</b>
+                <small>{remember ? '记住这台电脑，到期后重新登录' : '适合公用电脑，关闭浏览器后需重新登录'}</small>
+              </span><i aria-hidden="true" />
+            </label>
+          </FormSection>
           <button className={welcome ? 'morning-submit is-welcome' : 'morning-submit'} type="submit" aria-live="polite">
             {welcome ? <><Check size={20} />欢迎，{welcome}</> : busy
-              ? <><span className="morning-spinner" />{register ? '正在创建账号…' : '正在验证身份…'}</>
-              : <>{register ? '注册并登录' : '登录工作台'}<ArrowRight size={19} /></>}
+              ? <><span className="morning-spinner" />{copy.pending}</>
+              : <>{copy.action}<ArrowRight size={19} /></>}
           </button>
+          <FormSection show={resetting}>
+            <button type="button" className="morning-back" onClick={() => switchMode('login')}>← 返回账号登录</button>
+          </FormSection>
         </fieldset>
-        <footer><ShieldCheck size={15} aria-hidden="true" />{register ? '注册成功后将自动进入工作台' : '在公用电脑上使用时，请关闭免登录'}</footer>
+        <footer><ShieldCheck size={15} aria-hidden="true" />{copy.footer}</footer>
       </form>
     </div>
   </main>
