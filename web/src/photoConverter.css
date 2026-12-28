@@ -1,0 +1,135 @@
+.photo-converter-page {
+  --accent: #fff;
+  --contrast: #090b0e;
+  --glass: linear-gradient(155deg, rgba(255,255,255,.14), rgba(255,255,255,.05) 48%, rgba(255,255,255,.09));
+  --edge: #ffffff38;
+  --frost: #ffffff0e;
+  --muted: #cecece;
+  --glow: rgba(232,240,250,.28);
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
+  background: #090b0e;
+  color: #fafafa;
+  color-scheme: dark;
+  font: 14px/1.65 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  accent-color: var(--accent);
+}
+.photo-converter-page.theme-light {
+  --accent: #e45522;
+  --contrast: #fff;
+  --glass: #ffffff94;
+  --edge: #97542333;
+  --frost: #ad60210b;
+  --muted: #695849;
+  --glow: #f6ba83;
+  background: #f5f1ea;
+  color: #382a22;
+  color-scheme: light;
+}
+.cv-lights { position: fixed; inset: 0; overflow: hidden; pointer-events: none }
+.cv-lights i {
+  position: absolute; width: 80vw; height: 34vh; left: -16vw; top: 6vh;
+  background: radial-gradient(ellipse, var(--glow), transparent 68%);
+  opacity: .42; filter: blur(40px); animation: cv-drift 22s ease-in-out infinite alternate;
+}
+.cv-lights i:nth-child(2) { left: 40vw; top: 45vh; animation-delay: -13s; rotate: 65deg }
+.cv-lights i:last-child { top: 74vh; left: 5vw; animation-delay: -6s; rotate: -32deg }
+@keyframes cv-drift { from { transform: translate(-12%, -16%) rotate(-18deg) } to { transform: translate(26%, 14%) rotate(10deg) } }
+.cv-shell { position: relative; width: min(1340px, 94%); margin: 28px auto 72px; display: grid; gap: 24px; grid-template-columns: minmax(0,1fr) }
+.cv-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+.cv-shell header { justify-content: space-between }
+.cv-columns { display: grid; grid-template-columns: minmax(0,2fr) minmax(340px,1fr); gap: 22px; align-items: start }
+.photo-converter-page :is(button,a), .cv-columns label {
+  display: inline-flex; justify-content: center; align-items: center; gap: 6px;
+  border-radius: 30px; padding: 9px 14px; background: var(--frost);
+  color: inherit; font: inherit; font-weight: 550; text-decoration: none; cursor: pointer;
+  border: 1px solid var(--edge); transition: background .18s, border-color .18s;
+}
+.photo-converter-page :is(button,a):hover:not(:disabled) { border-color: var(--accent) }
+.photo-converter-page button:disabled { opacity: .5; cursor: not-allowed }
+.photo-converter-page :is(.cv-card,.cv-capsule) {
+  position: relative; isolation: isolate; min-width: 0;
+  background: var(--glass); border: 1px solid #ffffff52;
+  box-shadow: inset 0 1px 0 #ffffff29, 0 18px 60px #06102114;
+  backdrop-filter: blur(26px) saturate(1.42) brightness(1.07);
+  border-radius: 26px; padding: clamp(16px,2vw,30px);
+}
+.photo-converter-page aside.cv-card { position: sticky; top: 16px }
+.photo-converter-page .cv-capsule { border-radius: 40px; padding: 10px 18px }
+.cv-capsule b { background: var(--accent); color: var(--contrast); border-radius: 50%; width: 32px; line-height: 32px; text-align: center }
+@media (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .photo-converter-page :is(.cv-card,.cv-capsule)::before {
+    content: ''; position: absolute; inset: 0; pointer-events: none; z-index: -1; border-radius: inherit;
+    background: radial-gradient(340px at var(--mx) var(--my), #ffffff24, transparent);
+    opacity: 0; transition: opacity .3s;
+  }
+  .photo-converter-page :is(.cv-card,.cv-capsule):hover::before { opacity: var(--hop,0) }
+}
+.cv-shell h2 { font-size: 19px; color: inherit; margin: 0 }
+.cv-shell :is(p,small) { color: var(--muted); display: block; margin: 10px 0; font-size: 13px }
+.cv-shell [role=alert] { background: #872d25; color: white; border-radius: 12px; padding: 12px }
+.cv-drop { text-align: center; padding: clamp(32px,9vh,100px) 12px; border: 1px dashed var(--edge); background: var(--frost); border-radius: 20px; margin-top: 24px }
+.cv-drop svg { color: var(--accent); margin-bottom: 14px }
+.cv-drop .cv-row { justify-content: center; margin: 24px auto 16px }
+.is-dragging .cv-drop { outline: 3px solid var(--accent) }
+.cv-shell fieldset { display: flex; flex-wrap: wrap; gap: 5px; margin: 24px 0 0; min-width: 0; border: none; padding: 0 }
+.cv-shell legend { margin-bottom: 10px; font-weight: 650 }
+.cv-shell fieldset :is(button,label) { padding: 9px 7px; flex: auto; font-size: 13px }
+.cv-shell input[type=color] { border: none; width: 24px; height: 24px; padding: 0 }
+.cv-shell button[aria-pressed=true], .cv-shell button.cv-primary { background: var(--accent); color: var(--contrast); border-color: transparent }
+.photo-converter-page.theme-dark .cv-lights i { opacity: 1 }
+.photo-converter-page.theme-dark :is(.cv-card,.cv-capsule) {
+  border-color: rgba(255,255,255,.42);
+  box-shadow: inset 0 1px 0 #ffffff33, 0 18px 60px #0003;
+}
+.photo-converter-page.theme-dark .cv-shell button:is([aria-pressed=true],.cv-primary) {
+  color: #fff;
+  background: linear-gradient(155deg, rgba(255,255,255,.38), rgba(255,255,255,.28));
+  border-color: rgba(255,255,255,.76);
+  box-shadow: inset 0 1px 0 #ffffff55, 0 0 18px #ffffff18;
+  text-shadow: 0 1px 3px #0008;
+}
+.cv-shell aside > button, .cv-shell progress { width: 100%; margin-top: 12px; padding-block: 14px }
+.cv-shell [role=status] label { display: flex; padding: 0; border: 0; background: none; white-space: nowrap; cursor: default }
+.cv-shell progress { padding: 0; margin: 0; min-width: 0 }
+.cv-frames { margin-top: 18px }
+.cv-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(220px,100%),1fr)); gap: 14px; margin: 20px 0 }
+.cv-files { grid-template-columns: repeat(auto-fill,minmax(128px,1fr)); max-height: 42vh; overflow: auto }
+.cv-grid article { position: relative; border-radius: 18px; background: var(--frost); padding: 10px; min-width: 0 }
+.cv-grid strong { display: block; margin-top: 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.cv-grid input, .cv-files button { position: absolute; top: 12px; left: 12px; width: 24px; height: 24px; z-index: 1; cursor: pointer }
+.cv-files button { left: auto; right: 12px; color: white; background: #101620cc; padding: 0 }
+.cv-shell .cv-preview {
+  position: relative; width: 100%; aspect-ratio: 4/3; border-radius: 12px; overflow: hidden;
+  display: grid; place-items: center; text-align: center; padding: 0;
+  background: repeating-conic-gradient(#8882 0 25%, transparent 0 50%) 0 0 / 16px 16px;
+}
+.cv-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain }
+.cv-preview small { position: absolute; right: 6px; bottom: 6px; color: white; background: #101620bf; border-radius: 16px; padding: 2px 8px; margin: 0 }
+.cv-frame { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,2fr); gap: 14px; margin-block: 12px }
+.cv-frame input[type=range] { width: 100% }
+.cv-frame input[type=number] { width: 74px }
+.cv-frame .cv-row { margin-top: 12px }
+.cv-darkroom[open] {
+  position: fixed; inset: 0; margin: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  border: 0; background: #06090ef5; color: white; display: flex; flex-direction: column;
+  --frost: #ffffff18; --edge: #ffffff35;
+}
+.cv-view { display: flex; min-height: 0; flex: 1; overflow: auto }
+.cv-view img { margin: auto; max-width: 100%; max-height: 100%; cursor: zoom-in }
+.cv-view img.original { max-width: none; max-height: none; cursor: zoom-out }
+@media (max-width: 860px) {
+  .cv-columns, .cv-frame { grid-template-columns: minmax(0,1fr) }
+  .photo-converter-page aside.cv-card { position: static }
+  .cv-shell header { justify-content: center }
+  .photo-converter-page .cv-capsule { text-align: center; justify-content: center; padding: 8px 12px }
+}
+@media (prefers-reduced-motion: reduce) {
+  .photo-converter-page { scroll-behavior: auto }
+  .photo-converter-page * { animation: none; transition: none }
+}

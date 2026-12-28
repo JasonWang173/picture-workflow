@@ -173,7 +173,8 @@ class RequireAccount:
                         headers.setdefault("Cache-Control", "private, no-store")
                         if "max-age" in headers["Cache-Control"]:
                             headers["Cache-Control"] = headers["Cache-Control"].replace("public", "private")
-                        private_cache = "max-age" in headers["Cache-Control"] or varies_by_account
+                        private_cache = ("max-age" in headers["Cache-Control"] or varies_by_account
+                                         or path.startswith("/api/converter/"))
                         if private_cache and "cookie" not in headers.get("Vary", "").lower():
                             headers.add_vary_header("Cookie")
                     await send(message)

@@ -8,13 +8,15 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 const require = createRequire(import.meta.url)
 async function load(filename, jsx=false) {
-  const result = await build({ input: fileURLToPath(new URL(`../src/${filename}`, import.meta.url)), write:false, platform:'node', external:['react','react/jsx-runtime'], output:{format:'esm'} })
+  const result = await build({ input: fileURLToPath(new URL(`../src/${filename}`, import.meta.url)), write:false, plugins:[{
+    name:'ignore-css', load(id){ if(id.endsWith('.css')) return {code:'',moduleType:'js'} }
+  }], platform:'node', external:['react','react/jsx-runtime'], output:{format:'esm'} })
   let code = result.output.find((item)=>item.type==='chunk').code
   if(jsx) code=code.replaceAll('"react/jsx-runtime"',JSON.stringify(pathToFileURL(require.resolve('react/jsx-runtime')).href))
     .replaceAll('"react"',JSON.stringify(pathToFileURL(require.resolve('react')).href))
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
 }
-const { ConversionTask, conversionResponse, loadRecentConversion, saveRecentConversion, forgetRecentConversion }=await load('conversionRequest.ts')
+const { dedupeConversionFiles, savingsSummary, ConversionTask, conversionResponse, loadRecentConversion, saveRecentConversion, forgetRecentConversion }=await load('conversionRequest.ts')
 const { PhotoConverter, FrameChoice, conversionAccept, filesFromDrop }=await load('PhotoConverter.tsx',true)
 
 class FakeXHR {
@@ -147,10 +149,40 @@ test('recent conversion remembers the scoped task and selected frame after reope
     assert.ok(html.includes('恢复最近一次转换'))
     forgetRecentConversion('0000000000000000')
     assert.equal(loadRecentConversion()?.id, id)
+    const key = 'picture-workflow.recent-conversion.v1:zs'
+    storage.set(key, JSON.stringify({id, frames:{}, savedAt:Date.now() - 7 * 86400000}))
+    assert.equal(loadRecentConversion('zs'), null)
     forgetRecentConversion(id)
     assert.equal(loadRecentConversion(), null)
   } finally {
     if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
     else delete globalThis.localStorage
   }
+})
+
+test('WebP upload forwards options', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = async () => ok({id})
+  try {
+    const promise = new ConversionTask().upload([new File(['x'], 'x.png')],
+      {format:'webp', quality:75, background:'#abcdef'}, () => {})
+    while (!FakeXHR.current?.body) await new Promise(setImmediate)
+    const {body} = FakeXHR.current
+    assert.equal(body.get('output_format'), 'webp')
+    assert.equal(body.get('quality'), '75')
+    assert.equal(body.get('background'), '#abcdef')
+    FakeXHR.current.onload()
+    await promise
+  } finally { globalThis.fetch = previous; FakeXHR.current = null }
+})
+
+test('queue filters junk and duplicates while retaining distinct versions', () => {
+  const file = new File(['x'], 'a.heic', {lastModified:1})
+  const edited = new File(['x'], 'a.heic', {lastModified:2})
+  const junk = ['.DS_Store','Thumbs.db','desktop.ini','a.txt','a.svg','a.pdf'].map(name => new File(['x'], name))
+  assert.deepEqual(dedupeConversionFiles([file], [file, edited, edited, ...junk, new File([], 'empty.png')]),
+    {added:[edited], skippedDuplicates:2, skippedIgnored:7})
+  assert.deepEqual(savingsSummary(200, 75), {deltaBytes:125, percent:62.5})
+  assert.deepEqual(savingsSummary(100, 150), {deltaBytes:-50, percent:-50})
+  assert.equal(savingsSummary(0, 150).percent, null)
 })

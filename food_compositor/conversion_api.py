@@ -28,6 +28,13 @@ LOG = logging.getLogger(__name__)
 FINISHED = {'done', 'failed', 'cancelled'}
 
 
+PRIVATE = {'Cache-Control': 'private, no-store', 'Vary': 'Cookie'}
+
+
+def _media_type(path: Path) -> str:
+    return {'.png': 'image/png', '.webp': 'image/webp'}.get(path.suffix, 'image/jpeg')
+
+
 def _inspect(source, marker):
     with cancellation_scope(marker):
         return inspect_image(source)
@@ -41,7 +48,8 @@ def _preview(source, frame, marker):
 def _convert(source, destination, options, frame, marker):
     try:
         with cancellation_scope(marker):
-            return convert_image(source, destination, options['format'], frame=frame)
+            return convert_image(source, destination, options['format'], frame=frame,
+                                 quality=options.get('quality', 95), background=options.get('background', '#ffffff'))
     except BaseException:
         Path(destination).unlink(missing_ok=True)
         raise
@@ -172,6 +180,7 @@ class ConversionJobs:
             else:
                 identifier = f"{item['index']:09d}"
                 state['images'].append({'id': identifier, 'name': item['output'], 'input_name': item['name'], **metadata,
+                                        'input_bytes': item.get('input_bytes', 0),
                                         'url': f'/api/converter/{job}/images/{identifier}',
                                         'download_url': f'/api/converter/{job}/images/{identifier}/download'})
             state['done'] += 1
@@ -277,9 +286,16 @@ class ConversionJobs:
         @router.post('/upload')
         async def upload(request: Request, background_tasks: BackgroundTasks,
                          job: Annotated[str, Form()], files: Annotated[list[UploadFile], File()],
-                         output_format: Annotated[str, Form()] = 'jpeg'):
-            if output_format not in {'jpeg', 'png'}:
-                raise HTTPException(status_code=400, detail='输出格式只能选择 JPG 或 PNG')
+                         output_format: Annotated[str, Form()] = 'jpeg',
+                         quality: Annotated[int, Form()] = 95, background: Annotated[str, Form()] = '#ffffff'):
+            if output_format not in set(capabilities()['output_formats']):
+                raise HTTPException(status_code=400, detail='不支持所选输出格式')
+            if not 1 <= quality <= 100:
+                raise HTTPException(status_code=400, detail='画质参数必须在 1 至 100 之间')
+            if not re.fullmatch(r'#[0-9a-fA-F]{6}', background):
+                raise HTTPException(status_code=400, detail='填充底色格式不正确')
+            background = background.lower()
+            options = {'format': output_format, 'quality': quality, 'background': background}
             if not 1 <= len(files) <= self.max_files or any(not file.filename for file in files):
                 raise HTTPException(status_code=413, detail=f'每批请选择 1 至 {self.max_files} 张图片')
             directory = self.directory(job)
@@ -287,7 +303,7 @@ class ConversionJobs:
                 state = self.owned(job, request)
                 if state['status'] != 'reserved' or (directory/'cancel.requested').exists():
                     raise HTTPException(status_code=409, detail='转换任务已取消或已提交，请重新上传')
-                state.update(status='uploading', total=len(files), output_format=output_format)
+                state.update(status='uploading', total=len(files), output_format=output_format, quality=quality, background=background)
                 self.write(job, state)
             (directory/'inputs').mkdir()
             (directory/'outputs').mkdir()
@@ -298,11 +314,12 @@ class ConversionJobs:
                     name = file.filename.replace('\\', '/').rsplit('/', 1)[-1]
                     stem = ''.join(ch if ch.isalnum() or ch in '-_' else '_' for ch in Path(name).stem)[:64] or 'image'
                     file_path = directory/'inputs'/f'{index:04d}.image'
-                    total += await self.save_upload(file, file_path, current_total=total, total_limit=self.max_batch_bytes,
+                    file_size = await self.save_upload(file, file_path, current_total=total, total_limit=self.max_batch_bytes,
                                                     cancel_marker=directory/'cancel.requested')
-                    suffix = '.jpg' if output_format == 'jpeg' else '.png'
-                    items.append({'index': index, 'name': name, 'file': file_path.name, 'output': f'{index:09d}_{stem}{suffix}'})
-                (directory/'manifest.json').write_text(json.dumps({'options': {'format': output_format}, 'items': items}, ensure_ascii=False), encoding='utf-8')
+                    total += file_size
+                    suffix = {'jpeg': '.jpg', 'png': '.png', 'webp': '.webp'}[output_format]
+                    items.append({'index': index, 'name': name, 'file': file_path.name, 'input_bytes': file_size, 'output': f'{index:09d}_{stem}{suffix}'})
+                (directory/'manifest.json').write_text(json.dumps({'options': options, 'items': items}, ensure_ascii=False), encoding='utf-8')
                 with self.lock(job):
                     self.check_cancel(job)
                     state['status'] = 'inspecting'
@@ -355,7 +372,7 @@ class ConversionJobs:
             hidden = {'owner'}
             if state['status'] not in FINISHED | {'selecting'}:
                 hidden.update({'images', 'inputs', 'skipped'})
-            return JSONResponse({key: value for key, value in state.items() if key not in hidden}, headers={'Cache-Control': 'private, no-store'})
+            return JSONResponse({key: value for key, value in state.items() if key not in hidden}, headers=PRIVATE)
 
         @router.post('/{job}/cancel')
         def cancel(job: str, request: Request):
@@ -397,7 +414,7 @@ class ConversionJobs:
                     lease.unlink(missing_ok=True)
                     if self.read(job)['status'] in FINISHED and not any(self.directory(job).glob('preview-*.lease')):
                         shutil.rmtree(self.directory(job)/'inputs', ignore_errors=True)
-            return Response(content, media_type='image/png', headers={'Cache-Control': 'private, max-age=3600'})
+            return Response(content, media_type='image/png', headers={'Vary': 'Cookie', 'Cache-Control': 'private, max-age=3600'})
 
         def output_path(directory, item):
             path = directory/'outputs'/Path(item['name']).name
@@ -415,15 +432,15 @@ class ConversionJobs:
         @router.get('/{job}/images/{image}')
         def preview(job: str, image: str, request: Request):
             path = result_file(job, image, request)
-            return FileResponse(path, media_type='image/png' if path.suffix == '.png' else 'image/jpeg',
-                                headers={'Cache-Control': 'private, no-store'})
+            return FileResponse(path, media_type=_media_type(path),
+                                headers=PRIVATE)
 
         @router.get('/{job}/images/{image}/thumb')
         def thumbnail(job: str, image: str, request: Request):
             source = result_file(job, image, request)
             directory = source.parent.parent
             target = directory/'thumbnails'/(source.stem+'.webp')
-            headers = {'Cache-Control': 'private, no-cache'}
+            headers = {'Vary': 'Cookie', 'Cache-Control': 'private, no-cache'}
             lock = self.thumbnail_locks[hash((job, image)) % len(self.thumbnail_locks)]
             with lock:
                 if not target.is_file():
@@ -443,21 +460,44 @@ class ConversionJobs:
         @router.get('/{job}/images/{image}/download')
         def download(job: str, image: str, request: Request):
             path = result_file(job, image, request)
-            return FileResponse(path, filename=path.name, media_type='image/png' if path.suffix == '.png' else 'image/jpeg',
-                                headers={'Cache-Control': 'private, no-store'})
+            return FileResponse(path, filename=path.name, media_type=_media_type(path),
+                                headers=PRIVATE)
 
         @router.post('/{job}/download')
-        def pack(job: str, request: Request):
+        async def pack(job: str, request: Request):
+            data = bytearray()
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > 65536:
+                    raise HTTPException(status_code=413, detail='选择数据过大')
+                data.extend(chunk)
+            try:
+                selection = json.loads(data) if data else {}
+                if not isinstance(selection, dict) or selection.keys() - {'ids'}:
+                    raise ValueError()
+                if selection:
+                    ids = selection['ids']
+                    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+                        raise ValueError()
+            except (ValueError, RecursionError):
+                raise HTTPException(status_code=400, detail='图片选择无效') from None
+            return await run_in_threadpool(build_archive, job, request, selection.get('ids'))
+
+        def build_archive(job, request, ids):
             with self.lock(job):
                 state = self.owned(job, request)
                 if state['status'] not in FINISHED or not state['images']:
                     raise HTTPException(status_code=409, detail='请先完成转换再下载')
+                images = {image['id']: image for image in state['images']}
+                selected = set(ids) if ids else set(images)
+                if not selected.issubset(images):
+                    raise HTTPException(status_code=400, detail='图片不存在')
                 ticket = uuid.uuid4().hex
                 directory = self.directory(job)
                 path = directory/f'download-{ticket}.zip'
                 try:
                     with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_STORED) as archive:
-                        for image in sorted(state['images'], key=lambda image: image['id']):
+                        for identifier in sorted(selected):
+                            image = images[identifier]
                             source = output_path(directory, image)
                             with source.open('rb') as incoming, archive.open(source.name, 'w', force_zip64=True) as outgoing:
                                 while chunk := incoming.read(1024**2):
@@ -480,5 +520,5 @@ class ConversionJobs:
                 raise HTTPException(status_code=404, detail='下载已过期，请重新打包')
             background_tasks.add_task(path.unlink, missing_ok=True)
             return FileResponse(path, filename='converted-images.zip', media_type='application/zip',
-                                headers={'Cache-Control': 'private, no-store'}, background=background_tasks)
+                                headers=PRIVATE, background=background_tasks)
         return router

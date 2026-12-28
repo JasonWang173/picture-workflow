@@ -9,6 +9,7 @@ export function loadRecentConversion(username = ''): RecentConversion | null {
   try {
     const recent = JSON.parse(localStorage.getItem(recentKey(username)) || 'null')
     if (!isJobId(recent?.id)) return null
+    if (typeof recent.savedAt === 'number' && Date.now() - recent.savedAt >= 7 * 86400000) return null
     const entries = Object.entries(recent.frames || {}).filter((entry): entry is [string, number] => {
       const [index, frame] = entry
       return /^[1-9]\d{0,3}$/.test(index) && typeof frame === 'number' && Number.isSafeInteger(frame) && frame >= 0
@@ -18,7 +19,7 @@ export function loadRecentConversion(username = ''): RecentConversion | null {
 }
 
 export function saveRecentConversion(recent: RecentConversion, username = '') {
-  try { localStorage.setItem(recentKey(username), JSON.stringify(recent)) } catch { /* Storage may be disabled. */ }
+  try { localStorage.setItem(recentKey(username), JSON.stringify({ ...recent, savedAt: Date.now() })) } catch { /* Storage may be disabled. */ }
 }
 
 export function forgetRecentConversion(id: string, username = '') {
@@ -41,7 +42,7 @@ export class ConversionTask {
   private uploadRequest: XMLHttpRequest | null = null
   private pendingCancel: Promise<void> | null = null
 
-  async upload(files: File[], outputFormat: 'jpeg' | 'png', onProgress: (value: UploadProgress) => void, onReserved?: (id: string) => void) {
+  async upload(files: File[], outputFormat: ConversionFormat | ConversionOptions, onProgress: (value: UploadProgress) => void, onReserved?: (id: string) => void) {
     const reserve = await conversionResponse(await apiFetch('/api/converter/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) }))
     if (!isJobId(reserve?.id)) throw new Error('服务器未返回有效转换任务')
     this.id = reserve.id
@@ -49,7 +50,10 @@ export class ConversionTask {
     if (this.requestedCancel) { await this.cancel(); return this.id! }
     const body = new FormData()
     body.set('job', this.id!)
-    body.set('output_format', outputFormat)
+    const options = typeof outputFormat === 'string' ? { format: outputFormat } : outputFormat
+    body.set('output_format', options.format)
+    if (options.quality !== undefined) body.set('quality', String(options.quality))
+    if (options.background !== undefined) body.set('background', options.background)
     files.forEach((file) => body.append('files', file))
     try {
       await new Promise<void>((resolve, reject) => {
@@ -98,4 +102,30 @@ export class ConversionTask {
       .then(conversionResponse).then(() => undefined).finally(() => { this.pendingCancel = null })
     return this.pendingCancel
   }
+}
+
+export type ConversionFormat = 'jpeg' | 'png' | 'webp'
+export type ConversionOptions = { format: ConversionFormat; quality?: number; background?: string }
+
+export function dedupeConversionFiles(existing: File[], incoming: File[]) {
+  const key = (file: File) => [file.name, file.size, file.lastModified].join('\0')
+  const seen = new Set(existing.map(key))
+  const added: File[] = []
+  let skippedDuplicates = 0, skippedIgnored = 0
+  for (const file of incoming) {
+    if (!file.size || /^(\.DS_Store|thumbs\.db|desktop\.ini)$|^\._|\.(txt|json|md|pdf|svgz?|docx?|xlsx?|csv|zip|html?)$/i.test(file.name)) {
+      skippedIgnored++
+    } else if (seen.has(key(file))) {
+      skippedDuplicates++
+    } else {
+      seen.add(key(file))
+      added.push(file)
+    }
+  }
+  return { added, skippedDuplicates, skippedIgnored }
+}
+
+export function savingsSummary(inputBytes: number, outputBytes: number) {
+  const deltaBytes = inputBytes - outputBytes
+  return { deltaBytes, percent: inputBytes > 0 ? deltaBytes * 100 / inputBytes : null }
 }

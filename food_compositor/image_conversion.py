@@ -8,7 +8,7 @@ from pathlib import Path
 from functools import lru_cache
 
 import numpy as np
-from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageCms, ImageOps, UnidentifiedImageError, features
 from PIL.TiffImagePlugin import IMAGEWIDTH, IMAGELENGTH
 
 from .cancellation import check_cancelled
@@ -46,7 +46,7 @@ def capabilities():
         pass
     available = sorted(READ_FORMATS.intersection(Image.OPEN))
     return {'input_formats': available, 'heif': 'HEIF' in available,
-            'max_pixels': MAX_PIXELS, 'output_formats': ['jpeg', 'png']}
+            'max_pixels': MAX_PIXELS, 'output_formats': ['jpeg', 'png', 'webp'] if features.check('webp') else ['jpeg', 'png']}
 
 
 def _open(path):
@@ -120,9 +120,9 @@ def result_thumbnail(source):
 
 def convert_image(source, destination, output_format, *, frame=None, quality=95, background='#ffffff'):
     output_format = output_format.lower()
-    if output_format not in {'jpeg', 'png'}:
-        raise ValueError('输出格式只能选择 JPEG 或 PNG')
-    if not 1 <= quality <= 100 or not re.fullmatch(r'#[0-9a-fA-F]{6}', background):
+    if output_format not in {'jpeg', 'png', 'webp'}:
+        raise ValueError('输出格式只能选择 JPG、PNG 或 WebP')
+    if type(quality) is not int or not 1 <= quality <= 100 or not isinstance(background, str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', background):
         raise ValueError('转换参数无效')
     check_cancelled()
     destination = Path(destination)
@@ -166,7 +166,7 @@ def convert_image(source, destination, output_format, *, frame=None, quality=95,
                 if high_depth:
                     array = np.asarray(image, dtype=np.float64)
                     image = Image.fromarray(np.rint(np.clip(array, 0, 65535) / 257).astype(np.uint8), 'L')
-                    notes.append('16 位灰度已转换为 JPEG 支持的 8 位灰度')
+                    notes.append('16 位灰度已转换为 8 位灰度')
                     icc = None
                 if icc and image.mode in {'CMYK', 'LAB', 'LA'}:
                     try:
@@ -180,7 +180,7 @@ def convert_image(source, destination, output_format, *, frame=None, quality=95,
                 if image.mode != 'L' or alpha is not None:
                     image = image.convert('RGB')
                 if alpha is not None:
-                    if output_format == 'png':
+                    if output_format in {'png', 'webp'}:
                         image.putalpha(alpha)
                     else:
                         flattened = Image.new('RGB', image.size, background)
@@ -195,9 +195,11 @@ def convert_image(source, destination, output_format, *, frame=None, quality=95,
                 options['exif'] = exif
             if output_format == 'jpeg':
                 options.update(quality=quality, subsampling=0)
+            elif output_format == 'webp':
+                options.update(quality=quality, method=4)
             else:
                 options.update(compress_level=6)
-            if frames == 1 and input_format == output_format.upper():
+            if frames == 1 and input_format == output_format.upper() and (output_format == 'png' or quality == 95):
                 ensure_space(destination.parent, Path(source).stat().st_size)
                 shutil.copyfile(source, destination)
             else:

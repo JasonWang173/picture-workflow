@@ -2,16 +2,20 @@ import { apiFetch, type Account } from './authEvents'
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import {
   ConversionRequestError, ConversionTask, conversionResponse, forgetRecentConversion, loadRecentConversion, saveRecentConversion,
-  type RecentConversion, type UploadProgress,
+  dedupeConversionFiles, savingsSummary, type ConversionFormat, type RecentConversion, type UploadProgress,
 } from './conversionRequest'
 
+import { useGlassTheme } from './styles/useGlassTheme'
+import type { WorkbenchTarget } from './studioRequest'
+import './photoConverter.css'
+
 type Source = { index: number; name: string; width?: number; height?: number; frames?: number; input_format?: string; error?: string }
-type Converted = { id: string; name: string; input_name: string; width: number; height: number; bytes: number; frame: number; url: string; download_url: string; warnings: string[] }
-type State = { status: string; total: number; done: number; output_format?: 'jpeg' | 'png'; inputs?: Source[]; images?: Converted[]; skipped?: { index: number; name: string; error: string }[]; error?: string }
-type Capabilities = { input_formats: string[]; heif: boolean; max_files: number; max_file_mb: number; max_batch_mb: number }
+type Converted = { id: string; name: string; input_name: string; width: number; height: number; input_bytes?: number; bytes: number; frame: number; url: string; download_url: string; warnings: string[] }
+type State = { status: string; total: number; done: number; output_format?: ConversionFormat; quality?: number; background?: string; inputs?: Source[]; images?: Converted[]; skipped?: { index: number; name: string; error: string }[]; error?: string }
+type Capabilities = { output_formats?: ConversionFormat[]; input_formats: string[]; heif: boolean; max_files: number; max_file_mb: number; max_batch_mb: number }
 export const conversionAccept = 'image/*,.heic,.heif,.hif,.jfif,.avif,.tif,.tiff,.bmp,.gif,.webp,.ico,.jp2,.ppm,.pgm,.pbm,.pcx,.tga,.dds,.psd'
 
-function sizeLabel(bytes: number) { return bytes >= 1024**2 ? `${(bytes/1024**2).toFixed(1)} MB` : `${Math.ceil(bytes/1024)} KB` }
+function sizeLabel(bytes: number) { return bytes < 1024 ? `${bytes} B` : bytes >= 1024**2 ? `${(bytes/1024**2).toFixed(1)} MB` : `${(bytes/1024).toFixed(1)} KB` }
 
 export function filesFromDrop(transfer: Pick<DataTransfer, 'files' | 'items'>): File[] {
   if (transfer.files.length) return Array.from(transfer.files)
@@ -32,26 +36,98 @@ export function FrameChoice({ job, source, value, onChange }: { job: string; sou
     setVersion((value) => value + 1)
     onChange(frame - 1)
   }
-  return <article className="converter-frame-card">
-    <div className="converter-frame-preview">
+  return <article className="cv-card cv-frame">
+    <div className="cv-preview">
       {!loaded && !error && <span role="status">正在读取所选帧…</span>}
       {error && <span role="alert">此帧预览失败，可重新输入帧序号并点击预览</span>}
       <img key={`${value}-${version}`} loading="lazy" style={{ opacity: loaded ? 1 : 0 }} src={`/api/converter/${job}/frame/${source.index}/${value}?v=${version}`} alt={`${source.name} 第 ${value+1} 帧预览`} onLoad={() => setLoaded(true)} onError={() => { setError(true); setLoaded(false) }} />
     </div>
     <div><strong title={source.name}>{source.name}</strong><p>{source.input_format} · 共 {source.frames} 帧/页</p>
+      <input type="range" aria-label="选择帧或页" min="1" max={source.frames} value={value+1} onChange={e => choose(Number(e.target.value))} />
       <label>帧/页序号 <input type="number" min="1" max={source.frames} value={draft} onChange={(event) => setDraft(Number(event.target.value))} /></label>
-      <div className="converter-frame-buttons">
-        <button className="toolbar-button" type="button" disabled={value === 0} onClick={() => choose(value)}>上一帧</button>
-        <button className="toolbar-button" type="button" onClick={() => choose(draft)}>预览并选择</button>
-        <button className="toolbar-button" type="button" disabled={value + 1 === source.frames} onClick={() => choose(value + 2)}>下一帧</button>
+      <div className="cv-row">
+        <button type="button" disabled={value === 0} onClick={() => choose(value)}>上一帧</button>
+        <button type="button" onClick={() => choose(draft)}>预览并选择</button>
+        <button type="button" disabled={value + 1 === source.frames} onClick={() => choose(value + 2)}>下一帧</button>
       </div><small>当前选择第 {value + 1} 帧/页；修改序号后请点击“预览并选择”。缩略预览不改变导出尺寸。</small>
     </div>
   </article>
 }
 
-export function PhotoConverter({ account, onClose }: { account: Account; onClose: () => void }) {
+
+function Thumbnail({ file, preview }: { file: File; preview: boolean }) {
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    if (!preview || !/\.(jpe?g|jfif|png|gif|webp|bmp|avif|ico)$/i.test(file.name)) return
+    const objectUrl = URL.createObjectURL(file)
+    setUrl(objectUrl)
+    return () => URL.revokeObjectURL(objectUrl)
+  }, [file, preview])
+  return <div className="cv-preview">{preview && url
+    ? <img alt="" src={url} onError={() => setUrl('')} />
+    : <span>{file.name.split('.').pop()?.toUpperCase()} · 服务端解码</span>}</div>
+}
+
+function comparison(input: number, output: number) {
+  const { percent } = savingsSummary(input, output)
+  if (percent === null) return sizeLabel(output)
+  const change = percent < 0 ? '变化 +' : '节省 '
+  return `${sizeLabel(input)} → ${sizeLabel(output)}（${change}${Math.abs(percent).toFixed(1)}%）`
+}
+
+function Darkroom({ images, index, select }: {
+  images: Converted[]; index: number; select: (index: number | null) => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [zoom, setZoom] = useState(false)
+  const image = images[index]
+  const step = (delta: number) => {
+    setZoom(false)
+    select((index + delta + images.length) % images.length)
+  }
+  useEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+  return <dialog ref={dialog} className="cv-darkroom" aria-label="原图预览"
+    onCancel={() => select(null)} onClick={e => { if (e.target === e.currentTarget) select(null) }}
+    onKeyDown={e => {
+      if (e.key === 'ArrowLeft') step(-1)
+      if (e.key === 'ArrowRight') step(1)
+    }}>
+    <div className="cv-row">
+      <button onClick={() => select(null)}>关闭</button>
+      <strong>{image.name} · {index+1} / {images.length}</strong>
+      <span>{image.width} × {image.height} · {comparison(image.input_bytes || 0, image.bytes)}</span>
+      <button onClick={() => step(-1)}>← 上一张</button><button onClick={() => step(1)}>下一张 →</button>
+      <button onClick={() => setZoom(!zoom)}>{zoom ? '适应窗口' : '原尺寸'}</button>
+      <a download href={image.download_url}>下载原图</a>
+    </div>
+    <div className="cv-view" onClick={e => { if (e.target === e.currentTarget) select(null) }}>
+      <img className={zoom ? 'original' : ''} src={image.url} alt={image.name} onClick={() => setZoom(!zoom)} />
+    </div>
+  </dialog>
+}
+
+type ConverterProps = {
+  account: Account
+  onClose: () => void
+  criticalRef?: { current: boolean }
+  onImportToWorkbench?: (target: WorkbenchTarget, files: File[]) => Promise<void>
+  workbenchBusy?: boolean
+}
+
+export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, onImportToWorkbench }: ConverterProps) {
+  const { dark, toggleTheme } = useGlassTheme(true)
+  const root = useRef<HTMLDivElement>(null)
+  const [quality, setQuality] = useState(95)
+  const [background, setBackground] = useState('#ffffff')
+  const [selected, setSelected] = useState<string[]>([])
+  const [active, setActive] = useState<number | null>(null)
+  const [importing, setImporting] = useState('')
   const [files, setFiles] = useState<File[]>([])
-  const [format, setFormat] = useState<'jpeg' | 'png'>('jpeg')
+  const [format, setFormat] = useState<ConversionFormat>('jpeg')
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null)
   const [phase, setPhase] = useState('idle')
   const [busy, setBusy] = useState(false)
@@ -73,7 +149,9 @@ export function PhotoConverter({ account, onClose }: { account: Account; onClose
   const inputRef = useRef<HTMLInputElement>(null)
   const folderRef = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
-  const locked = !!taskRef.current || busy || packing
+  const locked = !!taskRef.current || busy || packing || !!importing
+  const selectedIds = new Set(selected)
+  const chosen = selected.length ? results.filter(image => selectedIds.has(image.id)) : results
 
   useEffect(() => {
     alive.current = true
@@ -85,10 +163,14 @@ export function PhotoConverter({ account, onClose }: { account: Account; onClose
 
   const addFiles = (incoming: File[]) => {
     if (locked || !incoming.length) return
-    if (files.length + incoming.length > (capabilities?.max_files || 1000)) { setError('超出本批图片数量限制，请分批选择'); return }
-    setFiles((previous) => [...previous, ...incoming])
+    const { added, skippedDuplicates, skippedIgnored } = dedupeConversionFiles(files, incoming)
+    if (files.length + added.length > (capabilities?.max_files || 1000)) { setError('超出本批图片数量限制，请分批选择'); return }
+    setFiles((previous) => [...previous, ...added])
     setError('')
-    setNotice(`已添加 ${incoming.length} 张照片`)
+    const skipped = []
+    if (skippedDuplicates > 0) skipped.push(`跳过重复 ${skippedDuplicates} 张`)
+    if (skippedIgnored > 0) skipped.push(`忽略杂文件 ${skippedIgnored} 个`)
+    setNotice(`已添加 ${added.length} 张照片` + (skipped.length ? ' · ' + skipped.join('，') : ''))
   }
   const choose = (event: ChangeEvent<HTMLInputElement>) => { addFiles(Array.from(event.target.files || [])); event.target.value = '' }
   const dragOver = (event: DragEvent<HTMLDivElement>) => {
@@ -135,6 +217,7 @@ export function PhotoConverter({ account, onClose }: { account: Account; onClose
     throw new Error('转换器已关闭')
   }
   const finished = (id: string, next: State) => {
+    setSelected([]); setActive(null)
     resultJobRef.current = id
     setResults(next.images || []); setSkipped(next.skipped || []); setPage(0)
     setPhase(next.status); taskRef.current = null
@@ -155,6 +238,8 @@ export function PhotoConverter({ account, onClose }: { account: Account; onClose
   }
   const follow = async (id: string, savedFrames: Record<string, number> = {}) => {
     const next = await poll(id)
+    if (next.output_format !== 'png') setQuality(next.quality ?? 95)
+    if (next.output_format === 'jpeg') setBackground(next.background ?? '#ffffff')
     if (next.output_format) setFormat(next.output_format)
     if (next.status === 'reserved') {
       taskRef.current = null
@@ -183,6 +268,7 @@ export function PhotoConverter({ account, onClose }: { account: Account; onClose
   const restore = async () => {
     if (!recent || busy) return
     const saved = loadRecentConversion(account.username) || recent
+    setSources([]); setSkipped([])
     taskRef.current = new ConversionTask(saved.id)
     setPhase('restoring'); setBusy(true); setState(null); setError(''); setNotice('')
     try { await follow(saved.id, saved.frames) }
@@ -205,7 +291,10 @@ export function PhotoConverter({ account, onClose }: { account: Account; onClose
     const task = new ConversionTask()
     taskRef.current = task
     try {
-      const id = await task.upload(files, format, (value) => {
+      const id = await task.upload(files, {
+        format, quality: format === 'png' ? undefined : quality,
+        background: format === 'jpeg' ? background : undefined,
+      }, (value) => {
         if (alive.current) { setUpload(value); setPhase(value.preparing ? 'preparing' : 'uploading') }
       }, (id) => { if (alive.current) remember({ id, frames: {} }) })
       await follow(id)
@@ -238,67 +327,202 @@ export function PhotoConverter({ account, onClose }: { account: Account; onClose
     if (!resultJobRef.current || packing) return
     setPacking(true); setError('')
     try {
-      const result = await conversionResponse(await apiFetch(`/api/converter/${resultJobRef.current}/download`, { method: 'POST' }))
+      const result = await conversionResponse(await apiFetch(`/api/converter/${resultJobRef.current}/download`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: selected.length ? JSON.stringify({ ids: selected }) : undefined,
+      }))
       const link = document.createElement('a'); link.href = result.url; link.download = 'converted-images.zip'; link.click()
     } catch (cause) { setError(cause instanceof Error ? cause.message : '打包失败，请重试') }
     finally { setPacking(false) }
   }
 
   const total = files.reduce((sum, file) => sum + file.size, 0)
-  const canClose = !packing && !(busy && (phase === 'uploading' || phase === 'preparing'))
+  const canClose = !importing && !packing && !(busy && (phase === 'uploading' || phase === 'preparing'))
+  const uploading = phase === 'uploading' || phase === 'preparing'
   const percentage = upload?.total ? Math.round(upload.loaded/upload.total*100) : state?.total ? Math.round(state.done/state.total*100) : null
   const titles: Record<string, string> = { uploading: '正在上传图片', preparing: '服务器准备任务', inspecting: '正在识别图片与帧数', queued: '等待转换', processing: '正在转换', cancelling: '正在取消转换', restoring: '正在恢复最近一次转换' }
   const pageCount = Math.max(1, Math.ceil(results.length/36))
 
-  return <div className={`lightbox converter-overlay ${dragging ? 'is-dragging' : ''}`} onDragEnter={dragOver} onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}>
-    <section className="lightbox-panel converter-panel" role="dialog" aria-modal="true" aria-labelledby="converter-title">
-      <header className="lightbox-bar"><div><h2 id="converter-title">照片格式转换器</h2><p>独立转换 · 不缩放、不裁剪、不主动旋转</p></div>
-        <button className="lightbox-close" type="button" disabled={!canClose} onClick={onClose} aria-label="关闭格式转换器" title={canClose ? '关闭' : '请等待当前步骤完成'} autoFocus>×</button>
+  useEffect(() => {
+    if (criticalRef) criticalRef.current = !canClose
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && active === null && canClose) onClose()
+    }
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('keydown', escape)
+      if (criticalRef) criticalRef.current = false
+    }
+  }, [canClose, active, onClose, criticalRef])
+
+  const send = async (target: WorkbenchTarget) => {
+    if (!onImportToWorkbench || locked || workbenchBusy) return
+    if (chosen.length > 1000) { setError('单次最多导入 1000 张'); return }
+    const controller = new AbortController()
+    const batch: File[] = []
+    let cursor = 0, done = 0
+    setError('')
+    setImporting(`正在导入 0 / ${chosen.length}`)
+    const worker = async () => {
+      while (!controller.signal.aborted && cursor < chosen.length) {
+        const index = cursor++
+        const image = chosen[index]
+        const response = await apiFetch(image.url, { signal: controller.signal })
+        if (!response.ok) throw new Error(`无法读取 ${image.name}`)
+        const blob = await response.blob()
+        batch[index] = new File([blob], image.name, { type: blob.type })
+        setImporting(`正在导入 ${++done} / ${chosen.length}`)
+      }
+    }
+    try {
+      await Promise.all(Array.from({ length: 4 }, worker))
+      await onImportToWorkbench(target, batch)
+    } catch (cause) {
+      controller.abort()
+      setError(cause instanceof Error ? cause.message : '导入失败')
+    } finally { setImporting('') }
+  }
+
+  const reset = () => {
+    setResults([]); setSelected([]); setActive(null); setFiles([]); setSkipped([])
+    setSources([]); setFrames({}); setPhase('idle'); setState(null); setPage(0)
+    setNotice(''); setError(''); resultJobRef.current = null
+    root.current?.scrollTo({ top: 0 })
+  }
+  const formats: ConversionFormat[] = capabilities?.output_formats || ['jpeg', 'png']
+  const names = { jpeg: 'JPG', png: 'PNG', webp: 'WebP' }
+  const inputTotal = results.every(image => image.input_bytes) ? results.reduce((n, image) => n + image.input_bytes!, 0) : 0
+  const outputTotal = results.reduce((n, image) => n + image.bytes, 0)
+  return <div ref={root} className={`photo-converter-page theme-${dark ? 'dark' : 'light'} ${dragging ? 'is-dragging' : ''}`}
+    onDragEnter={dragOver} onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}
+    onPointerMove={event => {
+      if (!matchMedia('(pointer: fine) and (prefers-reduced-motion: no-preference)').matches) return
+      const panel = (event.target as HTMLElement).closest<HTMLElement>('.cv-card, .cv-capsule')
+      if (!panel) return
+      const rect = panel.getBoundingClientRect()
+      panel.style.setProperty('--mx', `${event.clientX - rect.left}px`)
+      panel.style.setProperty('--my', `${event.clientY - rect.top}px`)
+      panel.style.setProperty('--hop', '1')
+    }}>
+    <div className="cv-lights" aria-hidden="true"><i/><i/><i/></div>
+    <div className="cv-shell">
+      <header className="cv-row">
+        <button className="cv-capsule" disabled={!canClose} onClick={onClose} autoFocus>← 海报合成</button>
+        <div className="cv-capsule"><strong>照片格式转换器</strong> · 独立转换 · 不缩放、不裁剪、不主动旋转</div>
+        <div className="cv-row cv-capsule">
+          {recent && !busy && !packing && !cancelling && phase !== 'selecting' && !results.length &&
+            <button onClick={restore}>恢复最近一次转换</button>}
+          <button onClick={toggleTheme} aria-label="切换主题">{dark ? '☀ 晨光玻璃' : '◐ 透光黑晶'}</button>
+          <b title={account.username}>{account.username.slice(0, 1).toUpperCase()}</b>
+        </div>
       </header>
-      <div className="converter-body">
-        <section className="converter-settings" aria-label="转换设置">
-          <div className="converter-drop">
-            <strong>{dragging ? '松开即可添加照片' : '拖入照片，或批量选择图片 / 文件夹'}</strong>
-            <span>支持 JPG、PNG、WebP、GIF、BMP、TIFF、AVIF{capabilities?.heif ? '、HEIC/HEIF' : ''} 等常用图片</span>
-            <div className="converter-choice-buttons"><button type="button" className="toolbar-button" disabled={locked} onClick={() => inputRef.current?.click()}>选择图片</button>
-              <button type="button" className="toolbar-button" disabled={locked} onClick={() => folderRef.current?.click()}>选择文件夹</button>
-              <button type="button" className="toolbar-button" disabled={locked || !files.length} onClick={() => { setFiles([]); setNotice('') }}>清空列表</button></div>
+      {!canClose && <p role="status">请等待{importing ? '导入' : packing ? '打包' : '上传'}完成后再返回海报合成。</p>}
+      <div className="cv-columns">
+        <section className="cv-card">
+          <div className="cv-row"><h2>01　素材</h2><span>{!files.length && state?.total ? `已恢复 ${state.total} 张图片的任务` : `${files.length} 张图片 · ${sizeLabel(total)}`}</span></div>
+          <div className="cv-drop">
+            <svg width="56" height="56" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+              <rect x="5" y="8" width="36" height="30" rx="7"/><circle cx="15" cy="17" r="3"/>
+              <path d="M6 32l10-8 6 5 9-11 10 10M32 39h13m-6.5-6.5v13"/>
+            </svg>
+            <h2>{dragging ? '松开即可添加照片' : '将照片拖到这里'}</h2>
+            <p>JPG、PNG、WebP、GIF、BMP、TIFF、AVIF{capabilities?.heif && '、HEIC/HEIF'} 等</p>
+            <div className="cv-row">
+              <button className="cv-primary" disabled={locked} onClick={() => inputRef.current?.click()}>选择图片</button>
+              <button disabled={locked} onClick={() => folderRef.current?.click()}>选择文件夹</button>
+              <button disabled={locked || !files.length} onClick={() => { setFiles([]); setNotice(''); setError('') }}>清空列表</button>
+            </div>
             <input type="file" multiple accept={conversionAccept} hidden ref={inputRef} onChange={choose} />
             <input type="file" multiple accept={conversionAccept} hidden {...{ webkitdirectory: '', directory: '' }} ref={folderRef} onChange={choose} />
+            <small>{capabilities ? `单图 ≤ ${capabilities.max_file_mb} MB · 单批 ≤ ${capabilities.max_files} 张` : '正在读取支持格式…'}</small>
           </div>
-          <div className="converter-output"><fieldset disabled={locked}><legend>输出格式</legend>
-            <label><input type="radio" name="converter-output" checked={format === 'jpeg'} onChange={() => setFormat('jpeg')} /> JPG / JPEG</label>
-            <label><input type="radio" name="converter-output" checked={format === 'png'} onChange={() => setFormat('png')} /> PNG</label>
-          </fieldset><p>{format === 'jpeg' ? 'JPEG 不支持透明背景，透明部分会填成白色；JPEG 编码为有损格式。' : 'PNG 保留透明背景，使用无损编码。'}</p>
-            <p>保留原图尺寸和已有方向信息。动图、多页图片可选择帧/页，导出为静态图片。</p>
-          </div>
-        </section>
-        <div className="converter-file-summary"><strong>{!files.length && state?.total ? `已恢复 ${state.total} 张图片的任务` : `${files.length} 张图片 · ${sizeLabel(total)}`}</strong><span>{capabilities ? `单图 ≤ ${capabilities.max_file_mb} MB · 单批 ≤ ${capabilities.max_files} 张` : '正在读取支持格式…'}</span></div>
-        {files.length > 0 && <ol className="converter-file-list">{files.map((file, index) => <li key={`${index}-${file.name}`}><span>{index+1}</span><strong title={file.name}>{file.name}</strong><small>{sizeLabel(file.size)}</small><button type="button" className="toolbar-button" disabled={locked} onClick={() => setFiles((list) => list.filter((_, position) => position !== index))} aria-label={`移除 ${file.name}`}>×</button></li>)}</ol>}
-        {error && <p className="converter-error" role="alert">{error}</p>}
-        {notice && <p className="converter-notice" role="status">{notice}</p>}
-        {(busy || cancelling) && <div className="converter-progress" role="status"><strong>{cancelling ? '正在取消转换' : titles[phase] || '正在处理'}</strong>
-          {percentage !== null && !upload?.preparing && <><progress max="100" value={percentage} /><span>{percentage}% {upload?.total ? `· ${sizeLabel(upload.loaded)} / ${sizeLabel(upload.total)}` : state ? `· ${state.done} / ${state.total} 张` : ''}</span></>}
-        </div>}
-        {phase === 'selecting' && !busy && <section className="converter-frame-selection" aria-label="选择转换帧"><h3>选择动图帧 / 图片页</h3><p>单张静态图片按原图转换；动图和多页图片按下面选择的位置转换。</p>
+          {notice && <p role="status">{notice}</p>}
+          <div className="cv-grid cv-files">{files.map((file, index) =>
+            <article key={JSON.stringify([file.name, file.size, file.lastModified])}>
+              <Thumbnail file={file} preview={index < 60}/>
+              <strong title={file.name}>{file.name}</strong><small>{sizeLabel(file.size)}</small>
+              <button aria-label={`移除 ${file.name}`} disabled={locked} onClick={() => setFiles(list => list.filter(item => item !== file))}>×</button>
+            </article>)}</div>
+        {phase === 'selecting' && !busy && <section className="cv-frames" aria-label="选择转换帧"><h3>选择动图帧 / 图片页</h3><p>单张静态图片按原图转换；动图和多页图片按下面选择的位置转换。</p>
           {sources.filter((source) => !source.error && (source.frames || 1)>1).map((source) => <FrameChoice key={source.index} source={source} job={taskRef.current!.id!} value={frames[source.index] ?? 0} onChange={(frame) => changeFrame(source.index, frame)} />)}
-          {sources.filter((source) => source.error).map((source) => <p className="converter-error" key={source.index}>{source.name}：{source.error}</p>)}
+          {sources.filter((source) => source.error).map((source) => <p role="alert" key={source.index}>{source.name}：{source.error}</p>)}
         </section>}
-        <div className="converter-actions">
-          {!taskRef.current && <button type="button" className="compose-button" disabled={!capabilities || !files.length || busy || packing} onClick={() => void begin()}>开始转换为 {format === 'jpeg' ? 'JPG' : 'PNG'}</button>}
-          {recent && !busy && !packing && !cancelling && phase !== 'selecting' && !results.length && <button type="button" className="toolbar-button" onClick={() => void restore()}>恢复最近一次转换</button>}
-          {phase === 'selecting' && !busy && taskRef.current && <button type="button" className="compose-button" onClick={() => void resume()}>确认所选帧并开始转换</button>}
-          {taskRef.current && <button type="button" className="toolbar-button cancel-task-button" disabled={cancelling} onClick={() => void cancel()}>{cancelling ? '正在取消…' : '取消转换'}</button>}
-          {!!results.length && <button type="button" className="download-button" disabled={packing || busy} onClick={() => void downloadAll()}>{packing ? '正在打包…' : `下载全部 ${results.length} 张 ZIP`}</button>}
-        </div>
-        {!!skipped?.length && <div className="converter-error"><strong>{skipped.length} 张未能转换，其余结果已保留：</strong>{skipped.map((item) => <p key={item.index}>{item.name}：{item.error}</p>)}</div>}
-        {!!results.length && <><div className="converter-results">{results.slice(page*36,(page+1)*36).map((image) => <article key={image.id}>
-          <a href={image.url} target="_blank" rel="noopener"><img src={`${image.url}/thumb`} alt={image.input_name} loading="lazy" /></a>
-          <strong title={image.input_name}>{image.input_name}</strong><span>{image.width} × {image.height} · {sizeLabel(image.bytes)}</span>
-          {image.warnings.map((warning) => <small key={warning}>{warning}</small>)}<a className="download-button" href={image.download_url}>下载 {image.name.endsWith('.png') ? 'PNG' : 'JPG'}</a>
-        </article>)}</div>{pageCount>1 && <div className="batch-pagination"><button type="button" className="toolbar-button" disabled={!page} onClick={() => setPage(page-1)}>上一页</button><span>第 {page+1} / {pageCount} 页</span><button type="button" className="toolbar-button" disabled={page+1===pageCount} onClick={() => setPage(page+1)}>下一页</button></div>}</>}
-        <p className="converter-footnote">转换结果单独暂存 7 天，不进入模板库或合成记录。可在同一浏览器恢复最近一次任务。仅预览使用缩略图，导出保持原尺寸。不支持 SVG、PDF、相机 RAW 等非普通照片。</p>
+
+        </section>
+        <aside className="cv-card">
+          <h2>02　导出设置</h2>
+          <fieldset disabled={locked}><legend>输出格式</legend>
+            {formats.map(value => <button key={value} aria-pressed={format === value} onClick={() => setFormat(value)}>
+              {value === 'jpeg' ? 'JPG / JPEG' : names[value]}</button>)}
+          </fieldset>
+          <p>{format === 'jpeg' ? 'JPEG 不支持透明背景，透明区域将填充为所选底色。' : format === 'png' ? 'PNG 无损编码，保留透明背景。' : 'WebP 保留透明背景，适合网页展示。'}</p>
+          {format !== 'png' && <>
+            <fieldset disabled={locked}><legend>画质</legend>
+              {[95, 85, 75].map((q, index) => <button key={q} aria-pressed={q === quality} onClick={() => setQuality(q)}>
+                {['高清', '均衡', '轻量'][index]} {q}%</button>)}
+            </fieldset>
+            <p>画质越低，文件通常越小。高清档同格式单帧直接复制。</p>
+          </>}
+          {format === 'jpeg' && <fieldset disabled={locked}><legend>透明底填充色 · {background}</legend>
+            {['#ffffff', '#000000'].map((color, index) => <button key={color} aria-pressed={background === color}
+              onClick={() => setBackground(color)}>{index ? '黑底' : '白底'}</button>)}
+            <label>自定义 <input type="color" value={background} onChange={e => setBackground(e.target.value)} /></label>
+          </fieldset>}
+          <p>动图、多页图片可选择帧/页，导出为静态图片。</p>
+          {(busy || cancelling) && <div role="status">
+            {cancelling ? '正在取消转换' : titles[phase] || '正在处理'} {percentage !== null && `${percentage}%`}
+            <label>上传
+              <progress max="100" value={phase === 'uploading' ? percentage ?? undefined : 100} />
+            </label>
+            <label>{phase === 'inspecting' ? '识别' : '转换'}
+              <progress max="100" value={uploading ? 0 : percentage ?? undefined} />
+            </label>
+            {upload?.total ? `${sizeLabel(upload.loaded)} / ${sizeLabel(upload.total)}` :
+              state?.total ? `${state.done} / ${state.total} 张` : ''}
+          </div>}
+          {!taskRef.current && <button className="cv-primary" disabled={!capabilities || !files.length || locked} onClick={begin}>
+            开始转换为 {names[format]}（{files.length} 张）</button>}
+          {phase === 'selecting' && !busy && taskRef.current && <button className="cv-primary" onClick={resume}>确认所选帧并开始转换</button>}
+          {taskRef.current && <button disabled={cancelling} onClick={cancel}>{cancelling ? '正在取消…' : '取消转换'}</button>}
+          <p>转换结果单独暂存 7 天，不进入模板库或合成记录。可在同一浏览器恢复最近一次任务。</p>
+        </aside>
       </div>
-    </section>
+      {error && <p role="alert">{error}</p>}
+      {!!skipped?.length && <details><summary>{skipped.length} 张未能转换</summary>
+        {skipped.map(item => <p key={item.index}>{item.name}：{item.error}</p>)}</details>}
+      {!!results.length && <section className="cv-card">
+        <h2>03　转换结果</h2><p>{results.length} 张成功 · {comparison(inputTotal, outputTotal)}</p>
+        <div className="cv-row">
+          <button disabled={locked} onClick={reset}>继续转换下一批</button>
+          {onImportToWorkbench && <>
+            <button disabled={locked || workbenchBusy} onClick={() => send('products')}>导入商品图</button>
+            <button disabled={locked || workbenchBusy} onClick={() => send('templates')}>导入模板图</button>
+          </>}
+          <button className="cv-primary" disabled={locked} onClick={downloadAll}>{packing ? '正在打包…' :
+            `下载${selected.length ? '所选' : '全部'} ${chosen.length} 张 ZIP`}</button>
+          <span role="status">{importing || '未勾选时下载或导入全部成品'}</span>
+        </div>
+        <div className="cv-grid">{results.slice(page*36, (page+1)*36).map((image, index) => {
+          const { percent } = savingsSummary(image.input_bytes || 0, image.bytes)
+          return <article key={image.id}>
+            <input type="checkbox" disabled={locked} aria-label={`选择 ${image.name}`} checked={selectedIds.has(image.id)}
+              onChange={e => setSelected(e.target.checked ? [...selected, image.id] : selected.filter(id => id !== image.id))}/>
+            <button className="cv-preview" onClick={() => setActive(page*36 + index)}>
+              <img src={`${image.url}/thumb`} alt={image.input_name} loading="lazy" />
+              {percent !== null && <small>{percent < 0 ? '+' : ''}{(-percent).toFixed(1)}%</small>}
+            </button>
+            <strong title={image.input_name}>{image.input_name}</strong>
+            <small>{image.width} × {image.height} · {comparison(image.input_bytes || 0, image.bytes)}</small>
+            {image.warnings.map(warning => <small key={warning}>{warning}</small>)}
+            <a download href={image.download_url}>下载 {image.name.split('.').pop()?.toUpperCase()}</a>
+          </article>
+        })}</div>
+        {pageCount > 1 && <div className="cv-row">
+          <button disabled={!page} onClick={() => setPage(page-1)}>上一页</button>第 {page+1} / {pageCount} 页
+          <button disabled={page+1 === pageCount} onClick={() => setPage(page+1)}>下一页</button>
+        </div>}
+        {active !== null && <Darkroom images={results} index={active} select={setActive}/>}
+      </section>}
+    </div>
   </div>
 }

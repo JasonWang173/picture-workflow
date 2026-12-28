@@ -8,7 +8,6 @@ import { TemplateStop } from './TemplateStop'
 import { IdleHistoryWall } from './IdleHistoryWall'
 import { ProductSelection } from './productSelection'
 import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
-import { PhotoConverter } from './PhotoConverter'
 import { AccountControls } from './AccountControls'
 import { LoginScreen, SessionLoading } from './LoginScreen'
 import { composeBlocker, firstOutputFilename } from './compositionGuidance'
@@ -19,6 +18,7 @@ import { followTask, taskResponse, TaskRequestError, loadRecentComposition, auto
   loadRecentExport, saveRecentExport, forgetRecentExport, type RecentComposition, type RecentExport } from './taskRecovery'
 import { ExportProgress, type ExportState } from './ExportProgress'
 
+const PhotoConverter = lazy(() => import('./PhotoConverter').then(m => ({ default: m.PhotoConverter })))
 const NamingTool = lazy(() => import('./NamingTool'))
 const TemplateStudio = lazy(() => import('./TemplateStudio'))
 const CompositionArchive = lazy(() => import('./CompositionArchive'))
@@ -668,13 +668,25 @@ function WorkbenchApp({ account, session, onChange }: {
   const [namingOpen, setNamingOpen] = useState<boolean | null>(() => window.location.hash === '#naming-tool' ? true : null)
   const namingEntry = useRef<HTMLButtonElement>(null)
   const [accountOpen, setAccountOpen] = useState(false)
-  const [converterOpen, setConverterOpen] = useState(false)
+  const [converterOpen, setConverterOpen] = useState(() => window.location.hash === '#photo-converter')
+  const converterEntry = useRef<HTMLButtonElement>(null)
+  const converterCritical = useRef(false)
+  const closeConverter = () => {
+    if (window.location.hash === '#photo-converter') history.replaceState(null, '', location.pathname + location.search)
+    setConverterOpen(false)
+    requestAnimationFrame(() => converterEntry.current?.focus())
+  }
   const [studioOpen, setStudioOpen] = useState<boolean | null>(() =>
     typeof window !== 'undefined' && window.location.hash === '#template-studio' ? true : null)
   const studioEntry = useRef<HTMLButtonElement>(null)
   const pendingStudioNotice = useRef('')
   useEffect(() => {
     const syncHash = () => {
+      if (converterCritical.current && location.hash !== '#photo-converter') {
+        history.replaceState(null, '', '#photo-converter')
+        return
+      }
+      setConverterOpen(location.hash === '#photo-converter')
       setStudioOpen(current => window.location.hash === '#template-studio' ? true : current === null ? null : false)
       setArchiveOpen(window.location.hash === '#space-station')
       setNamingOpen(current => window.location.hash === '#naming-tool' ? true : current === null ? null : false)
@@ -798,7 +810,7 @@ function WorkbenchApp({ account, session, onChange }: {
   useEffect(() => {
     if (namingOpen || accountOpen || (!lightbox && !pickerOpen && !slotEditorOpen && !archiveOpen && !converterOpen && !studioOpen)) return
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
-      if (!archiveOpen && event.key === 'Escape') {
+      if (!converterOpen && !archiveOpen && event.key === 'Escape') {
         if (lightbox) setLightbox(null)
         else if (slotEditorOpen) setSlotEditorOpen(false)
         else if (pickerOpen) setPickerOpen(false)
@@ -1368,7 +1380,7 @@ function WorkbenchApp({ account, session, onChange }: {
 
   return (
     <>
-    <main className="app-shell" inert={!!studioOpen || archiveOpen || !!namingOpen}>
+    <main className="app-shell" inert={!!studioOpen || archiveOpen || !!namingOpen || converterOpen}>
       <header className="topbar">
         <a className="brand" href="/" aria-label="Frame Food 首页">
           <span className="brand-mark"><Icon name="spark" size={16} /></span>
@@ -1383,7 +1395,7 @@ function WorkbenchApp({ account, session, onChange }: {
             setNamingOpen(true)
             window.location.hash = 'naming-tool'
           }}>命名器</button>
-          <button className="toolbar-button" type="button" onClick={() => setConverterOpen(true)}>照片格式转换</button>
+          <button className="toolbar-button" type="button" ref={converterEntry} onClick={() => { setConverterOpen(true); window.location.hash = "photo-converter" }}>照片格式转换</button>
           <button ref={archiveEntry} className="toolbar-button archive-entry" type="button" onClick={() => {
             setArchiveOpen(true)
             window.location.hash = 'space-station'
@@ -1595,7 +1607,6 @@ function WorkbenchApp({ account, session, onChange }: {
           onClose={() => setSlotEditorOpen(false)}
         />
       )}
-      {converterOpen && <PhotoConverter account={account} onClose={() => setConverterOpen(false)} />}
       {lightbox && (
         <div className={`lightbox image-lightbox${pickerOpen || archiveOpen ? ' is-stacked' : ''}`} role="dialog" aria-modal="true" aria-label={lightbox.kind === 'template' ? '模板放大预览' : '合成图放大预览'} onMouseDown={(event) => { if (event.target === event.currentTarget) setLightbox(null) }}>
           <div className="lightbox-panel">
@@ -1610,6 +1621,16 @@ function WorkbenchApp({ account, session, onChange }: {
         </div>
       )}
     </main>
+    {converterOpen && <Suspense fallback={<div role="status">正在打开照片格式转换器…</div>}>
+      <PhotoConverter account={account} onClose={closeConverter} criticalRef={converterCritical}
+        workbenchBusy={loading || productChecking}
+        onImportToWorkbench={async (target, files) => {
+          const result = await handleImportFromStudio(target, files, 'append')
+          pendingStudioNotice.current = ''
+          flashNotice(`已从转换器导入 ${result.added} 张${target === 'products' ? '商品图' : '模板图'}，队列共 ${result.total} 张`)
+          closeConverter()
+        }} />
+    </Suspense>}
     {namingOpen !== null && <Suspense fallback={<button onClick={closeNaming}>正在打开命名器…</button>}>
       <NamingTool account={account} open={namingOpen} onClose={closeNaming} />
     </Suspense>}

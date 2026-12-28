@@ -38,6 +38,30 @@ class ConversionCoreTest(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def test_compression_and_transparency(self):
+        source, output = self.root/'source.png', self.root/'output'
+        Image.new('RGBA', (32, 32), (255, 255, 255, 0)).save(source)
+        core.convert_image(source, output, 'jpeg', background='#000000')
+        with Image.open(output) as image:
+            self.assertEqual(image.getpixel((0, 0)), (0, 0, 0))
+        for invalid in (True, 75.5, 101):
+            with self.assertRaises(ValueError):
+                core.convert_image(source, output, 'jpeg', quality=invalid)
+        noise = Image.fromarray(np.random.default_rng(1).integers(256, size=(128, 128, 3), dtype=np.uint8))
+        for fmt in ('jpeg', 'webp'):
+            if fmt == 'webp':
+                noise.putalpha(90)
+            noise.save(source, 'PNG')
+            original = self.root/f'original.{fmt}'
+            core.convert_image(source, original, fmt)
+            core.convert_image(original, output, fmt, quality=95)
+            self.assertEqual(original.read_bytes(), output.read_bytes())
+            core.convert_image(original, output, fmt, quality=75)
+            self.assertLess(output.stat().st_size, original.stat().st_size)
+            if fmt == 'webp':
+                with Image.open(output) as image:
+                    self.assertEqual(image.getchannel('A').getextrema(), (90, 90))
+
     def test_png_preserves_jpeg_dimensions_pixels_and_exif_without_rotation(self):
         pixels = np.zeros((30, 90, 3), dtype=np.uint8)
         pixels[:15, :45] = (220, 20, 30)
@@ -190,6 +214,39 @@ class ConversionAPITest(unittest.TestCase):
                                     files=[('files', (name, content, 'application/octet-stream')) for name, content in files])
         self.assertEqual(response.status_code, 200, response.text)
         return job, self.client.get('/api/converter/'+job).json()
+
+    def test_converter_json_cache_headers(self):
+        for response in (self.client.get('/api/converter/capabilities'),
+                         self.client.post('/api/converter/reserve')):
+            self.assertEqual(response.headers['cache-control'], 'private, no-store')
+            self.assertIn('Cookie', response.headers['vary'])
+
+    def test_options_webp_and_selected_zip(self):
+        job = self.client.post('/api/converter/reserve').json()['id']
+        content = encoded(Image.new('RGBA', (20, 20), (10, 20, 30, 100)))
+        files = [('files', (name, content)) for name in ('a.png', 'b.png')]
+        for invalid in ({'quality': 0}, {'quality': 101}, {'background': '#xyz'}, {'output_format': 'gif'}):
+            response = self.client.post('/api/converter/upload', data={'job': job, **invalid}, files=files)
+            self.assertEqual(response.status_code, 400)
+        options = {'output_format': 'webp', 'quality': 75, 'background': '#AABBCC'}
+        self.client.post('/api/converter/upload', data={'job': job, **options}, files=files)
+        self.client.post('/api/converter/start', json={'id': job, 'frames': {}})
+        state = self.client.get('/api/converter/'+job).json()
+        self.assertEqual((state['quality'], state['background']), (75, '#aabbcc'))
+        first, second = state['images']
+        self.assertEqual(first['input_bytes'], len(content))
+        for url in (first['url'], first['download_url']):
+            response = self.client.get(url)
+            self.assertEqual(response.headers['content-type'], 'image/webp')
+            self.assertIn('Cookie', response.headers['vary'])
+            self.assertIn('private, no-store', response.headers['cache-control'])
+        endpoint = f'/api/converter/{job}/download'
+        for ids in ([], ['unknown'], [1], 'bad', [first['id'], '']):
+            self.assertEqual(self.client.post(endpoint, json={'ids': ids}).status_code, 400)
+        self.assertEqual(self.client.post(endpoint, content=b' '*65537).status_code, 413)
+        ticket = self.client.post(endpoint, json={'ids': [second['id']]}).json()['url']
+        with zipfile.ZipFile(io.BytesIO(self.client.get(ticket).content)) as archive:
+            self.assertEqual(archive.namelist(), [second['name']])
 
     def test_independent_png_batch_bad_file_unique_names_mime_ownership_and_zip(self):
         with patch.object(server, '_oss_bucket', side_effect=AssertionError('converter must not access OSS')):
