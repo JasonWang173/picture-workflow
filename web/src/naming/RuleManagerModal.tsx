@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { LockKeyhole, Plus, X } from 'lucide-react'
 import { createNamingRule, deleteNamingRule, ruleBlocks, updateNamingRule, type NamingRule, type RuleFields } from '../namingRules'
 import RuleBuilder, { blockCaption } from './RuleBuilder'
+import { blockTone } from './tokenTone'
 
 export default function RuleManagerModal({ username, rules, activeId, inUse, onChange, onClose }: {
   username: string; rules: NamingRule[]; activeId: string; inUse: boolean
@@ -62,11 +63,12 @@ export default function RuleManagerModal({ username, rules, activeId, inUse, onC
           <button disabled={busy} onClick={() => edit()}><Plus size={15}/>新建空白规则</button></div>
         {rules.map(rule => {
           const locked = rule.id === activeId && inUse
+          const blocks = ruleBlocks(rule)
           return <article className="nm-rule-item" key={rule.id}>
             <strong>{rule.name}</strong>
             {rule.builtin && <small><LockKeyhole size={13}/> 内置保护</small>}
-            <div className="nm-rule-format">{ruleBlocks(rule).map(b => <span key={b.id}>
-              {b.joiner}<b data-kind={b.kind}>{blockCaption(b)}</b></span>)}</div>
+            <div className="nm-rule-format">{blocks.map(b => <span key={b.id}>
+              {b.joiner}<b data-kind={b.kind} data-tone={blockTone(b, blocks)}>{blockCaption(b)}</b></span>)}</div>
             {locked && !rule.builtin && <small>待导出清单正在使用此规则，切换规则或清空清单后才能修改或删除。</small>}
             <div className="nm-actions">
               {rule.builtin && <button disabled={busy} onClick={() => edit(rule, true)}>以此为蓝本复制新建</button>}

@@ -172,13 +172,14 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   check(workbench.inert && !workbench.contains(naming()) && location.hash === '#naming-tool', 'full screen naming workspace')
   check($('.nm-rules strong').textContent === '广义新视频' && !$('dialog[open]'), 'only built-in rule, no blocker')
   function namingFits() {
-    for (const selector of ['.naming-studio-page', '.nm-header', '.nm-scroll', '.nm-editor', '.nm-queue',
+    for (const selector of ['.naming-studio-page', '.naming-studio-page .ss-atmosphere', '.nm-header', '.nm-scroll', '.nm-editor', '.nm-queue',
       '.nm-footer', '.nm-review', '.nm-manager', '.nm-rule-body', '.nm-preview', '.nm-folder', '.nm-confirm',
-      '.nm-builder', '.nm-inspector', '.nm-chain', '.nm-form-preview', '.nm-parse', '.nm-dynamic']) {
+      '.nm-builder', '.nm-inspector', '.nm-chain', '.nm-form-preview', '.nm-parse', '.nm-dynamic',
+      '.nm-segments', '.nm-focus-hint', '.nm-fullname', '.nm-tools', '.nm-rules', '.nm-bottom', '.nm-presets']) {
       const node = $(selector)
       if (!node) continue
       const r = node.getBoundingClientRect()
-      check(r.left >= -1 && r.right <= innerWidth + 1 && node.scrollWidth <= node.clientWidth + 1,
+      check(r.left >= -1 && r.right <= innerWidth + 1 && node.scrollWidth <= node.clientWidth,
         selector + ' overflows ' + [r.left, r.right, node.scrollWidth, node.clientWidth])
     }
     const box = selector => $(selector).getBoundingClientRect()
@@ -192,6 +193,60 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
     flushSync(() => input.dispatchEvent(new Event('input', { bubbles: true })))
   }
   const fill = (index, text) => typeText(fields()[index], text)
+  const glassTheme = async dark => {
+    const next = dark ? '晨光玻璃' : '暗夜玻璃'
+    await until(() => getComputedStyle(naming()).backgroundColor === (dark ? 'rgb(9, 11, 14)' : 'rgb(245, 241, 234)'))
+    check($('.nm-tools button').getAttribute('aria-label') === next &&
+      $('.nm-theme-text').textContent === (dark ? '晨光玻璃' : '透光黑晶'), 'theme control name and visible label')
+    check(!!$('.nm-theme-text').offsetWidth === (innerWidth > 660), 'icon-only theme switch on mobile')
+    check(getComputedStyle($('.nm-editor')).backdropFilter.includes('blur(26px)'), 'naming glass CSS active')
+    namingFits()
+  }
+  await glassTheme(false)
+  check($('.nm-preview').getBoundingClientRect().bottom <= $('.nm-dynamic').getBoundingClientRect().top, 'preview above fields')
+  const assertLinked = (index, label) => {
+    const input = fields()[index]
+    flushSync(() => input.focus())
+    const target = $('.nm-segments.has-focus .is-focused')
+    const badge = $('.nm-focus-badge')
+    const control = input.closest('label')
+    check(target && control.dataset.tone && target.dataset.tone === control.dataset.tone &&
+      control.dataset.kind === target.dataset.kind && badge?.dataset.tone === control.dataset.tone &&
+      badge.textContent === '正在修改：' + label, 'linked focus for ' + label)
+    const dot = getComputedStyle(control.querySelector('.nm-tone-dot'))
+    check(dot.width === '8px' && dot.backgroundColor === getComputedStyle(target).color, 'linked tone for ' + label)
+    return target
+  }
+  const product = assertLinked(0, '商品名称')
+  const placeholderToken = product.querySelector('.nm-segment-text')
+  fill(0, '茶')
+  const typed = product.querySelector('.nm-segment-text')
+  check(typed !== placeholderToken && typed.textContent === '茶', 'typing refreshes token')
+  if (matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+    check(getComputedStyle(product).animationName === 'nm-token-pop' &&
+      getComputedStyle(typed).animationName === 'nm-token-type', 'spring on focus and each character')
+  }
+  await until(() => getComputedStyle($('.nm-segments [data-kind=fixed]')).opacity === '0.56')
+  check(getComputedStyle(fields()[0]).borderColor === getComputedStyle(product).color &&
+    getComputedStyle(fields()[0]).boxShadow !== 'none', 'input ring matches preview')
+  fill(0, '超长商品'.repeat(16))
+  const longToken = product.querySelector('.nm-segment-text')
+  namingFits()
+  fill(0, '')
+  check(longToken !== product.querySelector('.nm-segment-text'), 'deleting refreshes token')
+  assertLinked(1, '创作者')
+  assertLinked(2, '商品ID')
+  flushSync(() => fields()[2].blur())
+  check(!$('.nm-segments.has-focus') && !$('.nm-focus-badge'), 'blur clears spotlight')
+  if (matchMedia('(pointer: fine) and (prefers-reduced-motion: no-preference)').matches) {
+    const editor = $('.nm-editor')
+    editor.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerType: 'mouse', clientX: 155, clientY: 252 }))
+    const shine = getComputedStyle(editor, '::before')
+    check(editor.style.getPropertyValue('--hop') === '1' && shine.backgroundImage.includes('radial-gradient') &&
+      shine.maskImage === 'none', 'glass follows mouse across the entire panel')
+    editor.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
+    check(!editor.style.getPropertyValue('--hop'), 'glass resets on exit')
+  }
   click(button('规则管理'))
   check($('.nm-manager[open]').textContent.includes('内置保护') && !button('删除', '.nm-manager button'), 'built-in protected')
   click(button('以此为蓝本复制新建'))
@@ -249,9 +304,11 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   click($('.nm-presets button'))
   check(fields()[0].value === '茶' && fields()[2].value === '123', 'catalog fills both fields')
   click($('.nm-advanced summary'))
+  assertLinked(3, '日期')
   fill(3, '20260229')
   check($('.nm-stage').disabled, 'impossible date')
   fill(3, '20280229')
+  assertLinked(4, '序号')
   fill(4, '12')
   check($('.nm-fullname').textContent.includes('20280229-12+123.mp4'), 'advanced preview')
   namingFits()
@@ -292,7 +349,7 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   check(all('.nm-dynamic input').length === 1 && $('.nm-dynamic label').textContent === '活动主题' &&
     !$('.nm-catalog') && !$('#nm-products'), 'custom rule has one field and no old slots')
   check(namingRules[0].blocks[2].group_by && !JSON.stringify(namingRules[0]).includes('感冒立减'), 'only rule metadata saved')
-  flushSync(() => fields()[0].focus())
+  assertLinked(0, '活动主题')
   fill(0, '感冒立减')
   check($('.nm-segments .is-focused')?.textContent === '感冒立减', 'field preview focus')
   click($('.nm-advanced summary'))
@@ -317,6 +374,9 @@ async function exerciseAccountTools({ createElement, createRoot, flushSync, App,
   key('Escape')
   click(button('清空本次任务'))
   click($('[aria-label="暗夜玻璃"]'))
+  await glassTheme(true)
+  assertLinked(0, '活动主题')
+  flushSync(() => fields()[0].blur())
   check(naming().classList.contains('theme-dark') && localStorage.getItem('space-station:theme') === 'dark', 'naming dark theme')
   const original = new File(['original'], '片段-20260222-01+009.mp4')
   const handle = { name: original.name, kind: 'file', getFile: async () => original, isSameEntry: async other => other === handle }

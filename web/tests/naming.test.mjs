@@ -18,6 +18,20 @@ const { exportApproved, PartialExportError, reconnectFailures } = await load('na
 const { prepareRename, prepareUndo } = await load('namingRename')
 const { listMedia, folderItems, selectedMedia, droppedMedia } = await load('namingFolders')
 const { BUILTIN_RULE, buildFilenameSegments, naturalSortSources, sanitizeFieldInput } = await load('namingRules')
+const { blockTone } = await load('naming/tokenTone')
+
+test('preview tones preserve semantic slots and distinguish custom fields by rule order', () => {
+  const { blocks } = BUILTIN_RULE
+  assert.deepEqual(blocks.map(b => blockTone(b, blocks)), ['biz', 'item', 'biz', 'user', 'date', 'seq', 'user'])
+  assert.equal(blockTone({ kind: 'original', id: 'raw', joiner: '' }, blocks), 'user')
+  const fields = ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, kind: 'field', joiner: '_', label: '字段', charset: 'alnum' }))
+  const custom = [blocks[0], ...fields, blocks[4]]
+  const colors = fields.map(b => blockTone({ ...b }, custom))
+  assert.equal(new Set(colors.slice(0, 5)).size, 5)
+  assert.equal(colors[0], colors[5])
+  const mixed = [fields[0], blocks[1], fields[1], blocks[6], fields[2]]
+  assert.equal(new Set(mixed.map(b => blockTone(b, mixed))).size, 5)
+})
 const day = '20261215'
 const product = '洁柔抽纸'
 const productId = '100221822321'

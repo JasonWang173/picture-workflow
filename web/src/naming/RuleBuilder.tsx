@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { blockTone } from './tokenTone'
 import { ArrowLeft, ArrowRight, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { beijingDay, blankGroup } from '../naming'
 import {
@@ -136,7 +137,7 @@ export default function RuleBuilder({ initial, username, editing, busy, error, o
         {i > 0 && <button type="button" className="nm-join" aria-label={'切换第 ' + (i + 1) + ' 块前的分隔符'}
           title="点击切换分隔符" onClick={() => replace({ ...b, joiner: joiners[(joiners.indexOf(b.joiner) + 1) % joiners.length] })}>
           {b.joiner || '无'}</button>}
-        <button type="button" className="nm-block" data-kind={b.kind} aria-pressed={i === selected}
+        <button type="button" className="nm-block" data-kind={b.kind} data-tone={blockTone(b, blocks)} aria-pressed={i === selected}
           onClick={() => { setSelected(i); setHint('') }}>
           <small>{labels[b.kind]}</small><strong>{blockCaption(b)}</strong>
         </button>

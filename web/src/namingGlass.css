@@ -1,0 +1,247 @@
+/* Naming Studio owns this palette. The shared glass layer supplies the layout primitives. */
+.naming-studio-page.theme-dark {
+  --ss-base: #090b0e;
+  --ss-ink: #fafafa;
+  --ss-sub: #b6bcc8;
+  --ss-label: #edf2fc;
+  --ss-accent: #e2ecfa;
+  --ss-soft: rgba(255,255,255,.08);
+  --ss-elevated: rgba(255,255,255,.16);
+  --ss-edge: rgba(255,255,255,.32);
+  --nm-glass: linear-gradient(155deg, rgba(255,255,255,.13), rgba(255,255,255,.045) 48%, rgba(255,255,255,.085));
+  --nm-depth: inset 0 1px 0 rgba(255,255,255,.24), 0 22px 60px rgba(0,0,0,.45);
+  --nm-ribbon: rgba(226,236,250,.28);
+  --nm-shine: rgba(235,243,255,.12);
+  --nm-fill: rgba(255,255,255,.06);
+  --nm-hover: rgba(255,255,255,.11);
+  --nm-line: rgba(255,255,255,.22);
+  --nm-surface: rgba(11,13,17,.78);
+  --nm-action: #e2ecfa;
+  --nm-text: #090b0e;
+  --nm-primary: linear-gradient(145deg, rgba(255,255,255,.36), rgba(255,255,255,.22));
+  --nm-primary-edge: rgba(255,255,255,.72);
+  --nm-primary-glow: rgba(224,238,255,.18);
+  --nm-date: #fb923c;
+  --nm-biz: #a5b4fc;
+  --nm-item: #34d399;
+  --nm-user: #d8b4fe;
+  --nm-seq: #fcd34d;
+  --nm-chip-base: rgba(6,8,12,.52);
+}
+
+.naming-studio-page.theme-light {
+  --ss-base: #f5f1ea;
+  --ss-ink: #2b211b;
+  --ss-sub: #6e5f53;
+  --ss-label: #ae4016;
+  --ss-accent: #e25822;
+  --ss-edge: rgba(151,84,35,.18);
+  --nm-glass: linear-gradient(155deg, rgba(255,255,255,.84), rgba(255,255,255,.64) 55%, rgba(255,255,255,.78));
+  --nm-depth: inset 0 1px 0 rgba(255,255,255,.88), 0 22px 55px rgba(98,58,24,.10);
+  --nm-ribbon: rgba(246,186,131,.52);
+  --nm-shine: rgba(255,164,91,.13);
+  --nm-fill: rgba(255,255,255,.58);
+  --nm-hover: rgba(255,255,255,.88);
+  --nm-line: rgba(151,84,35,.2);
+  --nm-surface: rgba(253,245,233,.64);
+  --nm-action: #c64814;
+  --nm-text: white;
+  --nm-primary: linear-gradient(135deg, #e25822 0%, #ff7f45 100%);
+  --nm-primary-edge: #e2582244;
+  --nm-primary-glow: rgba(218,79,24,.36);
+  --nm-date: #c84b12;
+  --nm-biz: #4338ca;
+  --nm-item: #0f7a53;
+  --nm-user: #7e22ce;
+  --nm-seq: #b45309;
+  --nm-chip-base: #fff;
+}
+
+.naming-studio-page {
+  background-color: var(--ss-base);
+  color: var(--ss-ink);
+  transition: background-color .32s, color .24s;
+  & .ss-atmosphere { overflow: clip; }
+  & .ss-atmosphere i {
+    position: fixed;
+    width: 82vw;
+    height: 34vh;
+    aspect-ratio: auto;
+    background: radial-gradient(ellipse, var(--nm-ribbon), transparent 68%);
+    opacity: .78;
+    filter: blur(48px);
+    animation: nm-ribbon-drift 22s ease-in-out infinite alternate;
+  }
+  & .ss-atmosphere i:first-child { inset: -3% auto auto -18%; rotate: -16deg; }
+  & .ss-atmosphere i:nth-child(2) { inset: 15% -29% auto auto; rotate: 56deg; animation-delay: -13s; }
+  & .ss-atmosphere i:nth-child(3) { inset: auto auto -9% 6%; rotate: -29deg; animation-delay: -7s; }
+  & .ss-atmosphere i:last-child { inset: auto -21% -14% auto; rotate: -18deg; animation-delay: -18s; }
+  &.theme-light .ss-atmosphere i:nth-child(even) { --nm-ribbon: rgba(255,164,127,.44); }
+
+  & .nm-header .ss-glass-capsule, & :is(.nm-editor,.nm-queue,.nm-footer).ss-glass-capsule, & dialog {
+    isolation: isolate;
+    background: var(--nm-glass);
+    border: 1px solid var(--ss-edge);
+    box-shadow: var(--nm-depth);
+    -webkit-backdrop-filter: blur(26px) saturate(1.42) brightness(1.06);
+    backdrop-filter: blur(26px) saturate(1.42) brightness(1.06);
+    transition: box-shadow .3s, border-color .3s, transform .2s;
+  }
+  & :is(.nm-header,.nm-body) .ss-glass-capsule::before, & .nm-footer.ss-glass-capsule::before { content: none; }
+  & .nm-header button.nm-back:enabled:hover { background: var(--nm-glass); border-color: var(--ss-label); }
+  & .nm-tools button { width: auto; padding-inline: 12px; }
+  & .nm-theme-text { font-weight: 600; }
+  & .nm-tools > span { color: var(--ss-base); background: var(--ss-ink); }
+  & .nm-footer.ss-glass-capsule { scrollbar-width: thin; }
+  & :is(button.nm-stage,button.nm-export), & :is(button.nm-stage,button.nm-export):enabled:hover {
+    color: #fff;
+    border: 1px solid var(--nm-primary-edge);
+    background: var(--nm-primary);
+    box-shadow: inset 0 1px 1px #fff7, 0 7px 20px -5px var(--nm-primary-glow);
+    text-shadow: 0 1px 3px #54190066;
+  }
+  &.theme-dark :is(button.nm-stage,button.nm-export) { text-shadow: 0 1px 3px #000a; }
+  & :is(button.nm-stage,button.nm-export):enabled:hover {
+    box-shadow: inset 0 1px 1px #fff9, 0 9px 26px -4px var(--nm-primary-glow);
+  }
+  & :is(button.nm-stage,button.nm-export):disabled { opacity: .62; }
+
+  & :is(.nm-preview,.nm-group,.nm-drop,.nm-fields input,.nm-manager input:not([type=checkbox]),.nm-manager select,.nm-folder-search input) {
+    background: var(--nm-fill);
+    border: 1.5px solid var(--nm-line);
+    transition: background-color .2s, border-color .18s, box-shadow .22s;
+  }
+  & :is(.nm-preview,.nm-group,.nm-drop,.nm-fields input,.nm-manager input,.nm-manager select,.nm-folder-search input):hover {
+    background: var(--nm-hover);
+  }
+  & .nm-drop { border-style: dashed; border-color: color-mix(in srgb, var(--ss-label) 42%, transparent); }
+  & .nm-drop:is(:hover,.is-dragging) { border-color: var(--ss-accent); }
+  & .nm-drop.is-dragging { background: var(--ss-elevated); }
+  & .nm-drop > div, & .nm-presets { flex-wrap: wrap; }
+  & .nm-drop > div:not(.nm-source) { justify-content: center; }
+  & .nm-presets { max-height: 122px; padding: 3px; }
+  & .nm-presets span { max-width: 100%; border: 1px solid var(--nm-line); }
+  & .nm-presets button:last-child { flex: none; }
+  & .nm-group.nm-editing { border-color: var(--ss-accent); }
+  & .nm-group.nm-invalid { border-color: var(--nm-red); }
+
+  /* The inspector, rendered name and form share one palette. */
+  & [data-tone="date"] { --tone: var(--nm-date); }
+  & [data-tone="biz"] { --tone: var(--nm-biz); }
+  & [data-tone="item"] { --tone: var(--nm-item); }
+  & [data-tone="user"] { --tone: var(--nm-user); }
+  & [data-tone="seq"] { --tone: var(--nm-seq); }
+  & [data-tone] {
+    --chip-bg: color-mix(in srgb, var(--tone) 11%, var(--nm-chip-base));
+    --chip-border: color-mix(in srgb, var(--tone) 34%, transparent);
+  }
+  & :is(.nm-fields label:has([aria-invalid=true]),.nm-focus-badge[data-invalid=true],.nm-segments .is-invalid) {
+    --tone: var(--nm-red);
+  }
+  & .nm-preview { margin-block: 15px 18px; }
+  & .nm-preview .nm-section { display: grid; grid-template-columns: auto minmax(0,1fr) auto; }
+  & .nm-preview strong { font-size: 14px; }
+  & .nm-focus-hint { display: flex; align-items: center; min-height: 26px; }
+  & .nm-focus-badge, & .nm-field-label { display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
+  & .nm-focus-badge {
+    max-width: 100%; font-size: 12px; font-weight: 600; border-radius: 13px;
+    color: var(--tone); background: var(--chip-bg); padding: 3px 10px; transition: color .2s, background-color .2s;
+  }
+  & .nm-tone-dot {
+    flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--tone);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 12%, transparent);
+  }
+  & .nm-field-label { padding-left: 3px; gap: 9px; transition: color .2s; }
+  & .nm-fields label:focus-within .nm-field-label { color: var(--tone); }
+  & .nm-fields label input[aria-invalid=true] { border-color: var(--nm-red); }
+  & .nm-fields label input:focus {
+    outline: none;
+    border-color: var(--tone);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone) 24%, transparent);
+    background-color: var(--nm-hover);
+  }
+  & .nm-segments { gap: 9px 3px; margin: 10px -9px 13px; padding-inline: 11px; }
+  & .nm-segments > span {
+    min-width: 0;
+    max-width: 100%;
+    transition: opacity .22s, transform .22s, box-shadow .22s, background-color .22s, border-color .22s;
+  }
+  & .nm-segments [data-tone], & .nm-chain button.nm-block {
+    color: var(--tone); background: var(--chip-bg); border: 1px solid var(--chip-border);
+    box-shadow: inset 0 1px 1px #ffffff26;
+  }
+  & .nm-segments [data-kind=sep] { color: var(--ss-sub); font-weight: 500; }
+  & .nm-segments [data-kind=ext] { padding-inline: 5px; font-size: 12px; background: var(--ss-soft); }
+  & .nm-segments.has-focus > span:not(.is-focused) { opacity: .56; }
+  & .nm-segments > span.is-focused {
+    border-color: currentColor;
+    transform: scale(1.05) translateY(-2px);
+    background: color-mix(in srgb, var(--tone) 16%, var(--nm-chip-base));
+    box-shadow: 0 10px 24px -6px color-mix(in srgb, currentColor 55%, transparent);
+  }
+  & .nm-fullname { border-top: 1px solid var(--nm-line); padding-top: 9px; }
+
+  /* A tinted backing keeps text readable even over a second glass surface. */
+  & dialog { background: var(--nm-glass), var(--nm-surface); }
+  & dialog::backdrop { background: #090b0e80; backdrop-filter: blur(8px); }
+  &.theme-light dialog::backdrop { background: #46231333; }
+  & dialog option { background: var(--ss-base); color: var(--ss-ink); }
+  & .nm-choices button[aria-pressed=true]:enabled:hover { background: var(--nm-action); color: var(--nm-text); }
+  & .nm-rule-item, & .nm-inspector, & .nm-form-preview, & .nm-report { background: var(--nm-fill); }
+  & :is(.nm-review-name,.nm-form-preview span,.nm-folder-path,.nm-confirm li) { min-width: 0; overflow-wrap: anywhere; }
+  & .nm-folder-list li:has(:checked) { background: var(--ss-soft); }
+
+  @media (pointer: fine) and (prefers-reduced-motion: no-preference) {
+    & :is(.nm-header,.nm-body) .ss-glass-capsule::before, & .nm-footer.ss-glass-capsule::before {
+      content: '';
+      position: absolute; inset: 0; z-index: -1; pointer-events: none;
+      mask: none; padding: 0; border-radius: inherit;
+      background: radial-gradient(320px circle at var(--mx, 50%) var(--my, 50%), var(--nm-shine), transparent);
+      opacity: var(--hop, 0); transition: opacity .28s;
+    }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    & .nm-segments .is-focused { animation: nm-token-pop .42s cubic-bezier(.22, 1.35, .36, 1); }
+    & .nm-segments .is-focused .nm-segment-text { animation: nm-token-type .24s cubic-bezier(.22, 1.35, .36, 1); }
+    /* A paste can replace a short token mid-spring. Switch to a vertical spring immediately. */
+    & .nm-segments .is-focused[data-wide] {
+      transform: translateY(-2px);
+      transition-property: opacity, box-shadow, background-color, border-color;
+      animation-name: nm-token-lift;
+    }
+    & .nm-segments .is-focused[data-wide] .nm-segment-text { animation-name: nm-token-lift; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+    & .nm-segments > span.is-focused, & .nm-drop:hover svg { transform: none; }
+  }
+  @media (max-width: 660px) {
+    & .nm-tools button { width: 35px; padding: 0; }
+    & .nm-theme-text { display: none; }
+    & .nm-preview .nm-section { grid-template-columns: minmax(0,1fr) auto; gap: 0 4px; }
+    & .nm-focus-hint { grid-area: 2 / 1 / 3 / -1; }
+    & .nm-focus-hint:empty { display: none; }
+    & .nm-fields input:not([type=checkbox],[type=radio]) { font-size: 16px; }
+    & .nm-segments { margin-block: 8px 10px; }
+  }
+}
+
+@keyframes nm-ribbon-drift {
+  from { transform: translate3d(-10%, -14%, 0) rotate(-14deg); }
+  to { transform: translate3d(18%, 12%, 0) rotate(12deg); }
+}
+@keyframes nm-token-pop {
+  0% { transform: scale(1); }
+  38% { transform: scale(1.15) translateY(-4px); }
+  70% { transform: scale(.97) translateY(1px); }
+  100% { transform: scale(1.05) translateY(-2px); }
+}
+@keyframes nm-token-type {
+  0% { transform: scale(.97); }
+  45% { transform: scale(1.075) translateY(-1px); }
+  100% { transform: scale(1); }
+}
+@keyframes nm-token-lift {
+  38% { transform: translateY(-3px); }
+  70% { transform: translateY(1px); }
+}

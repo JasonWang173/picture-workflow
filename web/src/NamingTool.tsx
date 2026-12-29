@@ -1,10 +1,12 @@
 import type { Account } from './authEvents'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { ArrowLeft, ArrowDown, ArrowUp, ArrowUpDown, Files, FolderOpen, ListChecks, Moon, Settings2, ShieldCheck, Sun, Tag, X } from 'lucide-react'
 import { useGlassTheme } from './styles/useGlassTheme'
 import './styles/liquidGlass.css'
 import './naming.css'
+import './namingGlass.css'
 import FilenameAnatomy from './naming/FilenameAnatomy'
+import { blockTone } from './naming/tokenTone'
 import RuleManagerModal from './naming/RuleManagerModal'
 import ProductCatalogStrip from './naming/ProductCatalogStrip'
 import { BUILTIN_RULE, fetchNamingRules, formatRuleDate, naturalSortSources, ruleBlocks, ruleFieldValue,
@@ -22,6 +24,21 @@ import {
   canPickFolder, droppedMedia, folderItems, listLegacyFiles, listMedia, pickFolder as pickSourceFolder,
   selectedMedia, type FolderListing,
 } from './namingFolders'
+
+const pointerLight = window.matchMedia('(pointer: fine) and (prefers-reduced-motion: no-preference)')
+const glassPointerHandlers = {
+  onPointerMove(event: PointerEvent<HTMLElement>) {
+    if (!pointerLight.matches || event.pointerType === 'touch') return
+    const el = event.currentTarget
+    const rect = el.getBoundingClientRect()
+    el.style.setProperty('--mx', Math.round(event.clientX - rect.left) + 'px')
+    el.style.setProperty('--my', Math.round(event.clientY - rect.top + el.scrollTop) + 'px')
+    el.style.setProperty('--hop', '1')
+  },
+  onPointerLeave(event: PointerEvent<HTMLElement>) {
+    event.currentTarget.style.removeProperty('--hop')
+  },
+}
 
 function sizeLabel(bytes: number) {
   if (bytes < 1024) return bytes + ' B'
@@ -495,6 +512,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   </div>
   const step = checked || undo || plan ? 3 : count && !hasInput ? 2 : 1
   const theme = dark ? '晨光玻璃' : '暗夜玻璃'
+  const themeText = dark ? '晨光玻璃' : '透光黑晶'
   const lockRule = !!busy || loadingRules || !!plan
   return <section ref={workspace} className={'naming-studio-page theme-' + (dark ? 'dark' : 'light')}
     aria-labelledby="nm-title"
@@ -504,11 +522,11 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     <div className="ss-atmosphere" aria-hidden="true"><i/><i/><i/><i/></div>
     <header className="nm-header">
       <div className="nm-nav">
-        <button className="nm-back ss-glass-capsule" autoFocus onClick={onClose} disabled={!!busy} aria-label="关闭命名器">
+        <button className="nm-back ss-glass-capsule" {...glassPointerHandlers} autoFocus onClick={onClose} disabled={!!busy} aria-label="关闭命名器">
           <ArrowLeft size={17}/>海报合成</button>
-        <span className="nm-local ss-glass-capsule"><ShieldCheck size={16}/>仅在本机处理</span>
+        <span className="nm-local ss-glass-capsule" {...glassPointerHandlers}><ShieldCheck size={16}/>仅在本机处理</span>
       </div>
-      <nav className="nm-rules ss-glass-capsule" aria-label="命名规则">
+      <nav className="nm-rules ss-glass-capsule" {...glassPointerHandlers} aria-label="命名规则">
         {rules.length > 1 || unavailable
           ? <select aria-label="切换命名规则" disabled={lockRule} value={unavailable ? '' : rule.id}
             onChange={e => switchRule(rules.find(r => r.id === e.target.value)!)}>
@@ -517,8 +535,10 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
           </select> : <strong>{rule.name}</strong>}
         <button disabled={lockRule} onClick={() => setManagerOpen(true)}><Settings2 size={15}/>规则管理</button>
       </nav>
-      <div className="nm-tools ss-glass-capsule">
-        <button aria-label={theme} title={'切换至' + theme} onClick={toggleTheme}>{dark ? <Sun size={18}/> : <Moon size={18}/>}</button>
+      <div className="nm-tools ss-glass-capsule" {...glassPointerHandlers}>
+        <button aria-label={theme} title={'切换至' + themeText} onClick={toggleTheme}>
+          {dark ? <Sun size={18}/> : <Moon size={18}/>}<b className="nm-theme-text">{themeText}</b>
+        </button>
         <span title={account.username} aria-label={account.username}>{account.username[0].toUpperCase()}</span>
       </div>
     </header>
@@ -533,17 +553,20 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
       {rulesError && <p className="nm-warning" role="alert">{rulesError}</p>}
       {unavailable && <p className="nm-warning" role="status">{loadingRules ? '正在恢复命名规则…' : '原规则已更改或无法使用，请在顶部重新选择规则后核对清单。'}</p>}
       <div className="nm-body">
-        <fieldset className="nm-editor ss-glass-capsule" disabled={!!busy}>
+        <fieldset className="nm-editor ss-glass-capsule" {...glassPointerHandlers} disabled={!!busy}>
           <div className="nm-section">
             <h2>{editing === null ? (pair ? '添加商品' : '添加文件组') : '编辑第 ' + (editing + 1) + ' 组'}</h2>
             {date && <small>北京时间 · {today}</small>}
           </div>
+          <FilenameAnatomy rule={rule} group={current} sequence={sequence} focusedField={focusedField} errors={errors}/>
           {inputs.length ? <div className="nm-fields nm-dynamic">
             {inputs.map((block, i) => {
               const creator = block.kind === 'creator'
               const label = creator ? '创作者' : block.label
               const product = pair && block.id === 'product'
-              return <label key={block.id}>{label}
+              const kind = rule.builtin && block.kind === 'field' ? block.id : block.kind
+              return <label key={block.id} data-kind={kind} data-tone={blockTone(block, blocks)}>
+                <span className="nm-field-label"><i className="nm-tone-dot" aria-hidden="true"/>{label}</span>
                 <input ref={i === 0 ? productInput : undefined} list={product ? 'nm-products' : undefined}
                   inputMode={!creator && block.charset === 'digits' ? 'numeric' : undefined}
                   value={rawValue(block.id)} placeholder={creator ? '例如 ' + account.username : '输入' + label}
@@ -576,14 +599,17 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
             <summary>高级微调 <small>{[date && (draft.date || '默认当天'),
               seq && (draft.startSeq === undefined ? '自动续编' : '从 ' + draft.startSeq + ' 开始')].filter(Boolean).join(' · ')}</small></summary>
             <div className="nm-fields">
-              {date && <label>自定义日期（YYYYMMDD）<input inputMode="numeric" value={draft.date} placeholder={defaultDay} {...fieldState(date.id)}
+              {date && <label data-kind={date.kind} data-tone={blockTone(date, blocks)}>
+                <span className="nm-field-label"><i className="nm-tone-dot" aria-hidden="true"/>自定义日期（YYYYMMDD）</span>
+                <input inputMode="numeric" value={draft.date} placeholder={defaultDay} {...fieldState(date.id)}
                 onChange={e => setField(date.id, e.target.value)} /></label>}
-              {seq && <label>起始序号<input inputMode="numeric" value={rawValue(seq.id)} placeholder="自动续编" {...fieldState(seq.id)}
+              {seq && <label data-kind={seq.kind} data-tone={blockTone(seq, blocks)}>
+                <span className="nm-field-label"><i className="nm-tone-dot" aria-hidden="true"/>起始序号</span>
+                <input inputMode="numeric" value={rawValue(seq.id)} placeholder="自动续编" {...fieldState(seq.id)}
                 onChange={e => setField(seq.id, e.target.value)} /></label>}
               <button onClick={() => update({ ...(date && { date: editing === null ? '' : today }), ...(seq && { startSeq: undefined }) })}>恢复默认</button>
             </div>
           </details>}
-          <FilenameAnatomy rule={rule} group={current} sequence={sequence} focusedField={focusedField} errors={errors}/>
           <div className={'nm-drop' + (drag ? ' is-dragging' : '')}>
             <strong><Files size={21}/>拖入视频或图片</strong>
             <div>
@@ -617,7 +643,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
               {editing === null ? '确认命名并加入清单' : '保存修改'}</button>
           </div>
         </fieldset>
-        <section className="nm-queue ss-glass-capsule" aria-label="待导出清单">
+        <section className="nm-queue ss-glass-capsule" {...glassPointerHandlers} aria-label="待导出清单">
           <div className="nm-section">
             <h2>待导出清单 <span>{groups.length} 组</span></h2>
             <button className="nm-plain" disabled={!!busy} onClick={() => {
@@ -669,7 +695,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
         </section>
       </div>
     </div>
-    <footer className="nm-footer ss-glass-capsule">
+    <footer className="nm-footer ss-glass-capsule" {...glassPointerHandlers}>
         <div aria-live="polite">
           {!memoryOK && <p role="alert">浏览器无法保存本次清单，刷新网页将丢失文件关联。</p>}
           {error && <p role="alert">{error}</p>}
