@@ -1162,7 +1162,7 @@ class StudioJobs:
 
         # -------------------- Poster presets --------------------
         def preset_fields(payload: dict[str, Any]) -> dict[str, Any]:
-            keys = ("name", "description", "width", "height", "background", "watermarks", "texts")
+            keys = ("name", "description", "width", "height", "background", "watermarks", "texts", "batch_slot")
             return {key: payload[key] for key in keys if key in payload}
 
         @router.get("/poster-presets")

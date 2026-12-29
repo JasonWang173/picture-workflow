@@ -1,0 +1,147 @@
+/* Only the lazy poster editor owns these rules. */
+.poster-designer .poster-tools button { white-space: nowrap; }
+.poster-designer[data-batch-drop].is-dropping .poster-stage::after { content: '松开即可加入待套版队列'; }
+.poster-batch-overlay {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: none;
+  user-select: none;
+  border: 2px dashed #2969ed;
+  background: #477fff20;
+  border-radius: 4px;
+}
+.poster-batch-overlay span {
+  position: absolute;
+  inset: 3px auto auto 3px;
+  max-width: calc(100% - 6px);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: #215ad6;
+  color: white;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.poster-designer .poster-batch-name {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 7px;
+  font-size: 12px;
+  color: var(--ink);
+  font-weight: 500;
+}
+.poster-card .poster-thumb:has(.poster-batch-name) { grid-template-columns: minmax(0,1fr); }
+.poster-drawer:has(.poster-batch) { padding-block: 0; }
+.poster-batch, .poster-batch-sync { color: var(--ink); font-size: 12px; }
+.poster-batch section, .poster-batch footer, .poster-batch .batch-library, .poster-batch-sync {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+.poster-batch section { padding: 12px 0; }
+.poster-batch section + section, .poster-batch footer { border-top: 1px solid var(--line); }
+.poster-batch small { color: var(--muted); line-height: 1.5; font-size: 11px; }
+.poster-batch :is(input[type=number], select, textarea) {
+  width: 100%;
+  min-width: 0;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  padding: 7px 6px;
+  font: inherit;
+  border-radius: 6px;
+  text-overflow: ellipsis;
+}
+.poster-batch textarea { line-height: 1.7; resize: vertical; min-height: 90px; }
+.poster-batch input { accent-color: var(--accent); margin: 0; }
+.poster-batch .batch-option, .poster-batch .batch-queue-head, .poster-batch .batch-pickers,
+.poster-batch button:not(.poster-add), .poster-batch-sync button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  justify-content: center;
+}
+.poster-batch .batch-option { cursor: pointer; justify-content: start; }
+.batch-slot-controls { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; }
+.batch-slot-controls label {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 51px minmax(30px,1fr) 59px 12px;
+  gap: 4px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.batch-slot-controls input[type=range] { width: 100%; min-width: 0; cursor: pointer; }
+.batch-slot-controls input[type=number] { padding: 4px; text-align: right; font-variant-numeric: tabular-nums; }
+.batch-slot-controls input::-webkit-inner-spin-button { appearance: none; }
+.poster-batch .batch-slot-controls button, .poster-batch .batch-pickers button, .poster-batch-sync button {
+  padding: 7px 4px;
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--soft);
+  border-radius: 6px;
+}
+.poster-batch .batch-pickers button { flex: 1 0 auto; }
+.poster-batch .batch-drop {
+  border: 1px dashed #7e9feb;
+  border-radius: 9px;
+  background: var(--soft);
+  color: var(--accent);
+  padding: 12px 5px;
+  font-size: 13px;
+  font-weight: 600;
+  flex-wrap: wrap;
+}
+.poster-batch .batch-drop small { width: 100%; font-weight: 400; }
+.poster-batch :is(.batch-drop, .batch-pickers button, .batch-slot-controls button):hover,
+.poster-batch-sync button:hover { background: #dce9ff; }
+.poster-batch .batch-queue-head { justify-content: space-between; }
+.poster-batch .batch-queue-head button { padding: 3px; color: var(--accent); }
+.poster-batch .batch-queue, .batch-library .poster-gallery {
+  max-height: 216px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  margin: 0;
+  padding: 2px;
+}
+.batch-queue li {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 17px 32px minmax(0,1fr) 22px;
+  gap: 6px;
+  padding-block: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.batch-queue li img { width: 32px; height: 32px; object-fit: contain; border-radius: 4px; }
+.batch-queue li span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.batch-queue li button { color: var(--muted); height: 24px; }
+.batch-queue li button:hover { color: #c73745; }
+.poster-batch footer {
+  position: sticky;
+  bottom: 0;
+  background: white;
+  z-index: 1;
+  padding: 11px 0;
+}
+.poster-batch footer .poster-add { padding-inline: 4px; font-size: 13px; }
+.poster-batch-sync { padding: 12px; border-bottom: 1px solid var(--line); }
+@media (min-width: 821px) and (max-width: 1100px) {
+  .poster-designer .poster-tools button { font-size: 11px; }
+}
+@media (max-width: 820px) {
+  .poster-designer .poster-tools button { min-width: 0; padding-inline: 0; }
+  .poster-designer .poster-tools button:nth-child(3) { flex-grow: 1.5; }
+  .poster-batch footer { flex-direction: row; align-items: center; justify-content: space-between; }
+  .poster-batch footer .poster-add { width: auto; padding: 9px 10px; }
+  .poster-batch-sync { gap: 5px; padding: 8px 12px; }
+}
+@media (max-width: 360px) {
+  .poster-batch footer .poster-add { font-size: 11px; padding-inline: 5px; }
+}

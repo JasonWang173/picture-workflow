@@ -57,7 +57,7 @@ export function usePosterPresets(open: boolean, logos: StudioLogoRecord[], files
       ...wm, source_type: 'logo' as const, logo_id: ids.get(wm.asset_key)!, asset_key: '',
     })
     const { width, height, background, texts } = page
-    const payload = { name, description, width, height, background, texts, watermarks }
+    const payload = { name, description, width, height, background, texts, watermarks, batch_slot: page.batchSlot ?? null }
     const preset = overwrite && page.presetId
       ? await updatePosterPreset(page.presetId, { ...payload, expected_updated_at: page.presetUpdatedAt })
       : await createPosterPreset(payload)

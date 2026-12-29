@@ -7,6 +7,7 @@ import { apiFetch } from './authEvents'
 import { usedAssetKeys } from './studioPreflight'
 import { fetchStudioOutput, fileError, overTarget, outputFileFormat, withStudioWriteLock, writeStudioFile } from './studioFiles'
 import { fingerprint } from './namingFiles'
+import type { PosterBatchSlot } from './posterBatch'
 import type { StudioFontInfo } from './studioCanvas'
 import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe, type TextLayer, type WatermarkLayer } from './studioRecipe'
 
@@ -359,6 +360,7 @@ export async function deleteStudioLogo(logoId: string, options?: { force?: boole
 }
 
 export interface PosterPresetRecord {
+  batch_slot?: PosterBatchSlot | null
   id: string
   name: string
   description: string
@@ -373,7 +375,7 @@ export interface PosterPresetRecord {
 }
 
 type PresetFields = Pick<PosterPresetRecord, 'name' | 'width' | 'height'>
-  & Partial<Pick<PosterPresetRecord, 'description' | 'background' | 'watermarks' | 'texts'>>
+  & Partial<Pick<PosterPresetRecord, 'description' | 'background' | 'watermarks' | 'texts' | 'batch_slot'>>
 
 const presetPath = '/api/studio/poster-presets'
 

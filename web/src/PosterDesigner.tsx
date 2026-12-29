@@ -1,6 +1,6 @@
 import {
   ArrowDown, ArrowLeft, ArrowUp, Bookmark, BookmarkPlus, Check, Copy, Files, ImagePlus, Layers3, LockKeyhole,
-  Plus, Redo2, RotateCcw, Stamp, Trash2, Type, Undo2, Upload, X,
+  Plus, Redo2, RotateCcw, Sparkles, Stamp, Trash2, Type, Undo2, Upload, X,
 } from 'lucide-react'
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode,
@@ -23,6 +23,11 @@ import type { TemplateStudioProps } from './TemplateStudio'
 import { StudioLayers } from './StudioLayers'
 import { StudioTextPanel } from './StudioTextPanel'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
+import { PosterBatchPanel, emptyBatchDraft, type BatchDraft, type QueuedSticker } from './PosterBatchPanel'
+import {
+  batchPeers, DEFAULT_BATCH_SLOT, generateBatchStickerPages, generateBatchTextPages, mergeGeneratedPages,
+  POSTER_BATCH_MAX_ITEMS, slotFromHitBox, syncBatchPlacementToGroup, type PosterBatchSlot,
+} from './posterBatch'
 import { PosterCanvas, PosterThumbnail, type CheckerTone } from './PosterCanvas'
 import { PosterExport } from './PosterExport'
 import { ImageLibrary, PhotoPanel, PresetDialog, PresetPanel, SwitchTabs, type BackgroundImage, type ReferencePhoto } from './PosterLibrary'
@@ -41,7 +46,7 @@ interface Props extends TemplateStudioProps {
 }
 
 const tools = [
-  ['页面', Files], ['预设', Bookmark], ['添加', ImagePlus], ['水印', Stamp], ['文字', Type], ['图层', Layers3],
+  ['页面', Files], ['预设', Bookmark], ['批量套版', Sparkles], ['添加', ImagePlus], ['水印', Stamp], ['文字', Type], ['图层', Layers3],
 ] as const
 type Tool = typeof tools[number][0]
 type LocalAsset = { key: string; url: string; name: string }
@@ -136,6 +141,14 @@ export default function PosterDesigner(props: Props) {
   const image = page.watermarks.find(layer => layer.id === selected)
   const layer = text ?? image
   const [tool, setTool] = useState<Tool>('页面')
+  const hitBoxes = useRef<CanvasHitBox[]>([])
+  const [batchStickers, setBatchStickers] = useState<QueuedSticker[]>([])
+  const [batch, setBatch] = useState<BatchDraft>(emptyBatchDraft)
+  const batchOpen = tool === '批量套版'
+  const queueDrops = batchOpen && batch.mode === 'stickers'
+  useEffect(() => {
+    setBatch(old => ({ ...emptyBatchDraft, mode: old.mode, text: old.text }))
+  }, [activeId, page.presetId])
   const [properties, setProperties] = useState(true)
   const [snapping, setSnapping] = useState(true)
   const [checkerTone, setCheckerTone] = useState<CheckerTone>(readCheckerTone)
@@ -205,6 +218,7 @@ export default function PosterDesigner(props: Props) {
     // A removed thumbnail can still be needed for export, undo or redo on any page.
     if (files.current.size <= assets.length) return
     const keep = new Set(assets.map(asset => asset.key))
+    for (const item of batchStickers) if (!item.logoId) keep.add(item.assetKey)
     if (reference?.image.assetKey) keep.add(reference.image.assetKey)
     for (const doc of [...history.past, history.present, ...history.future]) {
       for (const p of doc.pages) {
@@ -224,7 +238,7 @@ export default function PosterDesigner(props: Props) {
       for (const key of expired) next.delete('temp:' + key)
       return next
     })
-  }, [assets, history, images, reference])
+  }, [assets, history, images, reference, batchStickers])
   useEffect(() => {
     const owned = urls.current
     return () => { for (const url of owned) URL.revokeObjectURL(url) }
@@ -259,6 +273,7 @@ export default function PosterDesigner(props: Props) {
   }
   function travel(redo: boolean) {
     setError('')
+    setNotice('')
     setHistory(redo ? redoHistory : undoHistory)
   }
   useEffect(() => {
@@ -338,7 +353,7 @@ export default function PosterDesigner(props: Props) {
     catch (err) { setError(err instanceof Error ? err.message : '素材操作失败') }
     finally { setLoading(false) }
   }
-  type UploadTarget = 'local' | 'logo' | 'replace' | 'library' | 'reference'
+  type UploadTarget = 'local' | 'logo' | 'replace' | 'library' | 'reference' | 'batch'
   function supported(file: File) {
     return /\.(png|jpe?g|webp)$/i.test(file.name) && (!file.type || /^image\/(png|jpeg|webp)$/.test(file.type))
   }
@@ -363,6 +378,7 @@ export default function PosterDesigner(props: Props) {
     setDropping(false)
     if (blocked) return
     const files = Array.from(e.dataTransfer.files)
+    if (queueDrops) { enqueue(files); return }
     const images = files.filter(supported)
     if (!images.length) { setError('请拖入 PNG、JPG 或 WebP 图片'); return }
     setLibrary(false)
@@ -416,6 +432,15 @@ export default function PosterDesigner(props: Props) {
         for (const url of pending) urls.current.add(url)
         for (const [i, asset] of additions.entries()) files.current.set(asset.key, inputs[i])
         setImages(prev => new Map([...prev, ...loaded]))
+        if (target === 'batch') {
+          const queued = additions.map(({ key, name, url }) => {
+            const { naturalWidth, naturalHeight } = loaded.get('temp:' + key)!
+            return { assetKey: key, url, name, naturalWidth, naturalHeight }
+          })
+          setBatchStickers(prev => [...prev, ...queued])
+          if (skipped) setNotice('已加入 ' + queued.length + ' 张贴纸，跳过 ' + skipped + ' 个不支持的文件')
+          return
+        }
         if (target === 'logo') return
         if (target === 'library') {
           setNotice('已存入图片库 ' + inputs.length + ' 张')
@@ -480,11 +505,87 @@ export default function PosterDesigner(props: Props) {
     if (!window.confirm('确定删除海报预设「' + p.name + '」吗？已创建的页面会保留。')) return
     void withLoading(async () => { await removePreset(p.id); setNotice('已删除预设') })
   }
+  const draftSlot = page.batchSlot ?? DEFAULT_BATCH_SLOT
+  const replacing = batch.mode === 'stickers' && batch.watermarkId
+  const masterLike = !page.batchGroupId && (!!page.presetId || !!page.batchSlot || !!replacing ||
+    (!page.backgroundImage && (page.background === 'transparent' || (!page.texts.length && !page.watermarks.length))))
+  const replaceMaster = batch.replaceMaster ?? masterLike
+  const peers = selected && selected === page.batchTargetLayerId && !layer?.locked
+    ? batchPeers(pages, page) : []
+  function updateBatch(patch: Partial<BatchDraft>) {
+    setBatch(prev => ({ ...prev, ...patch }))
+  }
+  function updateSlot(slot: PosterBatchSlot) {
+    if (page.batchSlot && (Object.keys(slot) as (keyof PosterBatchSlot)[]).every(key => slot[key] === draftSlot[key])) return
+    patchPage({ batchSlot: slot }, slider.current === 'moving')
+    if (slider.current) slider.current = 'moving'
+  }
+  function targetSlot(id: string) {
+    const box = hitBoxes.current.find(b => b.id === id && b.kind === 'watermark' && !b.locked)
+    return box && slotFromHitBox(page.width, page.height, box, draftSlot.fit_mode)
+  }
+  function chooseTarget(id: string) {
+    if (id) {
+      const slot = targetSlot(id)
+      if (!slot) { setError('请等待图片加载，或重新选择可见的单张贴纸'); return }
+      updateSlot(slot)
+    }
+    updateBatch({ watermarkId: id })
+  }
+  function enqueue(inputs: File[]) {
+    const valid = inputs.filter(supported)
+    if (!valid.length) { setError('已跳过 ' + inputs.length + ' 个文件，请选择 PNG、JPG 或 WebP 图片'); return }
+    if (valid.length + batchStickers.length > POSTER_BATCH_MAX_ITEMS) {
+      setError('待套版贴纸最多 50 张，请减少选择数量')
+      return
+    }
+    addFiles(valid, 'batch', inputs.length - valid.length)
+  }
+  function enqueueLogo(logo: StudioLogoRecord, img: HTMLImageElement) {
+    if (batchStickers.some(s => s.logoId === logo.id)) { setNotice('这张图片已在队列中'); return }
+    if (batchStickers.length >= POSTER_BATCH_MAX_ITEMS) { setError('待套版贴纸最多 50 张'); return }
+    if (!img.naturalWidth) { setError('图片尚未就绪，请稍后重试'); return }
+    setError('')
+    setImages(prev => new Map(prev).set('logo:' + logo.id, img))
+    setBatchStickers(prev => [...prev, { logoId: logo.id, assetKey: 'logo:' + logo.id, name: logo.name,
+      naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight, url: logo.file_url }])
+  }
+  function generateBatch() {
+    try {
+      const stickers = batch.mode === 'stickers'
+      if (stickers && batchStickers.some(s => s.logoId && !logos.some(l => l.id === s.logoId))) {
+        throw new Error('队列中的图片库素材已删除，请移除后重新选择')
+      }
+      const slot = replacing ? targetSlot(replacing) : draftSlot
+      if (!slot) throw new Error('原贴纸已失效，请重新选择要替换的图层')
+      const generated = stickers
+        ? generateBatchStickerPages(page, batchStickers, slot, batch.watermarkId)
+        : generateBatchTextPages(page, batch.text, batch.textId, slot)
+      commit(mergeGeneratedPages(pages, activeId, generated, replaceMaster, limits?.max_files))
+      if (stickers) setBatchStickers([])
+      else updateBatch({ text: '' })
+      setTool('页面')
+      setSelected(null)
+      setProperties(false)
+      setNotice('已生成 ' + generated.length + ' 页模板，点击任意页即可微调，完成后点右上角「导出到模板图」')
+    } catch (err) { setError(err instanceof Error ? err.message : '批量套版失败') }
+  }
+  function syncPlacement() {
+    const box = selectedBox.current
+    if (!box || box.id !== page.batchTargetLayerId) { setError('请先选中可见的批量图层'); return }
+    try {
+      const next = syncBatchPlacementToGroup(pages, page, box, w =>
+        images.get(w.source_type === 'temp' ? 'temp:' + w.asset_key : 'logo:' + w.logo_id))
+      if (next === pages) return
+      commit({ pages: next, activeId })
+      setNotice('已同步到本批其余 ' + peers.length + ' 页，可撤销')
+    } catch (err) { setError(err instanceof Error ? err.message : '同步位置失败') }
+  }
   const close = () => select(null)
   const formats = 'image/png,image/jpeg,image/webp'
   const missing = image?.source_type === 'logo' && !logos.some(l => l.id === image.logo_id)
   const endSlide = () => { slider.current = null }
-  return <div className={'poster-designer' + (dropping ? ' is-dropping' : '')} ref={root} tabIndex={-1} hidden={!open}
+  return <div className={'poster-designer' + (dropping ? ' is-dropping' : '')} ref={root} tabIndex={-1} hidden={!open} data-batch-drop={queueDrops || undefined}
     onDragEnter={handleDrag} onDragOver={handleDrag} onDragLeave={handleDrag} onDrop={handleDrag}>
     {open && <>
       <header className="poster-top">
@@ -524,7 +625,11 @@ export default function PosterDesigner(props: Props) {
         <input hidden type="file" ref={replaceInput} accept={formats} aria-label="替换图层图片" onChange={e => upload(e, 'replace')} />
         <nav className="poster-tools" aria-label="海报工具">
           {tools.map(([name, Icon]) => <button key={name} type="button" aria-pressed={tool === name}
-            onClick={() => { setTool(name); setProperties(false) }}><Icon size={21} />{name}</button>)}
+            onClick={() => {
+              if (name === '批量套版' && !batchOpen) updateBatch({ showSlot: true })
+              setTool(name)
+              setProperties(false)
+            }}><Icon size={21} />{name}</button>)}
           <button type="button" className="poster-mobile-properties" aria-pressed={properties}
             onClick={() => setProperties(true)}>属性</button>
         </nav>
@@ -541,6 +646,7 @@ export default function PosterDesigner(props: Props) {
                   <PosterThumbnail page={item} resources={resources} checkerTone={checkerTone}
                     backdropImage={visibleBackdrop(item)} />
                   <span>{i + 1}</span>
+                  {item.batchGroupId && <strong className="poster-batch-name" title={item.name}>{item.name}</strong>}
                 </button>
                 <div className="poster-card-actions">
                   <button type="button" title="复制" disabled={!canPage} onClick={() => newPage(item)}><Copy size={15} /></button>
@@ -553,6 +659,14 @@ export default function PosterDesigner(props: Props) {
               </div>)}
             </div>
           </>}
+          {batchOpen && <PosterBatchPanel page={page} draft={batch} stickers={batchStickers} replaceMaster={replaceMaster}
+            presets={presets} logos={logos} update={updateBatch} updateSlot={updateSlot} chooseTarget={chooseTarget}
+            choosePreset={p => {
+              updateBatch({ watermarkId: undefined, textId: undefined, replaceMaster: undefined })
+              applyPreset(p, false)
+            }}
+            upload={enqueue} pick={enqueueLogo} generate={generateBatch}
+            remove={key => setBatchStickers(prev => key ? prev.filter(s => s.assetKey !== key) : [])} />}
           {tool === '预设' && <PresetPanel presets={presets} issue={issue} logos={logos} resources={resources} checkerTone={checkerTone}
             canPage={canPage} save={() => setSaving(true)} apply={applyPreset} remove={deletePreset} />}
           {tool === '添加' && <SwitchTabs labels={['上传图片', '图片库']} active={Number(library)} choose={n => setLibrary(!!n)} />}
@@ -624,6 +738,8 @@ export default function PosterDesigner(props: Props) {
             }} />}
         </aside>
         <PosterCanvas key={page.id} page={page} resources={resources} selected={selected} selectedBox={selectedBox} select={select}
+          hitBoxes={hitBoxes}
+          batchSlotOverlay={batchOpen && batch.showSlot && (queueDrops || !batch.textId) ? draftSlot : null}
           checkerTone={checkerTone} chooseChecker={chooseChecker}
           backdropImage={visibleBackdrop(page)}
           toggleBackdrop={photo && !page.backgroundImage ? togglePhoto : undefined}
@@ -634,6 +750,10 @@ export default function PosterDesigner(props: Props) {
             <button type="button" title="删除当前页" disabled={pages.length === 1} onClick={() => removePage(activeId)}><Trash2 size={17} /></button>
           </>} />
         <div className="poster-context">
+          {!!peers.length && layer && <div className="poster-batch-sync">
+            <strong>同批套版微调</strong>
+            <button type="button" onClick={syncPlacement}>把当前位置/大小同步到本批其余 {peers.length} 页</button>
+          </div>}
           {layer?.locked ? <div className="poster-locked"><LockKeyhole size={20} />此图层已锁定
             <button type="button" className="studio-btn" onClick={() => change(layer.id, { locked: false })}>解锁</button>
             <button type="button" className="studio-icon" title="关闭" onClick={close}><X size={16} /></button>

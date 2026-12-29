@@ -127,8 +127,9 @@ class StudioStoreTest(unittest.TestCase):
         self.assertEqual(mode.lower(), "wal")
 
         versions = store.schema_versions()
-        self.assertEqual([v["version"] for v in versions], [1, 2, 3])
-        self.assertEqual(versions[-1]["name"], "003_poster_presets")
+        self.assertEqual([v["version"] for v in versions], [1, 2, 3, 4])
+        self.assertEqual(versions[-2]["name"], "003_poster_presets")
+        self.assertEqual(versions[-1]["name"], "004_poster_preset_batch_slot")
 
         starter = store.list_recipes()
         self.assertGreaterEqual(len(starter), 3)
@@ -141,6 +142,30 @@ class StudioStoreTest(unittest.TestCase):
         reopened = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
         self.assertEqual(reopened.list_recipes(), [])
         self.assertEqual(reopened.schema_versions(), versions)
+
+    def test_batch_slot_upgrade_preserves_legacy_presets_and_is_idempotent(self):
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("""CREATE TABLE studio_poster_presets (
+                id TEXT PRIMARY KEY, name TEXT, description TEXT, width INTEGER, height INTEGER,
+                background TEXT, watermarks_json TEXT, texts_json TEXT, created_by TEXT,
+                created_at TEXT, updated_at TEXT)""")
+            conn.execute("""INSERT INTO studio_poster_presets VALUES (
+                'old', '旧版母版', '', 1080, 1920, 'transparent', '[]', '[]', '', '2026-01-01', '2026-01-01')""")
+        store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+        old = store.get_poster_preset("old")
+        self.assertIsNone(old["batch_slot"])
+        self.assertNotIn("batch_slot_json", old)
+        slot = {"x_pct": 0, "y_pct": 95, "w_pct": 100, "h_pct": 5, "fit_mode": "width"}
+        store.update_poster_preset("old", batch_slot=slot)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("DELETE FROM studio_schema_migrations WHERE version = 4")
+        reopened = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
+        self.assertEqual(reopened.get_poster_preset("old")["batch_slot"], slot)
+        self.assertEqual(reopened.get_poster_preset("old")["name"], "旧版母版")
+        self.assertEqual([v["version"] for v in reopened.schema_versions()], [1, 2, 3, 4])
+        for invalid in (float("nan"), float("inf"), -float("inf")):
+            with self.assertRaises(ValueError):
+                reopened.update_poster_preset("old", batch_slot={**slot, "x_pct": invalid})
 
     def test_poster_preset_concurrent_writers_and_logo_removal(self):
         store = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
@@ -1318,6 +1343,34 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         self.assertEqual(response.json()["category"], "poster_asset")
         return response.json()["id"]
+
+    def test_poster_preset_batch_slot_round_trip_and_validation(self):
+        url = "/api/studio/poster-presets"
+        base = {"name": "批量母版", "width": 1080, "height": 1920}
+        slot = {"x_pct": 11.125, "y_pct": 11, "w_pct": 77.874, "h_pct": 22}
+        created = self.client.post(url, json={**base, "batch_slot": slot})
+        self.assertEqual(created.status_code, 201, created.text)
+        record = created.json()
+        expected = {**slot, "x_pct": 11.13, "w_pct": 77.87, "fit_mode": "contain"}
+        self.assertEqual(record["batch_slot"], expected)
+        path = url + "/" + record["id"]
+        self.assertEqual(self.client.put(path, json={"name": "改名"}).json()["batch_slot"], expected)
+        self.assertEqual(self.client.put(path, json={
+            "expected_updated_at": record["updated_at"], "batch_slot": None,
+        }).status_code, 409)
+        changed = {**expected, "fit_mode": "width", "h_pct": 89}
+        self.assertEqual(self.client.put(path, json={"batch_slot": changed}).json()["batch_slot"], changed)
+        for invalid in (False, [], "", {}, {**slot, "bad": 1}, {**slot, "fit_mode": []},
+                        {**slot, "fit_mode": "cover"}, {**slot, "x_pct": -0.01}, {**slot, "y_pct": True},
+                        {**slot, "w_pct": 4.999}, {**slot, "h_pct": "22"}, {**slot, "x_pct": 23},
+                        {**slot, "y_pct": 78.01}, {**slot, "h_pct": 101}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.client.post(url, json={**base, "batch_slot": invalid}).status_code, 400)
+                self.assertEqual(self.client.put(path, json={"batch_slot": invalid}).status_code, 400)
+        self.assertEqual(self.client.get(url).json()["presets"][0]["batch_slot"], changed)
+        self.assertIsNone(self.client.put(path, json={"batch_slot": None}).json()["batch_slot"])
+        self.assertIsNone(self.store.get_poster_preset(record["id"])["batch_slot"])
+        self.assertIsNone(self.client.post(url, json=base).json()["batch_slot"])
 
     def test_poster_preset_crud_and_conflict(self):
         url = "/api/studio/poster-presets"

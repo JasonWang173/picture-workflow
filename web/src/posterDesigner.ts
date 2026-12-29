@@ -1,4 +1,5 @@
 import { apiFetch } from './authEvents'
+import type { PosterBatchSlot } from './posterBatch'
 import type { PosterPresetRecord } from './studioRequest'
 import { validateCanvasDimensions, type BlankCanvasSpec } from './studioCanvas'
 import {
@@ -30,6 +31,9 @@ export type PosterBackground = BlankCanvasSpec['background']
 export interface PosterPage extends BlankCanvasSpec {
   id: string
   name: string
+  batchSlot?: PosterBatchSlot
+  batchGroupId?: string
+  batchTargetLayerId?: string
   presetId?: string
   presetUpdatedAt?: string
   texts: TextLayer[]
@@ -70,6 +74,7 @@ export function createPageFromPreset(preset: PosterPresetRecord, index: number):
   const { width, height, background } = preset
   const page = createPosterPage({ width, height, background, index })
   return { ...page, presetId: preset.id, presetUpdatedAt: preset.updated_at,
+    ...(preset.batch_slot && { batchSlot: { ...preset.batch_slot } }),
     texts: copyLayers(preset.texts), watermarks: copyLayers(preset.watermarks) }
 }
 
@@ -83,7 +88,10 @@ export function createPosterHistory() {
 }
 
 export function duplicatePosterPage(page: PosterPage): PosterPage {
-  return { ...page, id: crypto.randomUUID(), name: page.name + ' 副本',
+  // A manually duplicated page is independent of any earlier batch.
+  const { batchGroupId, batchTargetLayerId, ...original } = page
+  return { ...original, id: crypto.randomUUID(), name: page.name + ' 副本',
+    ...(page.batchSlot && { batchSlot: { ...page.batchSlot } }),
     ...(page.backgroundImage && { backgroundImage: { ...page.backgroundImage } }),
     texts: copyLayers(page.texts), watermarks: copyLayers(page.watermarks) }
 }
@@ -179,7 +187,9 @@ export async function buildPosterBatchSubmission(pages: PosterPage[], tempFiles:
   const downloaded = new Map<string, Blob>()
   for (const [i, { width, height, background, backgroundImage }] of pages.entries()) {
     signal?.throwIfAborted()
-    const basename = '海报设计-' + String(firstIndex + i).padStart(2, '0')
+    const page = pages[i]
+    const label = page.batchGroupId ? page.name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim() : ''
+    const basename = '海报设计-' + String(firstIndex + i).padStart(2, '0') + (label ? '-' + label : '')
     if (backgroundImage) {
       const { sourceType, assetKey, logoId } = backgroundImage
       let original: Blob | undefined

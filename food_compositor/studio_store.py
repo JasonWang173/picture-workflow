@@ -14,6 +14,7 @@ import sqlite3
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable
@@ -107,6 +108,27 @@ def default_studio_db_path() -> Path:
 def default_studio_logo_dir() -> Path:
     default = Path(__file__).resolve().parent.parent / "runtime" / "studio-logos"
     return Path(os.environ.get("STUDIO_LOGO_DIR", default))
+
+
+def _validate_batch_slot(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or raw.keys() - {"x_pct", "y_pct", "w_pct", "h_pct", "fit_mode"}:
+        raise ValueError("替换槽位字段无效")
+    mode = raw.get("fit_mode", "contain")
+    if mode not in ("contain", "width"):
+        raise ValueError("槽位适配方式必须为 contain 或 width")
+    slot = {}
+    for key, low, high in (("x_pct", 0, 95), ("y_pct", 0, 95), ("w_pct", 5, 100), ("h_pct", 5, 100)):
+        value = raw.get(key)
+        # This range check also rejects NaN and infinities. Do not coerce booleans or strings.
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"槽位 {key} 必须为 {low} 到 {high} 之间的数字")
+        slot[key] = float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    for values in (raw, slot):
+        if values["x_pct"] + values["w_pct"] > 100.001 or values["y_pct"] + values["h_pct"] > 100.001:
+            raise ValueError("替换槽位不能超出画布")
+    return {**slot, "fit_mode": mode}
 
 
 def _utc_now() -> str:
@@ -300,6 +322,13 @@ class StudioStore:
                         "INSERT INTO studio_schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                         (3, "003_poster_presets", _utc_now()),
                     )
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(studio_poster_presets)")}
+                if "batch_slot_json" not in columns:
+                    conn.execute("ALTER TABLE studio_poster_presets ADD COLUMN batch_slot_json TEXT DEFAULT NULL")
+                conn.execute(
+                    "INSERT OR IGNORE INTO studio_schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                    (4, "004_poster_preset_batch_slot", _utc_now()),
+                )
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -813,6 +842,8 @@ class StudioStore:
     @staticmethod
     def _poster_record(row: sqlite3.Row) -> dict[str, Any]:
         record = dict(row)
+        slot_json = record.pop("batch_slot_json")
+        record["batch_slot"] = json.loads(slot_json) if slot_json else None
         for key in ("watermarks", "texts"):
             record[key] = json.loads(record.pop(key + "_json"))
         return record
@@ -847,9 +878,11 @@ class StudioStore:
         for logo_id in ids:
             if not conn.execute("SELECT 1 FROM studio_logos WHERE id = ?", (logo_id,)).fetchone():
                 raise ValueError("预设引用的图片已不存在，请重新选择图片")
+        slot = _validate_batch_slot(data.get("batch_slot"))
         return (name.strip(), description.strip(), width, height, background,
                 json.dumps(recipe["watermarks"], ensure_ascii=False),
-                json.dumps(recipe["texts"], ensure_ascii=False))
+                json.dumps(recipe["texts"], ensure_ascii=False),
+                json.dumps(slot) if slot is not None else None)
 
     def list_poster_presets(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -870,7 +903,7 @@ class StudioStore:
             conn.execute("""
                 INSERT INTO studio_poster_presets
                     (id, name, description, width, height, background, watermarks_json, texts_json,
-                     created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     batch_slot_json, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (preset_id, *values, created_by.strip()[:64], now, now))
             row = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
             return self._poster_record(row)
@@ -885,11 +918,14 @@ class StudioStore:
             if expected_updated_at is not None and expected_updated_at != row["updated_at"]:
                 raise RecipeConflictError("预设已被其他人修改，请刷新后重新套用或另存为新预设")
             values = self._poster_values(conn, {**self._poster_record(row), **fields})
-            next_version = datetime.fromisoformat(row["updated_at"]) + timedelta(microseconds=1)
+            previous = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
+            if previous.tzinfo is None:
+                previous = previous.replace(tzinfo=timezone.utc)
+            next_version = previous + timedelta(microseconds=1)
             now = max(datetime.now(timezone.utc), next_version)
             conn.execute("""
                 UPDATE studio_poster_presets SET name = ?, description = ?, width = ?, height = ?, background = ?,
-                    watermarks_json = ?, texts_json = ?, updated_at = ? WHERE id = ?
+                    watermarks_json = ?, texts_json = ?, batch_slot_json = ?, updated_at = ? WHERE id = ?
             """, (*values, now.isoformat(), preset_id))
             updated = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
             return self._poster_record(updated)

@@ -7,6 +7,7 @@ import {
 import { clamp, type TextLayer, type WatermarkLayer } from './studioRecipe'
 import { StudioHandles } from './StudioHandles'
 import { transformLayer, type LayerHandle, type Layer } from './studioTransform'
+import type { PosterBatchSlot } from './posterBatch'
 import { pageToStudioRecipe, type PosterPage } from './posterDesigner.ts'
 
 export interface PosterResources {
@@ -82,7 +83,9 @@ type Drag = {
 }
 
 export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, checkerTone, chooseChecker,
-  selected, selectedBox, select, change, snap, actions, pageNumber, count }: {
+  selected, selectedBox, hitBoxes, batchSlotOverlay, select, change, snap, actions, pageNumber, count }: {
+  batchSlotOverlay?: PosterBatchSlot | null
+  hitBoxes?: RefObject<CanvasHitBox[]>
   page: PosterPage; resources: PosterResources; selected: string | null; select: (id: string | null) => void
   change: (id: string, patch: Partial<TextLayer & WatermarkLayer>, merge: boolean) => void
   selectedBox: RefObject<CanvasHitBox | null>
@@ -133,8 +136,9 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
   useLayoutEffect(() => {
     const result = renderStudioPreviewCanvas({ canvas: canvas.current!, source: null, blankCanvas: page, backdropImage,
       recipe: pageToStudioRecipe(page), ...resources, maxRenderEdge: edge })
+    if (hitBoxes) hitBoxes.current = result.hitBoxes
     setBoxes(result.hitBoxes)
-  }, [page, resources, edge, backdropImage])
+  }, [page, resources, edge, backdropImage, hitBoxes])
 
   // Use the transformed selection bounds, so the badge stays upright at every angle and zoom.
   const positionHud = useCallback(() => {
@@ -242,6 +246,12 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
               }} />
             {hovered && hovered.id !== selected && !feedback &&
               <div className="poster-hover-box" aria-hidden="true" style={outlineStyle(hovered, scale)} />}
+            {batchSlotOverlay && <div className="poster-batch-overlay" aria-hidden="true" style={{
+              left: batchSlotOverlay.x_pct + '%', top: batchSlotOverlay.y_pct + '%',
+              width: batchSlotOverlay.w_pct + '%', height: batchSlotOverlay.h_pct + '%',
+            }}>
+              <span>替换槽位 · {Math.round(width * batchSlotOverlay.w_pct / 100)}×{Math.round(height * batchSlotOverlay.h_pct / 100)} px</span>
+            </div>}
             {guides?.x !== undefined && <i className="studio-snap-x" style={{ left: guides.x * scale }} />}
             {guides?.y !== undefined && <i className="studio-snap-y" style={{ top: guides.y * scale }} />}
             {box && !box.locked && <div ref={selection} className="studio-text-selection" style={outlineStyle(box, scale)}>
