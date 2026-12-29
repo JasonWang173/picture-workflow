@@ -1246,6 +1246,9 @@ class StudioAPITest(unittest.TestCase):
 
     def tearDown(self):
         self.client.__exit__(None, None, None)
+        # Other tests use the same module without entering an ASGI lifespan.
+        server.lifecycle.shutdown_event.clear()
+        server.export_jobs.startup()
         for p in reversed(self.patches):
             p.stop()
         self.executor.shutdown(wait=True)
@@ -1714,6 +1717,31 @@ class StudioAPITest(unittest.TestCase):
         self.assertEqual(attempts, [2, 1])
         self.assertEqual(result["status"], "failed")
         self.assertEqual([it["error"] for it in result["items"]], ["服务端图片渲染进程意外中断，请重试", "图片超限"])
+
+    def test_shutdown_interrupts_workers_and_leaves_unfinished_pages_retryable(self):
+        batch_id, path = self._pool_test_upload(4)
+        started = threading.Event()
+        pending = []
+
+        def submit(*args, **kwargs):
+            future = Future()
+            pending.append(future)
+            started.set()
+            return future
+
+        with patch("food_compositor.studio_api.submit_composition", side_effect=submit):
+            self.client.post(path + "/start").raise_for_status()
+            try:
+                self.assertTrue(started.wait(2))
+                server.studio_jobs.begin_shutdown()
+                result = self._wait_batch_done(batch_id, timeout=2)
+                self.assertEqual(result["status"], "failed")
+                self.assertTrue(all(item["status"] == "failed" and "中断" in item["error"] for item in result["items"]))
+                self.assertLessEqual(len(pending), 2)
+                self.assertTrue(all(f.cancelled() for f in pending))
+            finally:
+                for future in pending:
+                    future.cancel()
 
     def test_cancel_during_pool_failure_cannot_requeue_page(self):
         batch_id, path = self._pool_test_upload(1)

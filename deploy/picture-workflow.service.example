@@ -1,0 +1,17 @@
+[Unit]
+Description=Picture Workflow
+After=network-online.target
+
+[Service]
+Type=simple
+User=picture-workflow
+WorkingDirectory=/opt/picture-workflow
+EnvironmentFile=-/etc/picture-workflow.env
+ExecStart=/opt/picture-workflow/.venv/bin/python -m uvicorn server:app --host 127.0.0.1 --port 8000 --timeout-graceful-shutdown 25
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=35
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

@@ -9,6 +9,8 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
+from .lifecycle import ServiceShuttingDown, lifecycle
+
 LOGGER = logging.getLogger('uvicorn.error')
 MIB = 1024 * 1024
 
@@ -51,8 +53,9 @@ def effective_memory_budget():
 def worker_count():
     if _workers is not None:
         return _workers
-    # Per-worker native image buffers and optional inference session need headroom.
-    automatic = max(1, min(cpu_limit(), memory_budget() // (768 * MIB), 4))
+    # Pool size is a CPU ceiling. Admission checks the live memory cost of each
+    # image, so a transient low-memory sample cannot permanently remove a core.
+    automatic = max(1, min(cpu_limit(), 4))
     try:
         requested = int(os.environ.get('BATCH_WORKERS', '0'))
     except ValueError:
@@ -99,6 +102,8 @@ _active = 0
 _reserved = 0
 _budget = None
 _workers = None
+_generation = 0
+_stopping = False
 
 
 def _reset_pool(failed_pool, *, defer_shutdown=False):
@@ -133,17 +138,22 @@ def composition_result(future):
 def submit_composition(function, *args, estimated_bytes=1024 * MIB, cancel_check=None,
                        retry_broken_pool=True, **kwargs):
     """Callers that replay the entire job own the one retry across submit and result."""
-    global _pool, _active, _reserved, _budget, _workers
+    global _pool, _active, _reserved, _workers
+    reservation = max(1, estimated_bytes)
     with _condition:
-        if _budget is None:
-            _budget, _workers = memory_budget(), worker_count()
-        reservation = max(1, min(estimated_bytes, _budget))
-        while not (_active < _workers and (_active == 0 or _reserved + reservation <= _budget)):
+        generation = _generation
+        while True:
+            if _stopping or generation != _generation:
+                raise ServiceShuttingDown()
+            lifecycle.check_shutdown()
             if cancel_check is not None:
                 cancel_check()
+            budget = effective_memory_budget()
+            if _workers is None:
+                _workers = worker_count()
+            if _active < _workers and (_active == 0 or _reserved + reservation <= budget):
+                break
             _condition.wait(timeout=.1)
-        if cancel_check is not None:
-            cancel_check()
         _active += 1
         _reserved += reservation
 
@@ -164,10 +174,13 @@ def submit_composition(function, *args, estimated_bytes=1024 * MIB, cancel_check
             if attempt and cancel_check is not None:
                 cancel_check()
             with _lock:
+                if _stopping or generation != _generation:
+                    raise ServiceShuttingDown()
+                lifecycle.check_shutdown()
                 if _pool is None:
                     _pool = ProcessPoolExecutor(max_workers=_workers, mp_context=multiprocessing.get_context('spawn'),
                                                 initializer=_init_worker)
-                    LOGGER.info('合成进程池启动：workers=%s，内存预算=%s MiB', _workers, _budget // MIB)
+                    LOGGER.info('合成进程池启动：workers=%s，内存预算=%s MiB', _workers, budget // MIB)
                 pool = _pool
             # Never hold _lock across submit: a completion callback may need it.
             try:
@@ -187,11 +200,28 @@ def submit_composition(function, *args, estimated_bytes=1024 * MIB, cancel_check
     return future
 
 
-def shutdown_executor():
-    global _pool, _budget, _workers
+def pool_stats():
+    with _condition:
+        return dict(active=_active, reserved_bytes=_reserved, locked_budget_bytes=_budget,
+                    live_budget_bytes=effective_memory_budget(), workers=worker_count(), pool_alive=_pool is not None)
+
+
+def shutdown_executor(wait_timeout: float = 15.0):
+    global _pool, _budget, _workers, _generation, _stopping
+    with _condition:
+        _stopping = True
+        _generation += 1
+        _condition.notify_all()
     with _lock:
         pool, _pool = _pool, None
-    if pool is not None:
-        pool.shutdown(wait=True)
-    with _condition:
-        _budget = _workers = None
+    try:
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+        with _condition:
+            if not _condition.wait_for(lambda: _active == 0, timeout=wait_timeout):
+                LOGGER.warning("仍有 %d 个计算任务尚未退出", _active)
+    finally:
+        with _condition:
+            _budget = _workers = None
+            _stopping = False
+            _condition.notify_all()

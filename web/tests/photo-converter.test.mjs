@@ -22,12 +22,13 @@ const { PhotoConverter, FrameChoice, conversionAccept, filesFromDrop }=await loa
 class FakeXHR {
   static current
   static count=0
+  static requests=[]
   upload={}
   response={}
   status=200
   constructor(){FakeXHR.current=this;FakeXHR.count++}
   open(method,url){this.method=method;this.url=url}
-  send(body){this.body=body}
+  send(body){this.body=body; FakeXHR.requests.push(this)}
   abort(){this.aborted=true;this.onabort?.()}
 }
 globalThis.XMLHttpRequest=FakeXHR
@@ -36,7 +37,8 @@ const ok=(payload)=>new Response(JSON.stringify(payload),{status:200,headers:{'C
 
 test('converter uses independent endpoints and preserves selected format and files',async()=>{
   const previous=globalThis.fetch
-  globalThis.fetch=async(url)=>{assert.equal(url,'/api/converter/reserve');return ok({id})}
+  const calls=[]
+  globalThis.fetch=async(url,init)=>{calls.push({url,init});return ok({id})}
   try{
     const stages=[]
     const file=new File(['test'],'phone.heic',{type:'image/heic'})
@@ -44,16 +46,18 @@ test('converter uses independent endpoints and preserves selected format and fil
     const promise=task.upload([file],'png',(stage)=>stages.push(stage))
     while(!FakeXHR.current?.body)await new Promise(setImmediate)
     const request=FakeXHR.current
-    assert.equal(request.url,'/api/converter/upload')
-    assert.equal(request.body.get('output_format'),'png')
-    assert.equal(request.body.get('job'),id)
-    assert.equal(request.body.get('files').name,'phone.heic')
-    request.upload.onprogress({loaded:50,total:100,lengthComputable:true})
-    assert.deepEqual(stages.at(-1),{loaded:50,total:100,preparing:false})
+    assert.equal(request.url,`/api/converter/${id}/file-groups?indices=1`)
+    assert.equal(request.method,'PUT')
+    assert.ok(request.body instanceof Blob)
+    assert.equal(await request.body.text(),'test')
+    assert.deepEqual(JSON.parse(calls[1].init.body),{output_format:'png',quality:95,background:'#ffffff',files:[{name:'phone.heic',bytes:4}]})
+    request.upload.onprogress({loaded:2,total:4,lengthComputable:true})
+    assert.deepEqual(stages.at(-1),{loaded:2,total:4,preparing:false})
     request.upload.onload()
     assert.equal(stages.at(-1).preparing,true)
     request.onload()
     assert.equal(await promise,id)
+    assert.deepEqual(calls.map(c=>c.url),['/api/converter/reserve',`/api/converter/${id}/plan`,`/api/converter/${id}/upload-complete`])
     const count=stages.length
     request.upload.onprogress({loaded:99,total:100,lengthComputable:true})
     assert.equal(stages.length,count)
@@ -162,15 +166,18 @@ test('recent conversion remembers the scoped task and selected frame after reope
 
 test('WebP upload forwards options', async () => {
   const previous = globalThis.fetch
-  globalThis.fetch = async () => ok({id})
+  let plan
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith('/plan')) plan = JSON.parse(init.body)
+    return ok({id})
+  }
   try {
     const promise = new ConversionTask().upload([new File(['x'], 'x.png')],
       {format:'webp', quality:75, background:'#abcdef'}, () => {})
     while (!FakeXHR.current?.body) await new Promise(setImmediate)
-    const {body} = FakeXHR.current
-    assert.equal(body.get('output_format'), 'webp')
-    assert.equal(body.get('quality'), '75')
-    assert.equal(body.get('background'), '#abcdef')
+    assert.equal(plan.output_format, 'webp')
+    assert.equal(plan.quality, 75)
+    assert.equal(plan.background, '#abcdef')
     FakeXHR.current.onload()
     await promise
   } finally { globalThis.fetch = previous; FakeXHR.current = null }
@@ -185,4 +192,91 @@ test('queue filters junk and duplicates while retaining distinct versions', () =
   assert.deepEqual(savingsSummary(200, 75), {deltaBytes:125, percent:62.5})
   assert.deepEqual(savingsSummary(100, 150), {deltaBytes:-50, percent:-50})
   assert.equal(savingsSummary(0, 150).percent, null)
+})
+
+test('converter groups by count and bytes, recovers a partial PUT and sums progress without duplicates', async () => {
+  const previous = globalThis.fetch
+  const urls = []
+  globalThis.fetch = async url => {
+    urls.push(url)
+    return ok(url.endsWith('/uploads') ? { received: [1, 2] } : { id })
+  }
+  FakeXHR.requests = []
+  try {
+    const files = Array.from({length: 33}, (_, i) => new File(['x'], i + '.png'))
+    const large = new File([new Uint8Array(8 * 1024 ** 2 + 1)], 'large.png')
+    files.push(large, new File(['yy'], 'end.png'))
+    const reports = []
+    const promise = new ConversionTask().upload(files, 'jpeg', p => reports.push(p))
+    await new Promise(setImmediate)
+    const requests = FakeXHR.requests
+    assert.equal(requests.length, 2)
+    assert.equal(requests[0].body.size, 32)
+    assert.equal(requests[1].body.size, 1)
+    requests[0].upload.onprogress({loaded: 4})
+    requests[1].upload.onprogress({loaded: 1})
+    assert.equal(reports.at(-1).loaded, 5)
+    requests[0].onerror()
+    await new Promise(setImmediate)
+    assert.equal(requests.length, 3)
+    assert.equal(requests[2].body.size, 30)
+    assert.ok(requests[2].url.includes('indices=3,4,'))
+    requests[2].onload()
+    requests[1].onload()
+    await new Promise(setImmediate)
+    assert.equal(requests[3].body.size, large.size)
+    assert.equal(requests[4].body.size, 2)
+    requests[4].onload()
+    requests[3].onload()
+    assert.equal(await promise, id)
+    const total = 35 + large.size
+    assert.deepEqual(reports.at(-1), {loaded: total, total, preparing: true})
+    assert.ok(reports.every((p, i) => !i || p.loaded >= reports[i-1].loaded))
+    assert.equal(urls.filter(url => url.endsWith('/uploads')).length, 1)
+    assert.ok(urls.at(-1).endsWith('/upload-complete'))
+  } finally { globalThis.fetch = previous; FakeXHR.current = null }
+})
+
+test('cancellation aborts both groups and a transient failure retries at most twice', async () => {
+  const previous = globalThis.fetch
+  globalThis.fetch = async () => ok({ id, received: [] })
+  try {
+    FakeXHR.requests = []
+    const task = new ConversionTask()
+    const promise = task.upload(Array(65).fill(new File(['x'], 'x.jpg')), 'jpeg', () => {})
+    await new Promise(setImmediate)
+    await task.cancel()
+    await promise
+    assert.equal(FakeXHR.requests.length, 2)
+    assert.ok(FakeXHR.requests.every(xhr => xhr.aborted))
+
+    FakeXHR.requests = []
+    const failed = new ConversionTask().upload([new File(['x'], 'x.jpg')], 'jpeg', () => {})
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await new Promise(setImmediate)
+      FakeXHR.requests[attempt].onerror()
+    }
+    await assert.rejects(failed, /网络中断/)
+    assert.equal(FakeXHR.requests.length, 3)
+  } finally { globalThis.fetch = previous; FakeXHR.current = null }
+})
+
+test('lost plan and completion responses reuse one reservation and one upload', async () => {
+  const previous = globalThis.fetch
+  const calls = []
+  FakeXHR.requests = []
+  globalThis.fetch = async url => {
+    const retry = calls.includes(url)
+    calls.push(url)
+    if (!url.endsWith('/reserve') && !retry) throw new TypeError('connection lost')
+    return ok({id})
+  }
+  try {
+    const promise = new ConversionTask().upload([new File(['data'], 'a.png')], 'jpeg', () => {})
+    await new Promise(setImmediate)
+    FakeXHR.current.onload()
+    assert.equal(await promise, id)
+    assert.equal(FakeXHR.requests.length, 1)
+    assert.deepEqual(calls.map(url => url.split('/').pop()), ['reserve','plan','plan','upload-complete','upload-complete'])
+  } finally { globalThis.fetch = previous; FakeXHR.current = null }
 })

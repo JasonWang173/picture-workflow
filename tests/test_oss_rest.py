@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
@@ -53,14 +55,25 @@ class OssRestTest(unittest.TestCase):
         self.assertEqual(self.requests[0].get_header('Content-type'), 'application/json')
 
     def test_transient_read_failure_is_retried_but_writes_are_not(self):
-        with patch('urllib.request.urlopen', side_effect=[URLError('temporary'), Response(b'ok')]) as call, patch('food_compositor.oss_rest.time.sleep'):
+        with patch('urllib.request.urlopen', side_effect=[URLError('temporary'), Response(b'ok')]) as call, patch.object(oss_rest.lifecycle.shutdown_event, 'wait', return_value=False):
             with self.bucket.get_object('prefix/test') as result:
                 self.assertEqual(result.read(), b'ok')
             self.assertEqual(call.call_count, 2)
-        with patch('urllib.request.urlopen', side_effect=URLError('temporary')) as call, patch('food_compositor.oss_rest.time.sleep'):
+        with patch('urllib.request.urlopen', side_effect=URLError('temporary')) as call, patch.object(oss_rest.lifecycle.shutdown_event, 'wait', return_value=False):
             with self.assertRaises(oss_rest.OssError):
                 self.bucket.put_object('prefix/test', b'data')
             self.assertEqual(call.call_count, 1)
+
+    def test_shutdown_stops_transient_read_retries(self):
+        from food_compositor.lifecycle import ServiceShuttingDown
+        with patch("urllib.request.urlopen", side_effect=URLError("temporary")) as call:
+            try:
+                oss_rest.lifecycle.begin_shutdown()
+                with self.assertRaises(ServiceShuttingDown):
+                    self.bucket.get_object("prefix/test")
+                self.assertEqual(call.call_count, 1)
+            finally:
+                oss_rest.lifecycle.shutdown_event.clear()
 
     def test_missing_key_and_invalid_endpoint(self):
         error = HTTPError('https://example.com', 404, 'not found', {}, io.BytesIO())

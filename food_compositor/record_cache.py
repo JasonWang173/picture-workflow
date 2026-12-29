@@ -38,24 +38,123 @@ class RecordCache:
         return min((expiry for item in records.values() if (expiry := self._expiry(item)) > now), default=float('inf'))
 
     def version(self, key):
-        """Inspect memory only: never start an OSS read or copy the directory."""
+        """Only query SQLite on expiry. Never start an OSS read or copy the directory."""
         with self.lock:
             entry = self.entries.get(key)
+            if entry and entry.get("mode") == "snapshot":
+                if entry["count"] is None:
+                    return None
+                if entry["expires"] <= time.time():
+                    summary = entry["snapshot"].metadata_summary()
+                    entry.update(version=uuid4().hex, expires=summary[2] if summary else float("inf"))
+                return entry["version"]
             if entry is None or entry['records'] is None:
                 return None
             if entry['expires'] <= time.time():
                 entry.update(version=uuid4().hex, expires=self._next_expiry(entry['records']))
             return entry['version']
 
+    def stats(self):
+        with self.lock:
+            entries = []
+            for entry in self.entries.values():
+                count = entry["count"] if entry.get("mode") == "snapshot" else len(entry["records"] or ())
+                entries.append(dict(mode=entry.get("mode", "memory"), count=count or 0,
+                                    pending=entry["pending"] is not None,
+                                    refresh_count=entry.get("refresh_count", 0),
+                                    last_refresh_ms=entry.get("last_refresh_ms"),
+                                    last_oss_list=entry.get("last_oss_list"), last_oss_get=entry.get("last_oss_get")))
+            return dict(entry_count=len(entries), total_records=sum(item["count"] for item in entries),
+                        pending_refreshes=sum(item["pending"] for item in entries), entries=entries)
+
+    def _make_room(self):
+        while len(self.entries) >= self.capacity:
+            removable = next((name for name, value in self.entries.items() if value["pending"] is None), None)
+            if removable is None:
+                raise RuntimeError("目录任务繁忙，请稍后重试")
+            del self.entries[removable]
+
+    def ensure_synced(self, key, snapshot, sync_fn, *, force=False, timeout=12):
+        """Single-flight coordination only. Archive payloads and ETags stay in SQLite."""
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry.get("snapshot") is None or entry["snapshot"].path != snapshot.path:
+                self._make_room()
+                entry = dict(mode="snapshot", snapshot=snapshot, count=None, at=0, retry=0, pending=None,
+                             changes={}, version=uuid4().hex, expires=float("inf"), refresh_count=0,
+                             last_refresh_ms=None, last_oss_list=0, last_oss_get=0)
+                self.entries[key] = entry
+            self.entries.move_to_end(key)
+            age = time.monotonic() - entry["at"]
+            usable = entry["count"] is not None and age < self.max_stale and entry["snapshot"].path.is_file()
+            if usable and not force and age < self.ttl:
+                return entry["snapshot"]
+            if (entry["pending"] is None and (force or time.monotonic() >= entry["retry"])
+                    and _refresh_slots.acquire(blocking=False)):
+                event = threading.Event()
+                entry.update(pending=event, readable=threading.Event(), changes={})
+                threading.Thread(target=self._sync, args=(entry, sync_fn, event, force), daemon=True).start()
+            event = entry["pending"] if force else entry.get("readable")
+            if usable and not force:
+                return entry["snapshot"]
+        if event:
+            event.wait(timeout)
+        with self.lock:
+            if (entry["count"] is not None and time.monotonic() - entry["at"] < self.max_stale
+                    and entry["snapshot"].path.is_file()):
+                return entry["snapshot"]
+            if entry["pending"] is not None or (event is None and time.monotonic() >= entry["retry"]):
+                raise CatalogPending("目录正在同步")
+            raise RuntimeError("云端目录读取超时或暂时不可用，请稍后重试")
+
+    def _sync(self, entry, sync_fn, event, force):
+        started = time.monotonic()
+        refreshed = False
+        try:
+            if entry["count"] is None:
+                # Migration may take seconds. Neither the request nor the global
+                # cache lock should be held while opening an old directory.
+                saved = entry["snapshot"].metadata_summary()
+                if saved:
+                    stamp, count, expires = saved
+                    age = max(0, time.time() - stamp)
+                    with self.lock:
+                        if entry["changes"]:
+                            _, count, expires = entry["snapshot"].metadata_summary()
+                        entry.update(count=count, at=time.monotonic() - age, expires=expires)
+                        if age < self.max_stale and (force or age >= self.ttl):
+                            entry["readable"].set()
+                    if not force and age < min(self.ttl, self.max_stale):
+                        return
+            refreshed = True
+            result = sync_fn(entry["snapshot"], entry["changes"])
+            with self.lock:
+                count, expires = result["record_count"], result["next_expiry"]
+                if entry["changes"]:
+                    _, count, expires = entry["snapshot"].metadata_summary()
+                if result["changed"] or entry["expires"] <= time.time():
+                    entry["version"] = uuid4().hex
+                entry.update(at=time.monotonic(), count=count, expires=expires, retry=0,
+                             last_oss_list=result["oss_list_count"], last_oss_get=result["oss_get_count"])
+        except Exception:
+            LOGGER.warning("云端目录刷新失败，保留上次成功快照", exc_info=True)
+            with self.lock:
+                entry["retry"] = time.monotonic() + 10
+        finally:
+            with self.lock:
+                entry.pop("readable").set()
+                entry.update(pending=None, changes={})
+                if refreshed:
+                    entry.update(refresh_count=entry["refresh_count"] + 1,
+                                 last_refresh_ms=round((time.monotonic() - started) * 1000, 1))
+            _refresh_slots.release()
+            event.set()
+
     def get(self, key, loader, *, force=False, disk: Path | None = None, snapshot=None, timeout=12):
         with self.lock:
             entry = self.entries.get(key)
-            if entry is None:
-                while len(self.entries) >= self.capacity:
-                    removable = next((name for name, value in self.entries.items() if value["pending"] is None), None)
-                    if removable is None:
-                        raise RuntimeError("目录任务繁忙，请稍后重试")
-                    del self.entries[removable]
+            if entry is None or entry.get("mode") == "snapshot":
+                self._make_room()
                 entry = {"records": None, "versions": {}, "at": 0, "retry": 0, "pending": None, "changes": {},
                          "version": uuid4().hex, "expires": float('inf')}
                 if snapshot is not None:
@@ -156,6 +255,20 @@ class RecordCache:
     def update(self, key, record_id, item, *, snapshot=None):
         with self.lock:
             entry = self.entries.get(key)
+            if entry and entry.get("mode") == "snapshot":
+                try:
+                    changed, delta = entry["snapshot"].update(
+                        record_id, item, pending_changes=entry["changes"] if entry["pending"] else None)
+                    if changed:
+                        entry["version"] = uuid4().hex
+                        if entry["count"] is not None:
+                            entry["count"] += delta
+                        if item is not None:
+                            entry["expires"] = min(entry["expires"], self._expiry(item))
+                except (OSError, sqlite3.Error):
+                    entry["at"] = float("-inf")
+                    LOGGER.warning("空间站本地目录更新失败", exc_info=True)
+                return
             if snapshot is not None:
                 try:
                     snapshot.update(record_id, item)
@@ -182,6 +295,10 @@ class RecordCache:
     def peek(self, key, record_id, *, etag=None):
         with self.lock:
             entry = self.entries.get(key)
+            if entry and entry.get("mode") == "snapshot":
+                if entry["count"] is not None and time.monotonic() - entry["at"] < self.max_stale:
+                    return entry["snapshot"].peek(record_id, etag=etag)
+                return None
             if entry and entry["records"] is not None and time.monotonic() - entry["at"] < self.max_stale:
                 if etag is not None and entry["versions"].get(record_id) != etag:
                     return None

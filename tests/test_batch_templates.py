@@ -24,6 +24,18 @@ from food_compositor import oss_rest
 import server
 
 
+def wait_batch_status(client, url, **kwargs):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        response = client.get(url, **kwargs)
+        response.raise_for_status()
+        status = response.json()
+        if status['status'] in {'done', 'failed', 'cancelled'}:
+            return status
+        time.sleep(.01)
+    raise AssertionError(f"Batch did not finish: {url}")
+
+
 def picture(color):
     data = io.BytesIO()
     Image.new('RGB', (16, 16), color).save(data, 'PNG')
@@ -119,7 +131,7 @@ class BatchCompositionTest(unittest.TestCase):
             response = self.client.post('/api/compose-batch', files=files, data={'mode': mode, 'size': '16x8'})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()['total'], 4)
-            status = self.client.get(response.json()['status_url']).json()
+            status = wait_batch_status(self.client, response.json()['status_url'])
             self.assertEqual((status['status'], status['done'], status['total']), ('done', 4, 4))
             self.assertEqual([(x['template_index'], x['product_index']) for x in status['images']], [(1, 1), (1, 2), (2, 1)])
             self.assertEqual([(x['template_index'], x['product_index']) for x in status['skipped']], [(2, 2)])
@@ -150,12 +162,12 @@ class BatchCompositionTest(unittest.TestCase):
         with patch.object(server, 'datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 22, 15, 59, tzinfo=timezone.utc)
             before_midnight = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
-            first = self.client.get(before_midnight['status_url']).json()['images'][0]
+            first = wait_batch_status(self.client, before_midnight['status_url'])['images'][0]
             self.assertEqual(first['name'], '20261122-zs-横板-（1）.jpg')
 
             clock.now.return_value = datetime(2026, 11, 22, 16, 1, tzinfo=timezone.utc)
             after_midnight = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
-        status = self.client.get(after_midnight['status_url']).json()
+        status = wait_batch_status(self.client, after_midnight['status_url'])
         expected = [f'20261123-zs-横板-（{i}）.jpg' for i in range(1, 5)]
         self.assertEqual([image['name'] for image in status['images']], expected)
         self.assertEqual(self.client.get(status['images'][0]['url']).status_code, 200)
@@ -171,7 +183,7 @@ class BatchCompositionTest(unittest.TestCase):
         folder = download_filename(archive).removesuffix('.zip')
         with zipfile.ZipFile(io.BytesIO(archive.content)) as zipped:
             self.assertEqual(zipped.namelist(), [f'{folder}/{name}' for name in expected])
-        self.assertEqual(self.client.get(before_midnight['status_url']).json()['images'][0]['name'], first['name'])
+        self.assertEqual(wait_batch_status(self.client, before_midnight['status_url'])['images'][0]['name'], first['name'])
 
     def test_single_composition_download_uses_account_filename(self):
         files = {
@@ -215,7 +227,7 @@ class BatchCompositionTest(unittest.TestCase):
             client.post('/api/auth/login', json={'username': 'zs', 'password': password}).raise_for_status()
             result = client.post('/api/compose-batch', files=files, data={'batch_id': reserved, 'size': '1080x1920'})
             self.assertEqual(result.status_code, 200, result.text)
-            status = client.get(result.json()['status_url']).json()
+            status = wait_batch_status(client, result.json()['status_url'])
             expected = [f'20261123-zs-{orientation}-（{index}）.jpg'
                         for orientation in ('竖版', '横板') for index in (1, 2)]
             self.assertEqual([img['name'] for img in status['images']], expected)
@@ -243,11 +255,13 @@ class BatchCompositionTest(unittest.TestCase):
             for username, number in [('ww', 1), ('zs', 2)]:
                 client.post('/api/auth/login', json={'username': username, 'password': password}).raise_for_status()
                 new = client.post('/api/compose-batch', files=[files[0], files[2]]).json()
+                wait_batch_status(client, new['status_url'])
                 self.assertEqual(client.post(f"/api/batches/{new['batch_id']}/download").json()['filename'],
                                  f'2026-11-23-{username}（{number}）.zip')
             clock.now.return_value = datetime(2026, 11, 23, 16, 1, tzinfo=timezone.utc)
             self.assertEqual(client.post(status['download_url']).json()['filename'], folder + '.zip')
             next_day = client.post('/api/compose-batch', files=[files[0], files[2]]).json()
+            wait_batch_status(client, next_day['status_url'])
             self.assertEqual(client.post(f"/api/batches/{next_day['batch_id']}/download").json()['filename'],
                              '2026-11-24-zs（1）.zip')
 
@@ -271,9 +285,12 @@ class BatchCompositionTest(unittest.TestCase):
             ('templates', ('模板.png', picture('red'), 'image/png')),
             ('products', ('栗子鸡.png', picture('blue'), 'image/png')),
         ]
-        first, second, third = [self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
-                                for _ in range(3)]
-        statuses = [self.client.get(batch['status_url']).json() for batch in (first, second, third)]
+        batches, statuses = [], []
+        for _ in range(3):
+            batch = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
+            batches.append(batch)
+            statuses.append(wait_batch_status(self.client, batch['status_url']))
+        first, second, third = batches
         with patch.object(server, 'datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 23, 15, 59, tzinfo=timezone.utc)
             prepared = self.client.post(statuses[0]['download_url']).json()
@@ -312,7 +329,7 @@ class BatchCompositionTest(unittest.TestCase):
         with patch.object(server, 'datetime', wraps=datetime) as clock:
             clock.now.return_value = datetime(2026, 11, 23, 4, 0, tzinfo=timezone.utc)
             batch = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
-            status = self.client.get(batch['status_url']).json()
+            status = wait_batch_status(self.client, batch['status_url'])
             first, second = status['images']
             deletion = self.client.delete(f"/api/batches/{batch['batch_id']}/images/{first['id']}")
             self.assertEqual(deletion.status_code, 200, deletion.text)
@@ -351,7 +368,7 @@ class BatchCompositionTest(unittest.TestCase):
         response = self.client.post('/api/compose-batch', files=files,
                                     data={'mode': 'auto', 'template_modes': json.dumps(modes)})
         self.assertEqual(response.status_code, 200, response.text)
-        status = self.client.get(response.json()['status_url']).json()
+        status = wait_batch_status(self.client, response.json()['status_url'])
         self.assertEqual((status['status'], status['done'], status['total']), ('done', 15, 15))
         self.assertEqual([(x['template_index'], x['product_index']) for x in status['images']],
                          [(t, p) for t in range(1, 4) for p in range(1, 6)])
@@ -423,7 +440,7 @@ class BatchCompositionTest(unittest.TestCase):
                                   for i, color in enumerate(('white', 'black', 'silver', 'pink'))]
                         response = device.post('/api/compose-batch', files=files, data={'mode': 'overlay', 'size': '16x8'})
                         self.assertEqual(response.status_code, 200, response.text)
-                        status = device.get(response.json()['status_url']).json()
+                        status = wait_batch_status(device, response.json()['status_url'])
                         self.assertEqual((status['status'], status['done']), ('done', 8))
                         # Composing alone never publishes results to history or the wall.
                         self.assertEqual(shared_state()[0]['total'], index * 8)
@@ -472,7 +489,7 @@ class BatchCompositionTest(unittest.TestCase):
         response = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'})
         self.assertEqual(response.status_code, 200, response.text)
         batch = response.json()
-        status = self.client.get(batch['status_url'], params={'summary': 'true'}).json()
+        status = wait_batch_status(self.client, batch['status_url'], params={'summary': 'true'})
         self.assertEqual((status['status'], status['done'], len(status['images'])), ('done', 1000, 1000))
         self.assertEqual([image['product_index'] for image in status['images']], list(range(1, 1001)))
         day = status['images'][0]['name'][:8]
@@ -496,7 +513,7 @@ class BatchCompositionTest(unittest.TestCase):
         files = [('templates', ('template.png', picture('red'), 'image/png')),
                  ('products', ('product.png', picture('blue'), 'image/png'))]
         batch = self.client.post('/api/compose-batch', files=files).json()
-        status = self.client.get(batch['status_url']).json()
+        status = wait_batch_status(self.client, batch['status_url'])
         with patch.object(server, 'ensure_space', side_effect=StorageFull('磁盘不足')):
             response = self.client.post(status['download_url'], json={'ids': [status['images'][0]['id']]})
         self.assertEqual(response.status_code, 507)
@@ -508,7 +525,7 @@ class BatchCompositionTest(unittest.TestCase):
                  for i, color in enumerate([(200, 10, 10), (10, 200, 10), (10, 10, 200)], 1)]
         response = self.client.post('/api/compose-batch', files=files, data={'mode': 'template_replace'})
         self.assertEqual(response.status_code, 200, response.text)
-        status = self.client.get(response.json()['status_url']).json()
+        status = wait_batch_status(self.client, response.json()['status_url'])
         self.assertEqual((status['status'], status['done'], status['total']), ('done', 3, 3))
         self.assertEqual([item['template_index'] for item in status['images']], [1, 2, 3])
         self.assertTrue(all(event[3] == 'template_replace' for event in self.events if event[0] == 'start'))
@@ -518,7 +535,7 @@ class BatchCompositionTest(unittest.TestCase):
         with patch.object(server, 'compose', side_effect=self.fake_compose) as composer:
             response = self.client.post('/api/compose-batch', files=files, data={'mode': 'template_replace', 'slot': '.1,.2,.7,.6'})
             self.assertEqual(response.status_code, 200, response.text)
-            status = self.client.get(response.json()['status_url']).json()
+            status = wait_batch_status(self.client, response.json()['status_url'])
             self.assertEqual((status['status'], status['total'], status['done']), ('done', 1, 1))
             self.assertEqual(composer.call_args.kwargs['manual_slot'], (.1, .2, .7, .6))
         response = self.client.post('/api/compose-batch', files=files*2, data={'mode': 'template_replace', 'slot': '.1,.2,.7,.6'})
@@ -529,7 +546,7 @@ class BatchCompositionTest(unittest.TestCase):
                  ('products', ('one.png', picture((0, 255, 0)), 'image/png'))]
         response = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(self.client.get(response.json()['status_url']).json()['status'], 'done')
+        self.assertEqual(wait_batch_status(self.client, response.json()['status_url'])['status'], 'done')
 
     def test_registered_members_share_legacy_and_new_records_and_templates(self):
         site = 'https://workbench.test'
@@ -542,7 +559,7 @@ class BatchCompositionTest(unittest.TestCase):
                 files = [('templates', ('poster.png', picture('red'), 'image/png')),
                          ('products', ('dish.png', picture('green'), 'image/png'))]
                 result = client.post('/api/compose-batch', data={'mode': 'overlay'}, files=files).json()
-                status = client.get(result['status_url']).json()
+                status = wait_batch_status(client, result['status_url'])
                 return client.post(status['download_url']).json(), result['status_url']
 
             # Seed a pre-upgrade record with an unlabelled download directory.
@@ -605,7 +622,7 @@ class BatchCompositionTest(unittest.TestCase):
                  ('products', ('first.png', picture('green'), 'image/png')),
                  ('products', ('second.png', picture('blue'), 'image/png'))]
         batch = self.client.post('/api/compose-batch', files=files, data={'mode': 'overlay'}).json()
-        status = self.client.get(batch['status_url']).json()
+        status = wait_batch_status(self.client, batch['status_url'])
         first, second = status['images']
         endpoint = '/api/composition-archive'
         path = f"/api/batches/{batch['batch_id']}/images"
@@ -634,7 +651,7 @@ class BatchCompositionTest(unittest.TestCase):
         self.assertEqual(deletion.json()['item']['section'], 'trash')
         self.assertEqual(deletion.json()['item']['username'], 'zs')
         self.assertEqual(self.client.get(second['url']).status_code, 404)
-        self.assertEqual(self.client.get(batch['status_url']).json()['images'], [first])
+        self.assertEqual(wait_batch_status(self.client, batch['status_url'])['images'], [first])
         entry = next(item for item in self.client.get(endpoint).json()['items'] if item['section'] == 'trash')
         archived_image = f"{endpoint}/{entry['id']}/image"
         other = authenticated_client(self, 'other')

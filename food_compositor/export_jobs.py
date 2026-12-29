@@ -6,22 +6,60 @@ import logging
 import time
 import uuid
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
-from threading import BoundedSemaphore, Lock
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from threading import BoundedSemaphore, Event, Lock
 
 from fastapi import HTTPException
 
 from .activity import foreground_work
+from .lifecycle import RESTART, ServiceShuttingDown
+
+INTERRUPTED = '服务重启中断了导出，请重试；无需重新合成'
 
 
 class ExportJobs:
-    def __init__(self):
+    def __init__(self, shutdown_event=None):
+        self._owns_event = shutdown_event is None
+        self.shutdown_event = shutdown_event or Event()
+        self._active = set()
         # ZIP/OSS work must not multiply with every open browser tab.
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='composition-export')
         self.slots = BoundedSemaphore(4)
         self.lock = Lock()
         self.failure_lock = Lock()
         self.failures = OrderedDict()
+
+    def startup(self):
+        with self.lock:
+            if self._owns_event:
+                self.shutdown_event.clear()
+            if self.pool is None:
+                self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='composition-export')
+
+    def active_count(self):
+        with self.lock:
+            return len(self._active)
+
+    def check_shutdown(self):
+        if self.shutdown_event.is_set():
+            raise ServiceShuttingDown(INTERRUPTED)
+
+    def _acquire(self):
+        if self.shutdown_event.is_set():
+            raise HTTPException(503, RESTART)
+        if not self.slots.acquire(blocking=False):
+            raise HTTPException(429, '导出任务较多，请稍后重试', headers={'Retry-After': '3'})
+
+    @contextmanager
+    def slot(self):
+        self._acquire()
+        try:
+            yield
+        except ServiceShuttingDown:
+            raise HTTPException(503, RESTART) from None
+        finally:
+            self.slots.release()
 
     @staticmethod
     def path(directory, ticket):
@@ -99,20 +137,25 @@ class ExportJobs:
                     # A lost retry response, or an old tab, must not launch the
                     # same failed attempt again (or supersede a newer retry).
                     return previous
-            if not self.slots.acquire(blocking=False):
-                raise HTTPException(429, '导出任务较多，请稍后重试', headers={'Retry-After': '3'})
+            self._acquire()
             state = {'ticket': ticket, 'attempt': attempt, 'selection': selection, 'stage': 'queued', 'done': 0, 'total': 0,
                      'bytes_done': 0, 'bytes_total': 0, 'error': None}
             try:
                 self.write(path, state)
                 with self.failure_lock:
                     self.failures.pop(path, None)
-                self.pool.submit(self._run, path, state, prepare)
+                job = self.pool.submit(self._run, path, state, prepare)
+                self._active.add(job)
             except Exception:
                 self.slots.release()
                 path.unlink(missing_ok=True)
                 raise
+        job.add_done_callback(self._finished)
         return state
+
+    def _finished(self, job):
+        with self.lock:
+            self._active.discard(job)
 
     def _run(self, path, initial, prepare):
         state = dict(initial)
@@ -120,6 +163,7 @@ class ExportJobs:
 
         def progress(stage, **counts):
             nonlocal last_write
+            self.check_shutdown()
             changed = state['stage'] != stage
             state.update(stage=stage, **counts)
             now = time.monotonic()
@@ -133,6 +177,9 @@ class ExportJobs:
                 filename, items, url = prepare(progress)
                 state.update(stage='ready', filename=filename, items=items, url=url, done=state['total'])
                 self.write(path, state)
+        except ServiceShuttingDown:
+            state.update(failed_stage=state['stage'], stage='failed', error=INTERRUPTED)
+            self._save_failure(path, state)
         except Exception as exc:
             logging.getLogger(__name__).warning('导出任务失败：%s', path.name, exc_info=True)
             # The composition outputs remain available for another export attempt.
@@ -147,10 +194,17 @@ class ExportJobs:
             try:
                 state = self.read(path)
                 if state and state.get('stage') not in {'ready', 'failed'}:
-                    state.update(failed_stage=state['stage'], stage='failed', error='服务重启中断了导出，请重试；无需重新合成')
+                    state.update(failed_stage=state['stage'], stage='failed', error=INTERRUPTED)
                     self._save_failure(path, state)
             except (OSError, HTTPException):
                 logging.getLogger(__name__).warning('导出任务暂时无法恢复，跳过：%s', path.name, exc_info=True)
 
-    def shutdown(self):
-        self.pool.shutdown(wait=True)
+    def shutdown(self, timeout=8.0):
+        self.shutdown_event.set()
+        with self.lock:
+            pool, self.pool = self.pool, None
+            jobs = list(self._active)
+        if pool is not None:
+            pool.shutdown(wait=False)
+        if jobs and wait(jobs, timeout=timeout).not_done:
+            logging.getLogger(__name__).warning('仍有导出任务尚未退出')

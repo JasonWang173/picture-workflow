@@ -1,3 +1,4 @@
+import './templateStudio.css'
 import { apiFetch, type Account } from './authEvents'
 import {
   ArrowLeft, BookmarkPlus, Crop, Download, FileOutput, FolderOpen,

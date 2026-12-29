@@ -79,6 +79,25 @@ class BatchCancellationTest(unittest.TestCase):
     def run_task(self,task):
         return self.runner.submit(server._run_batch_composition,task['batch_id'],'cutout','80x100',.78,True,100)
 
+    def test_shutdown_rejects_new_requests_and_marks_inflight_batch_failed(self):
+        task, directory = self.prepare()
+        with patch.object(server, 'compose', side_effect=lambda *args, **kw: self.started.set() or
+                          server.lifecycle.shutdown_event.wait(3)):
+            future = server.job_manager.submit('batch-compose', server._run_batch_composition, task['batch_id'],
+                                               'cutout', '80x100', .78, True, 100)
+            try:
+                self.assertTrue(self.started.wait(2))
+                server.lifecycle.begin_shutdown()
+                for path in ('/api/compose', '/api/compose-batch', '/api/converter/upload', '/api/converter/start',
+                             f"/api/batches/{task['batch_id']}/start"):
+                    self.assertEqual(self.client.post(path).status_code, 503)
+                future.result(timeout=2)
+                state = server._read_batch_status(directory)
+                self.assertEqual(state['status'], 'failed')
+                self.assertIn('服务重启', state['error'])
+            finally:
+                server.lifecycle.shutdown_event.clear()
+
     def test_cancel_before_upload_is_idempotent_and_prevents_late_submission(self):
         task=self.client.post('/api/batches/reserve').json()
         url=f"/api/batches/{task['batch_id']}/cancel"

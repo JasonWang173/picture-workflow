@@ -6,10 +6,12 @@ import time
 from collections import OrderedDict, deque
 from threading import Lock
 
+from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 from starlette.formparsers import MultiPartException
 from .storage_guard import ensure_space, StorageFull, reserve_bytes
 from .activity import foreground_work
+from .lifecycle import RESTART, lifecycle
 
 
 class BodyTooLarge(MultiPartException):
@@ -43,8 +45,6 @@ class RequestLimits:
 
     async def __call__(self, scope, receive, send):
         if scope['type'] == 'http' and (scope['method'] in {'POST', 'PUT', 'DELETE'} or scope['path'].endswith('/download')):
-            # ASGI background composition remains inside this scope until it
-            # finishes. This is an observation only, never an admission limit.
             with foreground_work():
                 return await self._dispatch(scope, receive, send)
         return await self._dispatch(scope, receive, send)
@@ -60,18 +60,32 @@ class RequestLimits:
         studio_asset_upload = method == 'POST' and path.startswith('/api/studio/batches/') and path.endswith('/assets')
         studio_logo_upload = method == 'POST' and path == '/api/studio/logos'
         studio_preview = method == 'POST' and path == '/api/studio/preview'
+        complete = method == "POST" and path.startswith("/api/converter/") and path.endswith("/upload-complete")
         composing = method == "POST" and (
             path in {"/api/compose", "/api/compose-batch", "/api/converter/upload", "/api/converter/start"}
+            or complete
             or progressive_start
             or studio_start
         )
         studio_upload = studio_item_upload or studio_asset_upload or studio_logo_upload
         uploading = composing or studio_upload or studio_preview or (method == "POST" and path == "/api/templates")
+        new_work = method in {"POST", "PUT"} and (
+            (path.startswith("/api/studio/") and not path.endswith("/cancel"))
+            or (path.startswith(("/api/converter/", "/api/batches/")) and
+                path.endswith(("/plan", "/reserve", "/file-groups", "/exports", "/download", "/upload-plan")))
+            or path == "/api/composition-archive/export-zip"
+        )
+        if lifecycle.is_shutting_down() and (uploading or new_work):
+            return await JSONResponse({"detail": RESTART}, status_code=503)(scope, receive, send)
         if not uploading:
             return await self.app(scope, receive, send)
 
         # Tighten pre-parse body cap per route so small-payload endpoints cannot spool gigabytes.
-        if studio_logo_upload or studio_asset_upload:
+        if complete:
+            route_max_bytes = 65536
+            route_limit_label = "64 KB"
+            disk_floor = 0
+        elif studio_logo_upload or studio_asset_upload:
             route_max_bytes = min(self.max_bytes, self.max_logo_bytes)
             route_limit_label = f"{self.max_logo_bytes // (1024 * 1024)} MB"
             disk_floor = self.max_logo_bytes
@@ -93,14 +107,18 @@ class RequestLimits:
             return await JSONResponse({"detail": f"上传总大小超过 {route_limit_label}，请分批或压缩后上传"}, status_code=413)(scope, receive, send)
         try:
             # Multipart parsing and the task's input copy temporarily coexist.
-            ensure_space(self.storage, 2 * max(length, disk_floor), include_temporary=True)
+            if not complete:
+                ensure_space(self.storage, 2 * max(length, disk_floor), include_temporary=True)
         except StorageFull as exc:
             return await JSONResponse({"detail": str(exc)}, status_code=507)(scope, receive, send)
         # Use the ASGI peer; forwarded headers must be resolved only by a trusted proxy.
         client = (scope.get("client") or ("unknown",))[0]
         acquired_studio_preview = False
         acquired_studio_upload = False
-        if composing:
+        admitted = False
+
+        def admit():
+            nonlocal admitted
             with self.lock:
                 now = time.monotonic()
                 recent = self.recent.setdefault(client, deque())
@@ -114,8 +132,18 @@ class RequestLimits:
                 while len(self.recent) > 4096:
                     self.recent.popitem(last=False)
             if rejected:
-                return await JSONResponse({"detail": "当前任务较多，请等待任务完成后再提交"}, status_code=429,
-                                          headers={"Retry-After": "10"})(scope, receive, send)
+                raise HTTPException(429, "当前任务较多，请等待任务完成后再提交", headers={"Retry-After": "10"})
+            admitted = True
+
+        if complete:
+            # Idempotent retries do not launch another inspection or consume quota.
+            scope.setdefault("state", {})["admit_inspection"] = admit
+        elif composing:
+            try:
+                admit()
+            except HTTPException as exc:
+                return await JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                          headers=exc.headers)(scope, receive, send)
         elif studio_preview:
             with self.lock:
                 if self.studio_previews_active >= self.max_studio_previews:
@@ -170,11 +198,19 @@ class RequestLimits:
         except BodyStorageFull as exc:
             await JSONResponse({"detail": str(exc)}, status_code=507)(scope, receive, send)
         finally:
-            if composing:
-                with self.lock:
-                    self.active[client] -= 1
-                    if not self.active[client]:
-                        del self.active[client]
+            if admitted:
+                def release_task(_=None):
+                    with self.lock:
+                        self.active[client] -= 1
+                        if not self.active[client]:
+                            del self.active[client]
+
+                # The HTTP response can end before its admitted job finishes.
+                job = scope.get("state", {}).get("composition_job")
+                if job is None:
+                    release_task()
+                else:
+                    job.add_done_callback(release_task)
             if acquired_studio_preview:
                 with self.lock:
                     self.studio_previews_active = max(0, self.studio_previews_active - 1)

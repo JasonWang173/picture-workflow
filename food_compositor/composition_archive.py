@@ -4,11 +4,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from threading import Lock
+
 from PIL import Image, ImageFile
-from .archive_snapshot import ArchiveSnapshot
+
+from .archive_snapshot import ArchiveSnapshot, history_day, history_time, history_timestamp, normalize_record
+from .lifecycle import lifecycle
 from .record_cache import CatalogPending, RecordCache, read_records
 
 
@@ -17,28 +24,16 @@ OWNER_ID = re.compile(r"[0-9a-f]{64}")
 RETENTION = timedelta(days=7)
 LOGGER = logging.getLogger(__name__)
 _locks = [Lock() for _ in range(64)]
-_catalogs = RecordCache(ttl=60, max_stale=RETENTION.total_seconds())
+try:
+    _catalog_ttl = int(os.getenv("ARCHIVE_CATALOG_TTL_SECONDS", "300"))
+except ValueError:
+    _catalog_ttl = 300
+_catalogs = RecordCache(ttl=_catalog_ttl, max_stale=RETENTION.total_seconds())
 
 
-def normalize_record(record):
-    record = dict(record)
-    record.setdefault("downloaded_at", record["saved_at"])
-    record.setdefault("updated_at", record["saved_at"])
-    record.setdefault("trashed_at", record["saved_at"] if record["section"] == "trash" else None)
-    return record
-
-
-def history_time(record):
-    return record.get("downloaded_at") or record["saved_at"]
-
-
-def history_timestamp(record):
-    """Comparable UTC timestamp for directory ordering and pagination cursors."""
-    return datetime.fromisoformat(history_time(record)).astimezone(timezone.utc).isoformat(timespec="microseconds")
-
-
-def history_day(record):
-    return datetime.fromisoformat(history_time(record)).astimezone(timezone(timedelta(hours=8))).date().isoformat()
+@lru_cache(maxsize=128)
+def _snapshot(path):
+    return ArchiveSnapshot(path)
 
 
 def archive_image_metadata(image, path):
@@ -73,7 +68,7 @@ class CompositionArchive:
         self.snapshot = None
         if cache_dir is not None:
             namespace = hashlib.sha256(self._cache_key(None).encode()).hexdigest()
-            self.snapshot = ArchiveSnapshot(cache_dir / f"{namespace}.sqlite3")
+            self.snapshot = _snapshot(cache_dir / f"{namespace}.sqlite3")
 
     def _cache_key(self, owner):
         endpoint = getattr(self.bucket, "base_url", None) or getattr(self.bucket, "endpoint", "")
@@ -121,6 +116,7 @@ class CompositionArchive:
         with _locks[hash(key) % len(_locks)]:
             now = datetime.now(timezone.utc)
             previous = self._read(key)
+            lifecycle.check_shutdown()
             metadata = archive_image_metadata(image, path)
             if previous and datetime.fromisoformat(previous["expires_at"]) > now:
                 additions = {key: value for key, value in metadata.items() if key not in previous}
@@ -144,6 +140,7 @@ class CompositionArchive:
                           "downloaded_at": previous.get("downloaded_at") or now.isoformat()}
                 self._write(key, record)
                 return record
+            lifecycle.check_shutdown()
             self.bucket.put_object_from_file(key + ".jpg", str(path))
             record = {
                 "id": entry_id,
@@ -187,24 +184,33 @@ class CompositionArchive:
             return record
         return None
 
+    def synced_snapshot(self, *, refresh=False, timeout=2):
+        return _catalogs.ensure_synced(
+            self._cache_key(None), self.snapshot,
+            lambda snapshot, changes: snapshot.sync_from_oss(
+                self.bucket, self.sdk, self.prefix, RECORD_ID, OWNER_ID, changes),
+            force=refresh, timeout=timeout)
+
     def _catalog(self, owner, *, refresh=False, timeout=2):
         prefix = self.prefix if owner is None else f"{self.prefix}{owner}/"
         return _catalogs.get(self._cache_key(owner),
                              lambda old, versions: read_records(self.bucket, self.sdk, prefix, old, versions, RECORD_ID,
                                                                 valid_parent=OWNER_ID if owner is None else None),
-                             force=refresh, snapshot=self.snapshot, timeout=timeout)
+                             force=refresh, timeout=timeout)
 
     def warm(self):
         if self.snapshot is not None:
             try:
-                self._catalog(None, timeout=0)
+                self.synced_snapshot(timeout=0)
             except CatalogPending:
                 pass  # The single background reader continues without blocking startup.
             except RuntimeError:
                 LOGGER.warning("空间站目录暂时无法预热")
 
     def list(self, owner: str | None, *, refresh=False) -> list[dict]:
-        shared_catalog = owner is None or self.snapshot is not None
+        if self.snapshot is not None:
+            return self.synced_snapshot(refresh=refresh).list_records(owner, time.time())
+        shared_catalog = owner is None
         records, _ = self._catalog(None if shared_catalog else owner, refresh=refresh)
         now = datetime.now(timezone.utc)
         visible = []
@@ -291,7 +297,21 @@ class CompositionArchive:
 
     def purge_expired(self) -> None:
         now = datetime.now(timezone.utc)
+        # Do not race a cold initial LIST with a second pass that GETs every JSON.
+        if self.snapshot is not None:
+            try:
+                reader = self.synced_snapshot(timeout=0).reader()
+            except CatalogPending:
+                return
+        else:
+            reader = nullcontext()
+        with reader as db:
+            self._purge_objects(now, db)
+
+    def _purge_objects(self, now, db):
         for obj in self.sdk.ObjectIteratorV2(self.bucket, prefix=self.prefix):
+            if lifecycle.is_shutting_down():
+                break
             relative = obj.key[len(self.prefix):]
             owner, _, filename = relative.partition("/")
             if not OWNER_ID.fullmatch(owner) or not RECORD_ID.fullmatch(filename.rsplit(".", 1)[0]):
@@ -301,9 +321,14 @@ class CompositionArchive:
             try:
                 if filename.endswith(".json"):
                     etag = getattr(obj, "etag", None)
-                    cached = _catalogs.peek(self._cache_key(None), relative[:-5], etag=etag) if etag else None
-                    if cached and datetime.fromisoformat(cached["expires_at"]) > now:
-                        continue
+                    if db is not None and etag:
+                        if db.execute("SELECT 1 FROM records WHERE id=? AND etag=? AND expires_at_ts>?",
+                                      (relative[:-5], etag, now.timestamp())).fetchone():
+                            continue
+                    elif etag:
+                        cached = _catalogs.peek(self._cache_key(None), relative[:-5], etag=etag)
+                        if cached and datetime.fromisoformat(cached["expires_at"]) > now:
+                            continue
                     with _locks[hash(key) % len(_locks)]:
                         record = self._read(key)
                         if record and datetime.fromisoformat(record["expires_at"]) <= now:

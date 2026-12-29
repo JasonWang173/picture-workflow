@@ -1,0 +1,45 @@
+# Merge into the existing TLS server for cwb.ainiankj.com. Keep its certificate,
+# authentication and site-specific timeout values. The defaults below allow long uploads.
+root /opt/picture-workflow/web/dist;
+gzip on;
+gzip_vary on;
+gzip_comp_level 5;
+gzip_min_length 1024;
+gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+client_max_body_size 9g;
+client_body_timeout 1800s;
+proxy_connect_timeout 60s;
+proxy_read_timeout 1800s;
+proxy_send_timeout 1800s;
+proxy_http_version 1.1;
+proxy_request_buffering off;
+proxy_buffering off;
+proxy_set_header Host $host;
+proxy_set_header X-Real-IP $remote_addr;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+
+location ^~ /assets/ {
+    alias /opt/picture-workflow/web/dist/assets/;
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+}
+
+location = /login-hero-burger.jpg {
+    try_files $uri =404;
+    add_header Cache-Control "public, max-age=86400";
+}
+
+location ~* ^/[^/]+\.(jpg|jpeg|png|webp|svg|ico|avif|gif)$ {
+    try_files $uri =404;
+    add_header Cache-Control "public, max-age=86400";
+}
+
+location = /api/internal/diagnostics { return 404; }
+location ^~ /api/ {
+    proxy_pass http://127.0.0.1:8000;
+}
+
+location / {
+    proxy_pass http://127.0.0.1:8000;
+}

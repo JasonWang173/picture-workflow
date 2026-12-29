@@ -36,6 +36,7 @@ from .activity import foreground_work
 from .cancellation import CompositionCancelled, cancellation_scope
 from .execution import composition_result, submit_composition, worker_count
 from .image_conversion import capabilities as image_capabilities
+from .lifecycle import ServiceShuttingDown, lifecycle
 from .storage_guard import StorageFull, ensure_space
 from .studio_compression import EXTENSIONS, check_output_size, target_kb
 from .studio_progress import load_items, stage_items
@@ -302,13 +303,22 @@ class StudioJobs:
         with self._runner_lock:
             self._shutting_down = False
 
-    async def shutdown(self) -> None:
-        """Gracefully wait for any detached background batch runners on app shutdown."""
+    def active_count(self) -> int:
+        with self._runner_lock:
+            return len(self._bg_tasks)
+
+    def begin_shutdown(self) -> None:
         with self._runner_lock:
             self._shutting_down = True
+
+    async def shutdown(self, timeout: float = 12.0) -> None:
+        self.begin_shutdown()
+        with self._runner_lock:
             tasks = list(self._bg_tasks)
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+            if pending:
+                LOGGER.warning("仍有 %d 个模板工坊批次尚未退出", len(pending))
 
     @property
     def tmp_root(self) -> Path:
@@ -502,7 +512,7 @@ class StudioJobs:
         return logo_paths, temp_assets, font_specs, fallback_font
 
     def _summarize_state(self, batch_id: str, state: dict[str, Any], *,
-                         since: int | None = None, summary: bool = False) -> dict[str, Any]:
+                         since: Optional[int] = None, summary: bool = False) -> dict[str, Any]:
         revision = state.get("revision", 0)
         delta = since is not None and 0 < since <= revision and not summary
         items_dict: dict[str, dict[str, Any]] = state.get("items", {})
@@ -597,6 +607,7 @@ class StudioJobs:
 
     def _schedule_runner(self, batch_id: str) -> bool:
         """Schedule a detached asyncio task so HTTP upload slots release immediately."""
+        lifecycle.require_running()
         runner_token = uuid.uuid4().hex
         with self._runner_lock:
             if self._shutting_down or batch_id in self._running:
@@ -634,7 +645,12 @@ class StudioJobs:
         futures: dict[Future[dict[str, Any]], int] = {}
         pool_retried: set[int] = set()
 
+        def check_shutdown():
+            if self._shutting_down or lifecycle.is_shutting_down():
+                raise ServiceShuttingDown()
+
         def check_cancel() -> None:
+            check_shutdown()
             if cancel_marker.exists():
                 raise CompositionCancelled("任务已取消")
 
@@ -731,6 +747,7 @@ class StudioJobs:
         try:
             with foreground_work():
                 while True:
+                    check_shutdown()
                     if cancel_marker.exists():
                         for fut in list(futures):
                             fut.cancel()
@@ -739,6 +756,7 @@ class StudioJobs:
                     capacity = max(1, worker_count()) - len(futures)
                     claimed = claim_next_items(capacity)
                     for idx, item, recipe, logo_snaps, uploaded_assets in claimed:
+                        check_shutdown()
                         try:
                             item_override = item.get("override")
                             logo_paths, temp_assets, font_specs, fallback_font = self._resolve_recipe_resources(
@@ -776,6 +794,8 @@ class StudioJobs:
                                 retry_broken_pool=False,  # share one retry with result() failures
                             )
                             futures[fut] = idx
+                        except ServiceShuttingDown:
+                            raise
                         except BrokenProcessPool as exc:
                             # Use the same ownership, cancellation and per-index checks as result().
                             failed = Future()
@@ -831,6 +851,20 @@ class StudioJobs:
                     completed, _ = wait(futures, timeout=0.1, return_when=FIRST_COMPLETED)
                     if completed:
                         record_completions([(futures.pop(fut), fut) for fut in completed])
+        except ServiceShuttingDown:
+            for future in futures:
+                future.cancel()
+            record_completions([(idx, fut) for fut, idx in futures.items() if fut.done() and not fut.cancelled()])
+            futures.clear()
+            with self._runner_lock:
+                if self._running.get(batch_id) == runner_token:
+                    with self.lock(batch_id):
+                        state = self._read_state(batch_dir)
+                        for item in state["items"].values():
+                            if item["status"] in {"queued", "processing"}:
+                                item.update(status="failed", error="服务重启导致处理中断，请重试")
+                        state.update(status="failed", error="服务重启导致该批次中断，请重新上传处理", finished_at=_utc_now())
+                        self._write_state(batch_dir, state)
         except Exception as exc:
             LOGGER.exception("模板工坊批处理运行异常：%s", batch_id)
             with self._runner_lock:
@@ -852,8 +886,9 @@ class StudioJobs:
                 if cancel_marker.exists():
                     for fut in futures:
                         fut.cancel()
-                wait(futures)
-                record_completions([(idx, fut) for fut, idx in futures.items()])
+                while not (self._shutting_down or lifecycle.is_shutting_down()) and any(not f.done() for f in futures):
+                    wait(futures, timeout=.1)
+                record_completions([(idx, fut) for fut, idx in futures.items() if fut.done()])
             with self._runner_lock:
                 is_owner = self._running.get(batch_id) == runner_token
                 if is_owner and cancel_marker.exists():
@@ -1064,7 +1099,7 @@ class StudioJobs:
 
         # -------------------- Public Logo Library --------------------
         @router.get("/logos")
-        def list_logos(category: str | None = None) -> JSONResponse:
+        def list_logos(category: Optional[str] = None) -> JSONResponse:
             return JSONResponse(
                 {"logos": self.store.list_logos(category=category)},
                 headers={"Cache-Control": "private, no-store"},
@@ -1173,7 +1208,7 @@ class StudioJobs:
 
         # -------------------- Team Recipe Library --------------------
         @router.get("/recipes")
-        def list_recipes(business_tag: str | None = None) -> JSONResponse:
+        def list_recipes(business_tag: Optional[str] = None) -> JSONResponse:
             return JSONResponse(
                 {"recipes": self.store.list_recipes(business_tag=business_tag)},
                 headers={"Cache-Control": "private, no-store"},
@@ -1743,7 +1778,7 @@ class StudioJobs:
             return JSONResponse(summary, headers={"Cache-Control": "private, no-store"})
 
         @router.get("/batches/{batch_id}")
-        def get_batch_status(batch_id: str, request: Request, since: int | None = None,
+        def get_batch_status(batch_id: str, request: Request, since: Optional[int] = None,
                              summary: bool = False, restore: bool = False) -> JSONResponse:
             batch_dir, state = self._owned_state(batch_id, request)
             result = self._summarize_state(batch_id, state, since=since, summary=summary)
@@ -1889,7 +1924,7 @@ class StudioJobs:
             batch_id: str,
             request: Request,
             background_tasks: BackgroundTasks,
-            indices: str | None = None,
+            indices: Optional[str] = None,
             check: bool = False,
         ) -> Response:
             batch_dir, state = self._owned_state(batch_id, request)

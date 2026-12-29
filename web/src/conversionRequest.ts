@@ -36,10 +36,37 @@ export async function conversionResponse(response: Response) {
   return payload
 }
 
+const maxGroupBytes = 8 * 1024 ** 2
+const maxGroupFiles = 32
+type UploadPart = { index: number; file: File }
+
+function uploadGroups(files: File[]) {
+  const groups: UploadPart[][] = []
+  let group: UploadPart[] = []
+  let bytes = 0
+  files.forEach((file, i) => {
+    if (group.length && (group.length >= maxGroupFiles || bytes + file.size > maxGroupBytes)) {
+      groups.push(group)
+      group = []
+      bytes = 0
+    }
+    group.push({ file, index: i + 1 })
+    bytes += file.size
+  })
+  if (group.length) groups.push(group)
+  return groups
+}
+
+function transientUploadFailure(error: unknown) {
+  return error instanceof ConversionRequestError
+    ? [0, 408, 429, 500, 502, 503, 504].includes(error.status)
+    : error instanceof TypeError || (error instanceof DOMException && error.name === 'TimeoutError')
+}
+
 export class ConversionTask {
   constructor(public id: string | null = null) {}
   requestedCancel = false
-  private uploadRequest: XMLHttpRequest | null = null
+  private uploads = new Set<XMLHttpRequest>()
   private pendingCancel: Promise<void> | null = null
 
   async upload(files: File[], outputFormat: ConversionFormat | ConversionOptions, onProgress: (value: UploadProgress) => void, onReserved?: (id: string) => void) {
@@ -48,54 +75,122 @@ export class ConversionTask {
     this.id = reserve.id
     onReserved?.(reserve.id)
     if (this.requestedCancel) { await this.cancel(); return this.id! }
-    const body = new FormData()
-    body.set('job', this.id!)
+    const base = `/api/converter/${reserve.id}`
     const options = typeof outputFormat === 'string' ? { format: outputFormat } : outputFormat
-    body.set('output_format', options.format)
-    if (options.quality !== undefined) body.set('quality', String(options.quality))
-    if (options.background !== undefined) body.set('background', options.background)
-    files.forEach((file) => body.append('files', file))
+    const groups = uploadGroups(files)
+    const total = files.reduce((sum, file) => sum + file.size, 0)
+    let loaded = 0
+    let nextGroup = 0
+    let stopped = false
+    const sendGroup = async (group: UploadPart[]) => {
+      const bytes = group.reduce((sum, part) => sum + part.file.size, 0)
+      let reported = 0
+      const report = (count: number) => {
+        if (this.requestedCancel || stopped || count <= reported) return
+        const current = Math.min(count, bytes)
+        loaded += current - reported
+        reported = current
+        onProgress({ loaded, total, preparing: loaded === total })
+      }
+      let remaining = group
+      for (let attempt = 0; !this.requestedCancel && !stopped; attempt++) {
+        try {
+          if (attempt) {
+            const status = await conversionResponse(await apiFetch(`${base}/uploads`, { signal: AbortSignal.timeout(15_000) }))
+            const received = new Set<number>(status.received)
+            remaining = group.filter(part => !received.has(part.index))
+            if (this.requestedCancel || stopped) return
+            if (!remaining.length) { report(bytes); return }
+          }
+          const body = new Blob(remaining.map(part => part.file))
+          const indices = remaining.map(part => part.index).join(',')
+          await this.put(`${base}/file-groups?indices=${indices}`, body, n => report(bytes - body.size + n))
+          report(bytes)
+          return
+        } catch (error) {
+          if (this.requestedCancel || stopped) return
+          const conflict = error instanceof ConversionRequestError && error.status === 409
+          if (attempt >= 2 || (!conflict && !transientUploadFailure(error))) throw error
+        }
+      }
+    }
+    const worker = async () => {
+      while (nextGroup < groups.length && !this.requestedCancel && !stopped) {
+        await sendGroup(groups[nextGroup++])
+      }
+    }
+    try {
+      onProgress({ loaded, total, preparing: false })
+      await this.postUploadStep(`${base}/plan`, JSON.stringify({
+        output_format: options.format, quality: options.quality ?? 95, background: options.background ?? '#ffffff',
+        files: files.map(file => ({ name: file.name, bytes: file.size })),
+      }))
+      await Promise.all([worker(), worker()])
+      await this.postUploadStep(`${base}/upload-complete`)
+    } catch (error) {
+      stopped = true
+      this.abortUploads()
+      if (!this.requestedCancel) throw error
+    }
+    if (this.pendingCancel) await this.pendingCancel
+    return reserve.id
+  }
+
+  // These steps are idempotent. A lost response must not reserve a new job
+  // or resend the photos when the server already accepted the last group.
+  private async postUploadStep(url: string, body?: string) {
+    for (let attempt = 0; !this.requestedCancel; attempt++) {
+      try {
+        await conversionResponse(await apiFetch(url, {
+          method: 'POST', signal: AbortSignal.timeout(30_000),
+          ...(body && { headers: { 'Content-Type': 'application/json' }, body }),
+        }))
+        return
+      } catch (error) {
+        if (attempt >= 2 || !transientUploadFailure(error)) throw error
+      }
+    }
+  }
+
+  private async put(url: string, body: Blob, progress: (bytes: number) => void) {
+    const xhr = new XMLHttpRequest()
+    this.uploads.add(xhr)
     try {
       await new Promise<void>((resolve, reject) => {
-        const xhr = new XMLHttpRequest()
-        this.uploadRequest = xhr
         let settled = false
-        let finishedUpload = false
-        const fail = (message: string) => { if (!settled) { settled = true; reject(new Error(message)) } }
-        xhr.open('POST', '/api/converter/upload')
+        const fail = (error: Error) => { settled = true; reject(error) }
+        xhr.open('PUT', url)
         xhr.responseType = 'json'
         xhr.timeout = 30 * 60 * 1000
-        xhr.upload.onprogress = (event) => {
-          if (!settled && !finishedUpload) onProgress({ loaded: event.loaded, total: event.lengthComputable ? event.total : null, preparing: false })
-        }
-        xhr.upload.onload = () => { if (!settled) { finishedUpload = true; onProgress({ loaded: 0, total: null, preparing: true }) } }
-        xhr.onerror = () => fail('图片上传时网络中断，请重试')
-        xhr.onabort = () => fail('上传已取消')
-        xhr.ontimeout = () => fail('图片上传超时，请重试')
+        xhr.upload.onprogress = event => { if (!settled) progress(event.loaded) }
+        xhr.upload.onload = () => { if (!settled) progress(body.size) }
+        xhr.onerror = () => fail(new ConversionRequestError(0, '图片上传时网络中断，请重试'))
+        xhr.onabort = () => fail(new Error('上传已取消'))
+        xhr.ontimeout = () => fail(new ConversionRequestError(408, '图片上传超时，请重试'))
         xhr.onload = () => {
           if (settled) return
           if (xhr.status < 200 || xhr.status >= 300) {
-            fail(typeof xhr.response?.detail === 'string' ? xhr.response.detail : `转换上传失败（${xhr.status}）`)
+            fail(new ConversionRequestError(xhr.status, typeof xhr.response?.detail === 'string'
+              ? xhr.response.detail : `转换上传失败（${xhr.status}）`))
             return
           }
           settled = true
           resolve()
         }
-        onProgress({ loaded: 0, total: null, preparing: false })
         sendUpload(xhr, body)
       })
-    } catch (error) {
-      if (!this.requestedCancel) throw error
-      await this.cancel()
     } finally {
-      this.uploadRequest = null
+      this.uploads.delete(xhr)
     }
-    return this.id!
+  }
+
+  private abortUploads() {
+    for (const xhr of this.uploads) xhr.abort()
   }
 
   cancel(): Promise<void> {
     this.requestedCancel = true
-    this.uploadRequest?.abort()
+    this.abortUploads()
     if (!this.id) return Promise.resolve()
     if (this.pendingCancel) return this.pendingCancel
     this.pendingCancel = apiFetch(`/api/converter/${this.id}/cancel`, { method: 'POST', signal: AbortSignal.timeout(15_000) })

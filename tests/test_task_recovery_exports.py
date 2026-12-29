@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import time
 import unittest
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
@@ -295,6 +297,66 @@ class RecoveryExportTest(unittest.TestCase):
         self.assertFalse(self.client.post(self.base + '/reconnect').json()['ready_to_start'])
         self.assertEqual(self.client.put(self.base + '/files/products/1', content=self.source).status_code, 409)
 
+    def test_lease_protects_selected_files_without_blocking_same_bucket(self):
+        self.finished()
+        self.release.clear()
+        started = Event()
+        save = self.save
+
+        def slow_save(*args, **kwargs):
+            started.set()
+            return save(*args, **kwargs)
+
+        with patch.object(server, '_batch_locks', [server._batch_locks[0]]), \
+                patch.object(self, 'save', side_effect=slow_save), ThreadPoolExecutor(2) as callers:
+            try:
+                self.assertEqual(self.start_export(ids=['000000001']).status_code, 202)
+                self.assertTrue(started.wait(3))
+                lease, = self.directory.glob('export-*.lease')
+                self.assertEqual(json.loads(lease.read_text('utf-8'))['ids'], ['000000001'])
+                status = server._read_batch_status(self.directory)
+                name = status['images'][0]['name']
+                read = callers.submit(self.client.get, self.base + '/' + name)
+                self.assertEqual(read.result(timeout=2).content, self.source)
+                deletion = callers.submit(self.client.delete, self.base + '/images/000000001')
+                self.assertEqual(deletion.result(timeout=2).status_code, 409)
+                other = self.client.post('/api/batches/reserve').json()['batch_id']
+                plan = {'mode': 'overlay', 'size': '32x48', 'products': [{'name': 'one.jpg', 'bytes': len(self.source)}],
+                        'templates': [{'name': 'two.jpg', 'bytes': len(self.source)}]}
+                other_base = f'/api/batches/{other}'
+                posted = callers.submit(self.client.post, other_base + '/upload-plan', json=plan)
+                self.assertEqual(posted.result(timeout=2).status_code, 200)
+                sent = callers.submit(self.client.put, other_base + '/files/products/1', content=self.source)
+                self.assertEqual(sent.result(timeout=2).status_code, 200)
+                server._write_batch_status(self.directory, {**status, 'finished_at': '2020-01-01T00:00:00+00:00'})
+                with patch.dict('os.environ', {'OSS_BUCKET': ''}), patch.object(server, '_OSS_BUCKET', None), \
+                        patch.object(server.studio_jobs, 'purge'):
+                    server._purge_composition_storage()
+                self.assertTrue(lease.exists())
+            finally:
+                self.release.set()
+            self.wait_stage('ready')
+            self.assertFalse(lease.exists())
+            self.assertEqual(self.client.delete(self.base + '/images/000000001').status_code, 200)
+
+    def test_shutdown_interrupts_export_and_cleans_temporary_zip_and_lease(self):
+        self.finished(12)
+        self.release.clear()
+        self.start_export()
+        self.wait_stage('archiving')
+        self.jobs.shutdown_event.set()
+        self.release.set()
+        self.jobs.shutdown(timeout=2)
+        state = self.wait_stage('failed')
+        self.assertIn('服务重启', state['error'])
+        self.assertFalse(list(self.directory.glob('download-*')))
+        self.assertFalse(list(self.directory.glob('export-*.lease')))
+        self.assertEqual(len(list((self.directory/'outputs').iterdir())), 12)
+        stale = self.directory/'export-old.lease'
+        stale.touch()
+        server._fail_interrupted_batches()
+        self.assertFalse(stale.exists())
+
     def test_export_queue_is_bounded(self):
         self.finished()
         self.release.clear()
@@ -303,6 +365,10 @@ class RecoveryExportTest(unittest.TestCase):
             self.assertEqual(self.start_export().status_code, 202)
         self.ticket = 'e' * 32
         self.assertEqual(self.start_export().status_code, 429)
+        for method in ('GET', 'POST'):
+            response = self.client.request(method, self.base + '/download')
+            self.assertEqual(response.status_code, 429)
+            self.assertEqual(response.headers['retry-after'], '3')
         self.release.set()
 
 

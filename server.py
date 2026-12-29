@@ -17,13 +17,14 @@ import base64
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from typing import Annotated, Literal, Optional
 from urllib.parse import quote
-from concurrent.futures import CancelledError, ThreadPoolExecutor, wait, FIRST_COMPLETED, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import asynccontextmanager, contextmanager, suppress
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 import time
 
 from fastapi import APIRouter, BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -38,14 +39,19 @@ from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.routing import get_route_path
 
-from food_compositor import compose
+from food_compositor import compose, composition_archive
+from food_compositor.diagnostics import EventLoopMonitor, LockWaitTracker, TrackedLock, collect_diagnostics, format_diag_line
 from food_compositor.account_api import check_origin, create_account_router, current_account
 from food_compositor.accounts import AccountStore, accounts_path
 from food_compositor.composition_archive import CompositionArchive, OWNER_ID, RECORD_ID, history_time, history_day, history_timestamp
+from food_compositor.archive_snapshot import (
+    folder_name as _archive_folder_name, owner_username as _archive_record_owner_username, recent_timestamp,
+)
 from food_compositor.archive_thumbs import ArchiveThumbCache, archive_thumb_key
 from food_compositor.db_backup import DailyBackupScheduler
 from food_compositor.naming_api import create_naming_router
 from food_compositor.naming_store import NamingStore
+from food_compositor.lifecycle import RESTART, ServiceShuttingDown, lifecycle
 from food_compositor.execution import submit_composition, worker_count, estimate_memory, shutdown_executor
 from food_compositor.record_cache import CatalogPending, RecordCache, read_records
 from food_compositor.request_limits import RequestLimits
@@ -94,7 +100,9 @@ account_store = AccountStore(accounts_path())
 naming_store = NamingStore()
 _db_backup_scheduler = DailyBackupScheduler()
 BEIJING_TIME = timezone(timedelta(hours=8))
-_batch_locks = [Lock() for _ in range(64)]
+_lock_wait = LockWaitTracker()
+_loop_monitor = EventLoopMonitor()
+_batch_locks = [TrackedLock(_lock_wait) for _ in range(64)]
 _OSS_BUCKET = None
 _TEMPLATE_ID_RE = re.compile(r"[0-9a-f]{16}")
 _template_cache = RecordCache()
@@ -117,32 +125,63 @@ MAX_UPLOAD_GROUP_BYTES = 8 * 1024 * 1024
 THUMBNAIL_MAX_EDGE = 360
 BATCH_ROOT.mkdir(parents=True, exist_ok=True)
 LOGGER = logging.getLogger(__name__)
-export_jobs = ExportJobs()
+job_manager = lifecycle
+export_jobs = ExportJobs(lifecycle.shutdown_event)
+
+def _diagnostics():
+    snapshot = collect_diagnostics(BATCH_ROOT, composition_archive._catalogs, _template_cache,
+                                   _loop_monitor, _lock_wait, lifecycle)
+    snapshot["jobs"].update(studio=studio_jobs.active_count(), exports=export_jobs.active_count())
+    return snapshot
+
+
+async def _diagnostics_loop():
+    while True:
+        await asyncio.sleep(300)
+        try:
+            logging.getLogger("uvicorn.error").info(format_diag_line(await run_in_threadpool(_diagnostics)))
+        except Exception:
+            LOGGER.warning("运行诊断采样失败", exc_info=True)
+
+
+def _local_diagnostics(request):
+    if not request.client or any(name in request.headers for name in ("X-Forwarded-For", "X-Real-IP", "Forwarded")):
+        return False
+    try:
+        return ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
+
 
 @asynccontextmanager
 async def lifespan(app):
-    _fail_interrupted_batches()
+    lifecycle.startup()
     studio_jobs.startup()
-    studio_jobs.purge(interrupted=True)
-    export_jobs.interrupted(BATCH_ROOT)
-    cleanup = asyncio.create_task(_archive_cleanup_loop())
-    conversion_cleanup = asyncio.create_task(conversion_jobs.cleanup_loop())
-    gallery_warmup = asyncio.create_task(_idle_gallery_loop())
+    export_jobs.startup()
+    loops = []
     try:
+        _fail_interrupted_batches()
+        studio_jobs.purge(interrupted=True)
+        export_jobs.interrupted(BATCH_ROOT)
+        await run_in_threadpool(conversion_jobs.purge, True)
+        loops = [asyncio.create_task(task) for task in (
+            _archive_cleanup_loop(), conversion_jobs.cleanup_loop(), _idle_gallery_loop(),
+            _loop_monitor.run(), _diagnostics_loop())]
         yield
     finally:
-        cleanup.cancel()
-        conversion_cleanup.cancel()
-        gallery_warmup.cancel()
-        with suppress(asyncio.CancelledError):
-            await cleanup
-        with suppress(asyncio.CancelledError):
-            await conversion_cleanup
-        with suppress(asyncio.CancelledError):
-            await gallery_warmup
-        await studio_jobs.shutdown()
-        await run_in_threadpool(export_jobs.shutdown)
-        await run_in_threadpool(shutdown_executor)
+        lifecycle.begin_shutdown()
+        studio_jobs.begin_shutdown()
+        deadline = time.monotonic() + 20
+        try:
+            for task in loops:
+                task.cancel()
+            if loops:
+                await asyncio.wait(loops, timeout=1)
+            await asyncio.gather(asyncio.to_thread(lifecycle.wait_and_shutdown, 12),
+                                 studio_jobs.shutdown(timeout=12), asyncio.to_thread(export_jobs.shutdown, 8))
+        finally:
+            await asyncio.to_thread(shutdown_executor, wait_timeout=max(0, min(10, deadline - time.monotonic())))
+            lifecycle.restore_signals()
 
 
 class RequireAccount:
@@ -154,6 +193,11 @@ class RequireAccount:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = get_route_path(scope)
+            if path == "/api/internal/diagnostics":
+                if not _local_diagnostics(Request(scope)):
+                    return await JSONResponse({"detail": "Not Found"}, status_code=404,
+                                              headers={"Cache-Control": "private, no-store"})(scope, receive, send)
+                return await self.app(scope, receive, send)
             if path.startswith("/api/") and not path.startswith("/api/auth/") and path not in {"/api/health", "/api/ready"}:
                 request = Request(scope)
                 account = await run_in_threadpool(current_account, account_store, request)
@@ -195,12 +239,12 @@ app.add_middleware(
 app.add_middleware(RequireAccount)
 
 
-def _safe_upload_suffix(filename: str | None, default: str) -> str:
+def _safe_upload_suffix(filename: Optional[str], default: str) -> str:
     suffix = Path(filename or "").suffix.lower()
     return suffix if suffix in {".jpg", ".jpeg", ".png", ".webp"} else default
 
 
-def _repair_latin1_utf8(value: str | None) -> str | None:
+def _repair_latin1_utf8(value: Optional[str]) -> Optional[str]:
     """Undo latin-1 mojibake for UTF-8 form text and header filenames.
 
     Some multipart parsers decode text fields as latin-1; re-encode and
@@ -214,12 +258,12 @@ def _repair_latin1_utf8(value: str | None) -> str | None:
         return value
 
 
-def _uploaded_dish_name(filename: str | None) -> str:
+def _uploaded_dish_name(filename: Optional[str]) -> str:
     name = (_repair_latin1_utf8(filename) or "").replace("\\", "/").rsplit("/", 1)[-1]
     return Path(name).stem.strip() or "美食"
 
 
-def _request_username(request: Request) -> str | None:
+def _request_username(request: Request) -> Optional[str]:
     account = getattr(request.state, "account", None) or current_account(account_store, request)
     return account["username"] if account else None
 
@@ -245,7 +289,7 @@ def _composition_filename(created_at: datetime, index: int, dish: str, sequence_
     return f"{date}-{index:0{sequence_width}d}-{safe_dish or '美食'}.jpg"
 
 
-def _parse_manual_slot(raw: str | None) -> tuple[float, float, float, float] | None:
+def _parse_manual_slot(raw: Optional[str]) -> tuple[float, float, float, float] | None:
     """Parse a normalized ``x,y,w,h`` rectangle drawn on the template preview."""
     if raw is None or not raw.strip():
         return None
@@ -301,7 +345,7 @@ def _oss_bucket():
     return _OSS_BUCKET
 
 
-def _workspace_owner(request: Request, response: Response | None = None) -> str | None:
+def _workspace_owner(request: Request, response: Response | None = None) -> Optional[str]:
     username = _request_username(request)
     return hashlib.sha256(f"account:{username}".encode("ascii")).hexdigest() if username else None
 
@@ -319,6 +363,8 @@ def _composition_archive():
     except CatalogPending as exc:
         raise HTTPException(status_code=503, detail="合成记录目录正在同步，稍后自动更新",
                             headers={"Retry-After": "5"}) from exc
+    except ServiceShuttingDown:
+        raise
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="合成记录读取超时，请稍后重试") from exc
 
@@ -343,6 +389,8 @@ def _purge_composition_storage() -> None:
             if not directory.is_dir() or directory.is_symlink() or directory.resolve() != root / batch_id:
                 continue
             with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+                if any(directory.glob("export-*.lease")):
+                    continue
                 if not _batch_status_path(directory).exists():
                     if now.timestamp() - directory.stat().st_mtime > retention.total_seconds():
                         shutil.rmtree(directory)
@@ -396,7 +444,13 @@ def _idle_gallery_records():
     try:
         with _composition_archive() as archive:
             idle_gallery.source_namespace = archive._cache_key(None)
-            return gallery_sources.enrich(archive.list(None))
+            if archive.snapshot is not None:
+                now = datetime.now(BEIJING_TIME)
+                records = archive.synced_snapshot().query_idle_gallery_days(
+                    now.timestamp(), now.date().isoformat(), (now.date() - timedelta(days=1)).isoformat())
+            else:
+                records = archive.list(None)
+            return gallery_sources.enrich(records)
     except HTTPException as exc:
         if isinstance(exc.__cause__, CatalogPending):
             raise exc.__cause__
@@ -433,7 +487,7 @@ async def _idle_gallery_loop():
 
 
 @app.get('/api/idle-gallery')
-def idle_gallery_catalog(offset: int = 0, limit: int = 36, orientation: str | None = None):
+def idle_gallery_catalog(offset: int = 0, limit: int = 36, orientation: Optional[str] = None):
     if offset < 0 or not 1 <= limit <= 60:
         raise HTTPException(400, '图片页码不正确')
     if orientation not in {None, 'landscape', 'portrait'}:
@@ -518,6 +572,18 @@ def _generate_thumbnail(source: Path, destination: Path) -> bool:
         return False
 
 
+_thumbnail_slots = BoundedSemaphore(2)
+_thumbnail_locks = [Lock() for _ in range(64)]
+
+
+def _bounded_thumbnail(source, destination):
+    with _thumbnail_slots:
+        if source.stat().st_size > 2 * 1024 ** 2:
+            return submit_composition(_generate_thumbnail, source, destination,
+                                      estimated_bytes=estimate_memory(source, None, (360, 360))).result()
+        return _generate_thumbnail(source, destination)
+
+
 async def _write_upload(
     upload: UploadFile,
     destination: Path,
@@ -539,6 +605,7 @@ async def _write_upload(
             while True:
                 if cancel_marker is not None and cancel_marker.exists():
                     raise CompositionCancelled('任务已取消')
+                lifecycle.require_running()
                 chunk = await upload.read(1024 * 1024)
                 if not chunk:
                     break
@@ -610,6 +677,9 @@ def _fail_interrupted_batches() -> None:
     """Mark batches that were still running when the service last stopped."""
     if not BATCH_ROOT.is_dir():
         return
+    for lease in BATCH_ROOT.glob("*/export-*.lease"):
+        if re.fullmatch(r"[0-9a-f]{12}", lease.parent.name) and not lease.parent.is_symlink():
+            lease.unlink(missing_ok=True)
     for status_path in BATCH_ROOT.glob("*/status.json"):
         try:
             payload = json.loads(status_path.read_text(encoding="utf-8"))
@@ -630,6 +700,13 @@ def _fail_interrupted_batches() -> None:
                 BatchJournal(status_path.parent).path.unlink(missing_ok=True)
 
 
+
+
+@app.get("/api/internal/diagnostics", include_in_schema=False)
+def internal_diagnostics(request: Request):
+    if not _local_diagnostics(request):
+        raise HTTPException(404, "Not Found")
+    return JSONResponse(_diagnostics(), headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/api/health")
@@ -669,7 +746,7 @@ def list_templates(response: Response, refresh: bool = False) -> dict[str, objec
 def _persist_template_file(
     source_path: Path,
     *,
-    name: str | None = None,
+    name: Optional[str] = None,
     source: str = "upload",
 ) -> dict[str, object]:
     """Persist an existing image file into the shared template library and refresh cache."""
@@ -680,7 +757,7 @@ def _persist_template_file(
     temp_dir = Path(tempfile.mkdtemp(prefix="template-save-"))
     try:
         thumb_path = temp_dir / f"{template_id}_thumb.jpg"
-        has_thumb = _generate_thumbnail(source_path, thumb_path)
+        has_thumb = _bounded_thumbnail(source_path, thumb_path)
         object_key = f"{OSS_PREFIX}{template_id}{suffix}"
         thumb_key = f"{OSS_PREFIX}{template_id}_thumb.jpg"
         record: dict[str, object] = {
@@ -726,7 +803,7 @@ async def save_template(
         repaired_name = _repair_latin1_utf8(name)
         repaired_filename = _repair_latin1_utf8(template.filename)
         clean_name = (repaired_name or Path(repaired_filename or "未命名模板").stem).strip()[:80] or "未命名模板"
-        has_thumb = await run_in_threadpool(_generate_thumbnail, destination, thumb_path)
+        has_thumb = await run_in_threadpool(_bounded_thumbnail, destination, thumb_path)
         object_key = f"{OSS_PREFIX}{template_id}{suffix}"
         thumb_key = f"{OSS_PREFIX}{template_id}_thumb.jpg"
         record: dict[str, object] = {
@@ -791,6 +868,11 @@ def get_template_thumbnail(background_tasks: BackgroundTasks, template_id: str) 
         raise HTTPException(status_code=404, detail="模板不存在")
     bucket = _oss_bucket()
     oss2 = _oss_sdk()
+    with _thumbnail_locks[hash(template_id) % len(_thumbnail_locks)]:
+        return _load_template_thumbnail(background_tasks, template_id, bucket, oss2, record)
+
+
+def _load_template_thumbnail(background_tasks, template_id, bucket, oss2, record):
     thumb_key = str(record.get("thumb_key") or f"{OSS_PREFIX}{template_id}_thumb.jpg")
     try:
         return StreamingResponse(bucket.get_object(thumb_key), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
@@ -806,7 +888,7 @@ def get_template_thumbnail(background_tasks: BackgroundTasks, template_id: str) 
     thumb_path = temp_dir / f"{template_id}_thumb.jpg"
     try:
         bucket.get_object_to_file(object_key, str(source_path))
-        if _generate_thumbnail(source_path, thumb_path):
+        if _bounded_thumbnail(source_path, thumb_path):
             bucket.put_object_from_file(thumb_key, str(thumb_path))
             return FileResponse(thumb_path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
     except oss2.exceptions.OssError:
@@ -869,6 +951,7 @@ async def create_composition(
     quality: Annotated[int, Form()] = 100,
     slot: Annotated[Optional[str], Form()] = None,
 ) -> FileResponse:
+    lifecycle.require_running()
     size = _validate_output_size(size)
     if mode not in {"auto", "overlay", "cutout", "template_replace"}:
         raise HTTPException(status_code=400, detail="合成方式必须是 auto、overlay、cutout 或 template_replace")
@@ -908,6 +991,9 @@ async def create_composition(
         raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ServiceShuttingDown:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise HTTPException(503, RESTART) from None
     except Exception:
         LOGGER.exception("单张合成失败")
         raise HTTPException(status_code=500, detail="合成失败，请稍后重试") from None
@@ -1014,7 +1100,6 @@ batch_router = APIRouter(route_class=BatchUploadRoute)
 
 @batch_router.post("/api/compose-batch")
 async def create_batch_composition(
-    background_tasks: BackgroundTasks,
     request: Request,
     batch_id: Annotated[Optional[str], Form(description="上传前预留的任务编号")] = None,
     products: Annotated[Optional[list[UploadFile]], File(description="商品图片文件夹或多选图片")] = None,
@@ -1029,6 +1114,7 @@ async def create_batch_composition(
     slot: Annotated[Optional[str], Form()] = None,
 ) -> JSONResponse:
     """Accept a batch upload and compose it in the background; poll /status for progress."""
+    lifecycle.require_running()
     size = _validate_output_size(size)
     if mode not in {"auto", "overlay", "cutout", "template_replace"}:
         raise HTTPException(status_code=400, detail="合成方式必须是 auto、overlay、cutout 或 template_replace")
@@ -1128,6 +1214,15 @@ async def create_batch_composition(
             "download_url": f"/api/batches/{batch_id}/download",
             "created_at": created_at.isoformat(),
             })
+        request.state.composition_job = job_manager.submit(
+            "batch-compose", _run_batch_composition,
+            batch_id,
+            mode,
+            size.strip() or "1080x1920",
+            max(0.0, min(1.0, float(outline))),
+            preserve_logo_pill,
+            max(1, min(100, int(quality))),
+        )
     except CompositionCancelled:
         status = _read_batch_status(batch_dir) or {}
         status.update(status="cancelled", error=None, finished_at=datetime.now(timezone.utc).isoformat())
@@ -1142,8 +1237,14 @@ async def create_batch_composition(
         _write_batch_status(batch_dir, status)
         shutil.rmtree(work_dir, ignore_errors=True)
         raise
-    except HTTPException:
-        if reserved:
+    except HTTPException as exc:
+        if exc.status_code == 503 and lifecycle.is_shutting_down():
+            status = _read_batch_status(batch_dir) or {}
+            status.update(status="failed", error="服务重启导致该批次中断，请重新上传合成",
+                          finished_at=datetime.now(timezone.utc).isoformat())
+            _write_batch_status(batch_dir, status)
+            shutil.rmtree(work_dir, ignore_errors=True)
+        elif reserved:
             status = _read_batch_status(batch_dir) or {}
             status.update(status="failed", error="上传未完成，请重新选择图片", finished_at=datetime.now(timezone.utc).isoformat())
             _write_batch_status(batch_dir, status)
@@ -1161,15 +1262,6 @@ async def create_batch_composition(
             shutil.rmtree(batch_dir, ignore_errors=True)
         LOGGER.exception("批量上传失败")
         raise HTTPException(status_code=500, detail="批量上传失败，请稍后重试") from None
-    background_tasks.add_task(
-        _run_batch_composition,
-        batch_id,
-        mode,
-        size.strip() or "1080x1920",
-        max(0.0, min(1.0, float(outline))),
-        preserve_logo_pill,
-        max(1, min(100, int(quality))),
-    )
     return response
 
 
@@ -1345,7 +1437,8 @@ async def _receive_batch_files(batch_id: str, kind: str, indices: list[int], req
 
 
 @app.post('/api/batches/{batch_id}/start')
-def start_progressive_batch(batch_id: str, request: Request, background_tasks: BackgroundTasks) -> dict:
+def start_progressive_batch(batch_id: str, request: Request) -> dict:
+    lifecycle.require_running()
     batch_dir = _batch_directory(batch_id)
     current = _owned_batch_status(batch_dir, request)
     submission = {'batch_id': batch_id, 'total': current['total'], 'status_url': f'/api/batches/{batch_id}/status'}
@@ -1359,7 +1452,12 @@ def start_progressive_batch(batch_id: str, request: Request, background_tasks: B
                 raise HTTPException(409, '首张商品图和模板尚未上传完成')
         if not (batch_dir / 'upload.claimed').exists():
             (batch_dir / 'upload.claimed').touch()
-            background_tasks.add_task(_run_batch_composition, batch_id, **manifest['settings'])
+            try:
+                request.state.composition_job = job_manager.submit(
+                    "batch-compose", _run_batch_composition, batch_id, **manifest['settings'])
+            except HTTPException:
+                (batch_dir / 'upload.claimed').unlink(missing_ok=True)
+                raise
     return submission
 
 
@@ -1481,7 +1579,10 @@ def _run_batch_composition(
     # decoded originals, so the admission budget and memory ceiling still apply.
     pixel_counts = {}
     cancel_marker = batch_dir / "cancel.requested"
+    interrupted = False
+
     def cancel_check():
+        lifecycle.check_shutdown()
         if cancel_marker.exists():
             raise CompositionCancelled('任务已取消')
         activity = batch_dir / 'upload.activity'
@@ -1698,6 +1799,9 @@ def _run_batch_composition(
             )
         else:
             status["status"] = "done"
+    except ServiceShuttingDown:
+        interrupted = True
+        status.update(status="failed", error="服务重启导致该批次中断，请重新上传合成")
     except CompositionCancelled:
         status.update(status="cancelling", error=None)
         _write_batch_status(batch_dir, status)
@@ -1706,13 +1810,22 @@ def _run_batch_composition(
         status["status"] = "failed"
         status["error"] = str(exc) or "批量合成失败"
     finally:
-        # A failed submit/status write must not remove inputs while workers use them.
-        if futures:
+        # Never delete inputs used by an in-flight worker.
+        while futures and not interrupted and not lifecycle.is_shutting_down():
             if cancel_marker.exists():
                 for future in futures:
                     future.cancel()
-            wait(futures)
-            for future, entry in futures.items():
+            if all(future.done() for future in futures):
+                break
+            wait(futures, timeout=.1)
+        if futures and (interrupted or lifecycle.is_shutting_down()):
+            interrupted = True
+            status.update(status="failed", error="服务重启导致该批次中断，请重新上传合成")
+            for future in futures:
+                future.cancel()
+            wait([future for future in futures if not future.done()], timeout=5)
+        for future, entry in futures.items():
+            if future.done():
                 consume(future, entry)
         # Cancellation/failure may leave gaps for unstarted products. Preserve
         # later templates' completed previews/results and number them in order.
@@ -1721,8 +1834,9 @@ def _run_batch_composition(
         with _batch_locks[hash(batch_id) % len(_batch_locks)]:
             # File PUTs land in incoming/ and only enter work/ under this lock.
             # No upload can install a new input after final status/cleanup.
-            shutil.rmtree(work_dir, ignore_errors=True)
-            if cancel_marker.exists():
+            if all(future.done() for future in futures):
+                shutil.rmtree(work_dir, ignore_errors=True)
+            if cancel_marker.exists() and not interrupted:
                 status.update(status="cancelled", error=None)
             status["images"].sort(key=lambda image: int(image["id"]))
             status["skipped"].sort(key=lambda item: item["index"])
@@ -1795,7 +1909,7 @@ def get_batch_preview(batch_id: str, template_index: int, request: Request) -> R
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
 
-def _download_folder(owner: str, batch_id: str, username: str | None) -> str:
+def _download_folder(owner: str, batch_id: str, username: Optional[str]) -> str:
     day = datetime.now(timezone.utc).astimezone(BEIJING_TIME).date()
     try:
         return allocate_download_folder(BATCH_ROOT, owner, batch_id, day, username)
@@ -1804,65 +1918,131 @@ def _download_folder(owner: str, batch_id: str, username: str | None) -> str:
         raise HTTPException(status_code=503, detail="暂时无法生成下载批次编号，请稍后重试") from exc
 
 
-def _prepare_batch_download(batch_id: str, request: Request, ids: str | None,
-                            ticket: str | None = None, progress=None) -> tuple[Path, list[dict], str]:
+def _check_export_shutdown():
+    lifecycle.check_shutdown()
+    export_jobs.check_shutdown()
+
+
+def _archive_selected(archive, selected, owner, batch_id, folder, username, progress, pending):
+    def save_item(item):
+        _check_export_shutdown()
+        image, path, _ = item
+        return archive.save(owner, f"{batch_id}-{image['id']}", image, path, "history",
+                            download_folder=folder, username=username)
+
+    records = [None] * len(selected)
+    submitted = completed = 0
+    pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="archive-export")
+    try:
+        while completed < len(selected):
+            _check_export_shutdown()
+            while submitted < len(selected) and len(pending) < 6:
+                pending[pool.submit(save_item, selected[submitted])] = submitted
+                submitted += 1
+            done, _ = wait(pending, timeout=.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                _check_export_shutdown()
+                records[pending.pop(future)] = future.result()
+                completed += 1
+                if progress:
+                    progress("archiving", done=completed)
+        return records
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+        while pending and not (lifecycle.is_shutting_down() or export_jobs.shutdown_event.is_set()):
+            running = [future for future in pending if not future.done()]
+            if not running:
+                break
+            wait(running, timeout=.1)
+
+
+def _release_export_lease(lease, lock, pending):
+    # On restart an in-flight network request may still have a file open.
+    # Defer only the unlink in that case, never the terminal status or ZIP cleanup.
+    running = {future for future in pending if not future.done()}
+
+    def release(future=None):
+        with lock:
+            running.discard(future)
+            if not running:
+                lease.unlink(missing_ok=True)
+
+    if not running:
+        release()
+    else:
+        for future in list(running):
+            future.add_done_callback(release)
+
+
+def _prepare_batch_download(batch_id: str, request: Request, ids: Optional[str],
+                            ticket: Optional[str] = None, progress=None) -> tuple[Path, list[dict], str]:
     batch_dir = _batch_directory(batch_id)
-    archive_path = None
+    lock = _batch_locks[hash(batch_id) % len(_batch_locks)]
+    lease = batch_dir / f"export-{uuid.uuid4().hex}.lease"
+    temporary = archive_path = None
+    pending = {}
+    wanted = {item.strip() for item in ids.split(",")} if ids is not None else None
     records = []
     try:
-        with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+        _check_export_shutdown()
+        with lock:
             status = _owned_batch_status(batch_dir, request)
-            wanted = {item.strip() for item in ids.split(",")} if ids is not None else None
-            selected = [(image, _batch_result(batch_dir, image)) for image in status.get("images", [])
-                        if wanted is None or image["id"] in wanted]
-            if not selected:
-                raise HTTPException(status_code=404, detail="没有可下载的合成图")
-            if progress and wanted is not None and wanted != {image['id'] for image, _ in selected}:
-                raise HTTPException(409, '部分所选图片已被移除，请重新选择后下载；本次未导出不完整的批次')
-            total_bytes = sum(path.stat().st_size for _, path in selected)
-            if progress:
-                progress('packing', done=0, total=len(selected), bytes_done=0, bytes_total=total_bytes)
-            archive_dir = batch_dir if ticket else Path(tempfile.gettempdir())
-            ensure_space(archive_dir, sum(path.stat().st_size + 4096 for _, path in selected))
+            images = [dict(image) for image in status.get("images", []) if wanted is None or image["id"] in wanted]
+            if not images:
+                raise HTTPException(404, "没有可下载的合成图")
+            selected_ids = [image["id"] for image in images]
+            if progress and wanted is not None and wanted != set(selected_ids):
+                raise HTTPException(409, "部分所选图片已被移除，请重新选择后下载；本次未导出不完整的批次")
             owner = status.get("owner")
-            folder = _download_folder(owner or _workspace_owner(request) or "", batch_id, status.get("username"))
-            filename = f"{folder}.zip"
-            if ticket:
-                archive_path = batch_dir / f"download-{ticket}-{filename}"
-            else:
-                with tempfile.NamedTemporaryFile(prefix="food-composites-", suffix=".zip", delete=False) as temporary:
-                    archive_path = Path(temporary.name)
-            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_STORED) as zipped:
-                packed_bytes = 0
-                for position, (_, path) in enumerate(selected, 1):
-                    ensure_space(archive_path.parent, path.stat().st_size + 4096)
-                    zipped.write(path, arcname=f"{folder}/{path.name}")
-                    packed_bytes += path.stat().st_size
-                    if progress:
-                        progress('packing', done=position, bytes_done=packed_bytes)
-            if owner:
+            lease.write_text(json.dumps({"ids": selected_ids, "created_at": time.time()}), encoding="utf-8")
+
+        # The immutable selection is now protected. Even path resolution and
+        # stat can be expensive on a remote volume or a 10,000-output batch.
+        selected = []
+        for image in images:
+            _check_export_shutdown()
+            path = _batch_result(batch_dir, image)
+            selected.append((image, path, path.stat().st_size))
+        total_bytes = sum(size for _, _, size in selected)
+        archive_dir = batch_dir if ticket else Path(tempfile.gettempdir())
+        ensure_space(archive_dir, total_bytes + len(selected) * 4096)
+        folder = _download_folder(owner or _workspace_owner(request) or "", batch_id, status.get("username"))
+        filename = f"{folder}.zip"
+        archive_path = (batch_dir / f"download-{ticket}-{filename}" if ticket
+                        else archive_dir / f"food-composites-{uuid.uuid4().hex}.zip")
+        temporary = archive_path.with_suffix(".zip.tmp")
+        if progress:
+            progress("packing", done=0, total=len(selected), bytes_done=0, bytes_total=total_bytes)
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_STORED) as zipped:
+            packed_bytes = 0
+            for position, (_, path, size) in enumerate(selected, 1):
+                _check_export_shutdown()
+                ensure_space(archive_dir, size + 4096)
+                zipped.write(path, arcname=f"{folder}/{path.name}")
+                packed_bytes += size
                 if progress:
-                    progress('archiving', done=0)
-                username = status.get("username") or _request_username(request)
-                with _composition_archive() as archive:
-                    def save_item(item):
-                        image, path = item
-                        return archive.save(owner, f"{batch_id}-{image['id']}", image, path, "history",
-                                            download_folder=folder, username=username)
-                    with ThreadPoolExecutor(max_workers=6) as pool:
-                        pending = {pool.submit(save_item, item): index for index, item in enumerate(selected)}
-                        records = [None] * len(selected)
-                        for completed, future in enumerate(as_completed(pending), 1):
-                            records[pending[future]] = future.result()
-                            if progress:
-                                progress('archiving', done=completed)
-    except Exception as exc:
+                    progress("packing", done=position, bytes_done=packed_bytes)
+        _check_export_shutdown()
+        temporary.replace(archive_path)
+        if owner:
+            if progress:
+                progress("archiving", done=0)
+            username = status.get("username") or _request_username(request)
+            with _composition_archive() as archive:
+                records = _archive_selected(archive, selected, owner, batch_id, folder, username, progress, pending)
+        _check_export_shutdown()
+        return archive_path, records, filename
+    except BaseException as exc:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
         if archive_path is not None:
             archive_path.unlink(missing_ok=True)
         if isinstance(exc, StorageFull):
-            raise HTTPException(status_code=507, detail=str(exc)) from None
+            raise HTTPException(507, str(exc)) from None
         raise
-    return archive_path, records, filename
+    finally:
+        _release_export_lease(lease, lock, pending)
 
 
 def _export_state(batch_dir: Path, ticket: str):
@@ -1931,7 +2111,8 @@ def _batch_zip_response(archive_path: Path, background_tasks: BackgroundTasks, f
 
 @app.get("/api/batches/{batch_id}/download")
 def download_batch(batch_id: str, request: Request, background_tasks: BackgroundTasks, ids: Optional[str] = None) -> FileResponse:
-    archive_path, _, filename = _prepare_batch_download(batch_id, request, ids)
+    with export_jobs.slot():
+        archive_path, _, filename = _prepare_batch_download(batch_id, request, ids)
     return _batch_zip_response(archive_path, background_tasks, filename)
 
 
@@ -1944,7 +2125,8 @@ def prepare_batch_download(batch_id: str, request: Request, ids: Optional[str] =
             raise HTTPException(status_code=400, detail='请选择有效的合成图')
         ids = ','.join(values)
     ticket = uuid.uuid4().hex
-    _, records, filename = _prepare_batch_download(batch_id, request, ids, ticket)
+    with export_jobs.slot():
+        _, records, filename = _prepare_batch_download(batch_id, request, ids, ticket)
     return JSONResponse({"items": records, "filename": filename, "url": f"/api/batches/{batch_id}/downloads/{ticket}"},
                         headers={"Cache-Control": "private, no-store"})
 
@@ -2006,6 +2188,13 @@ def delete_batch_image(batch_id: str, image_id: str, request: Request) -> dict:
         if not owner:
             raise HTTPException(status_code=409, detail="该批旧结果不支持移入回收站")
         image = _result_image(status, image_id)
+        for lease in batch_dir.glob("export-*.lease"):
+            try:
+                leased = image_id in json.loads(lease.read_text(encoding="utf-8"))["ids"]
+            except (OSError, ValueError, KeyError, TypeError):
+                leased = True
+            if leased:
+                raise HTTPException(409, "该图片正在导出打包中，请等待导出完成后再删除")
         path = _batch_result(batch_dir, image)
         folder = _download_folder(owner, batch_id, status.get("username"))
         with _composition_archive() as archive:
@@ -2020,25 +2209,9 @@ def delete_batch_image(batch_id: str, image_id: str, request: Request) -> dict:
     return {"status": "trashed", "item": record}
 
 
-def _archive_record_owner_username(record: dict) -> str | None:
-    username = record.get("username")
-    if isinstance(username, str) and username.strip():
-        return username.strip().lower()
-    folder = record.get("download_folder")
-    match = NUMBERED_FOLDER.fullmatch(folder) if isinstance(folder, str) else None
-    return match["username"] if match else None
-
-
-def _can_manage_archive_record(record_owner: str, record: dict, my_username: str | None, my_owner: str | None) -> bool:
+def _can_manage_archive_record(record_owner: str, record: dict, my_username: Optional[str], my_owner: Optional[str]) -> bool:
     return bool((my_owner and record_owner == my_owner)
                 or (my_username and _archive_record_owner_username(record) == my_username))
-
-
-def _archive_folder_name(record: dict) -> str:
-    name = record.get("download_folder")
-    if isinstance(name, str) and NUMBERED_FOLDER.fullmatch(name):
-        return name
-    return history_day(record)
 
 
 @app.get('/api/composition-archive/version')
@@ -2078,12 +2251,7 @@ def _archive_filter(records, section, folder, batch, day, template_name, q):
 
 
 def _archive_recent_key(record):
-    if record["section"] == "history":
-        stamp = history_timestamp(record)
-    else:
-        trashed = datetime.fromisoformat(record.get("trashed_at") or record["saved_at"])
-        stamp = trashed.astimezone(timezone.utc).isoformat(timespec="microseconds")
-    return stamp, record.get("archive_key", record["id"])
+    return recent_timestamp(record), record.get("archive_key", record["id"])
 
 
 def _archive_response_item(record, my_username, my_owner, *, preview=False):
@@ -2099,9 +2267,9 @@ def _archive_response_item(record, my_username, my_owner, *, preview=False):
 
 @app.get("/api/composition-archive")
 def list_composition_archive(request: Request, response: Response, view: str = "all", section: str = "history",
-                             day: str | None = None, cursor: str | None = None, limit: int = 20, refresh: bool = False,
-                             folder: str | None = None, batch: str | None = None, scope: str = "auto",
-                             order: str | None = None, previews: int = 0,
+                             day: Optional[str] = None, cursor: Optional[str] = None, limit: int = 20, refresh: bool = False,
+                             folder: Optional[str] = None, batch: Optional[str] = None, scope: str = "auto",
+                             order: Optional[str] = None, previews: int = 0,
                              template_name: Optional[str] = None, q: Optional[str] = None) -> dict:
     if view not in {"all", "folders", "batch_folders", "page"} or section not in {"history", "trash"} or not 1 <= limit <= 100:
         raise HTTPException(status_code=400, detail="目录查询参数不正确")
@@ -2129,31 +2297,37 @@ def list_composition_archive(request: Request, response: Response, view: str = "
         # Capture before reading. A concurrent change can only cause one extra
         # refresh; stale results must never be labeled with a newer version.
         version = archive.version()
-        records = archive.list(owner, refresh=refresh)
-    if version:
-        response.headers['X-Archive-Version'] = version
+        if version:
+            response.headers['X-Archive-Version'] = version
+        snapshot = archive.synced_snapshot(refresh=refresh) if archive.snapshot is not None and view != "all" else None
+        records = None if snapshot else archive.list(owner, refresh=refresh)
+    now_ts = time.time()
     if view == "all":
         return {"items": records}  # compatibility for existing clients
     if view == "batch_folders":
-        groups = {}
-        for record in records:
-            if record["section"] != section:
-                continue
-            name = _archive_folder_name(record)
-            numbered = NUMBERED_FOLDER.fullmatch(name)
-            batch_id = record["id"][:12] if shared and (numbered or previews) else ""
-            key = (name, batch_id)
-            if key not in groups:
-                groups[key] = {"folder": name, "day": name[:10], "count": 0, "expiry_offsets_ms": [], "_records": [],
-                               **({"batch": batch_id} if batch_id else {})}
-            group = groups[key]
-            group["_records"].append(record)
-            username = _archive_record_owner_username(record)
-            if username:
-                group.setdefault("username", username)
-            group["count"] += 1
-            group["expiry_offsets_ms"].append(int(datetime.fromisoformat(record["expires_at"]).timestamp() * 1000))
-            group["latest_at"] = max(group.get("latest_at", ""), _archive_recent_key(record)[0])
+        if snapshot:
+            groups, trash_count = snapshot.query_batch_folders(owner, section, now_ts, shared=shared, previews=previews)
+        else:
+            trash_count = sum(record["section"] == "trash" for record in records)
+            groups = {}
+            for record in records:
+                if record["section"] != section:
+                    continue
+                name = _archive_folder_name(record)
+                numbered = NUMBERED_FOLDER.fullmatch(name)
+                batch_id = record["id"][:12] if shared and (numbered or previews) else ""
+                key = (name, batch_id)
+                if key not in groups:
+                    groups[key] = {"folder": name, "day": name[:10], "count": 0, "expiry_offsets_ms": [], "_records": [],
+                                   **({"batch": batch_id} if batch_id else {})}
+                group = groups[key]
+                group["_records"].append(record)
+                username = _archive_record_owner_username(record)
+                if username:
+                    group.setdefault("username", username)
+                group["count"] += 1
+                group["expiry_offsets_ms"].append(int(datetime.fromisoformat(record["expires_at"]).timestamp() * 1000))
+                group["latest_at"] = max(group.get("latest_at", ""), _archive_recent_key(record)[0])
 
         def folder_order(group):
             stem, _, index = group["folder"].partition("（")
@@ -2165,7 +2339,8 @@ def list_composition_archive(request: Request, response: Response, view: str = "
         # One epoch timestamp per folder, followed by short deltas for the rest of the batch.
         for group in groups.values():
             members = group.pop("_records")
-            group["templates"] = _archive_templates(members)
+            if not snapshot:
+                group["templates"] = _archive_templates(members)
             if previews:
                 members.sort(key=_archive_recent_key, reverse=True)
                 group["preview_items"] = [_archive_response_item(item, my_username, my_owner, preview=True)
@@ -2180,8 +2355,10 @@ def list_composition_archive(request: Request, response: Response, view: str = "
         first_expiry = min((group["expiry_offsets_ms"][0] for group in groups.values()), default=None)
         return {"folders": sorted(groups.values(), key=folder_order, reverse=section == "history"),
                 "expires_at": datetime.fromtimestamp(first_expiry / 1000, timezone.utc) if first_expiry is not None else None,
-                "trash_count": sum(record["section"] == "trash" for record in records)}
+                "trash_count": trash_count}
     if view == "folders":
+        if snapshot:
+            return snapshot.query_folders(owner, now_ts)
         days = {}
         for record in records:
             if record["section"] == "history":
@@ -2189,7 +2366,8 @@ def list_composition_archive(request: Request, response: Response, view: str = "
                 days[key] = days.get(key, 0) + 1
         return {"folders": [{"day": day, "count": days[day]} for day in sorted(days, reverse=True)],
                 "trash_count": sum(record["section"] == "trash" for record in records)}
-    records, templates = _archive_filter(records, section, folder, batch, day, template_name, q)
+    if q and len(q) > 120:
+        raise HTTPException(status_code=400, detail="搜索关键词最多 120 个字符")
 
     def sort_key(record):
         reference = record.get("archive_key", record["id"])
@@ -2199,8 +2377,7 @@ def list_composition_archive(request: Request, response: Response, view: str = "
             # This batch folder follows the original input order, even after a restore.
             return -int(record["id"].rsplit("-", 1)[1]), reference
         return history_time(record), reference
-    records.sort(key=sort_key, reverse=True)
-    total = len(records)
+    cursor_spec = None
     if cursor:
         try:
             data = json.loads(base64.b64decode(cursor.encode(), altchars=b"-_", validate=True))
@@ -2214,13 +2391,28 @@ def list_composition_archive(request: Request, response: Response, view: str = "
                 datetime.fromisoformat(data["time"])
             elif type(data["time"]) is not int:
                 raise ValueError()
-            records = [record for record in records if sort_key(record) < (data["time"], data["id"])]
+            numeric = bool(folder and folder[10:11] == "-" and section == "history"
+                           and not (order or batch or template_name or q))
+            if numeric != (type(data["time"]) is int) or (numeric and not -(2**63) <= data["time"] < 2**63):
+                raise ValueError()
+            cursor_spec = (data["time"], data["id"])
         except (ValueError, KeyError, TypeError, UnicodeError):
             raise HTTPException(status_code=400, detail="分页位置无效，请刷新列表") from None
+    if snapshot:
+        records, total, templates, more = snapshot.query_page(
+            owner, section, now_ts, shared=shared, folder=folder, batch=batch, day=day,
+            template_name=template_name, q=q, order=order, cursor_spec=cursor_spec, limit=limit)
+    else:
+        records, templates = _archive_filter(records, section, folder, batch, day, template_name, q)
+        records.sort(key=sort_key, reverse=True)
+        total = len(records)
+        if cursor_spec:
+            records = [record for record in records if sort_key(record) < cursor_spec]
+        more = len(records) > limit
     # Permissions belong to this response only, never to a shared catalog or OSS object.
     page = [_archive_response_item(item, my_username, my_owner) for item in records[:limit]]
     next_cursor = None
-    if len(records) > limit:
+    if more and page:
         stamp, record_id = sort_key(page[-1])
         next_cursor = base64.urlsafe_b64encode(json.dumps({"section": section, "day": day, "folder": folder, "batch": batch,
                                                           "template_name": template_name, "q": q,
@@ -2239,9 +2431,12 @@ def _archive_location(request: Request, reference: str, archive: CompositionArch
         if OWNER_ID.fullmatch(source):
             return source, entry_id
     else:
-        matches = [item for item in archive.list(None) if item["id"] == entry_id]
+        if archive.snapshot is not None:
+            matches = archive.synced_snapshot().find_owner_by_entry_id(entry_id, time.time())
+        else:
+            matches = [item["archive_key"].split("~")[0] for item in archive.list(None) if item["id"] == entry_id]
         if len(matches) == 1:
-            return matches[0]["archive_key"].split("~")[0], entry_id
+            return matches[0], entry_id
     if not separator and owner:
         return owner, entry_id
     raise HTTPException(status_code=404, detail="合成记录不存在或已过期")
@@ -2357,6 +2552,15 @@ def _archive_zip_locations(request: Request, body: ArchiveZipRequest, archive: C
         if not body.folder:
             raise HTTPException(status_code=400, detail="请选择打包文件夹")
         _validate_archive_folder(body.folder, body.batch)
+        if archive.snapshot is not None:
+            q = (body.q or "").strip()
+            if len(q) > 120:
+                raise HTTPException(status_code=400, detail="搜索关键词最多 120 个字符")
+            rows = archive.synced_snapshot().query_for_zip(
+                time.time(), folder=body.folder, batch=body.batch, template_name=(body.template_name or "").strip(),
+                q=q, limit=ARCHIVE_ZIP_MAX_ITEMS + 1)
+            _check_zip_count(len(rows))
+            return [(owner, entry) for owner, entry, _ in rows]
         records, _ = _archive_filter(archive.list(None), "history", body.folder, body.batch, None,
                                      (body.template_name or "").strip(), (body.q or "").strip())
         _check_zip_count(len(records))
@@ -2507,7 +2711,7 @@ def _studio_oss_provider():
 
 
 conversion_jobs = ConversionJobs(os.environ.get('CONVERSION_JOB_ROOT', ROOT / 'runtime' / 'conversions'), _workspace_owner, _write_upload,
-                                 get_username=_request_username,
+                                 get_username=_request_username, job_manager=job_manager,
                                  max_files=MAX_BATCH_PRODUCTS, max_file_mb=MAX_UPLOAD_MB, max_batch_bytes=MAX_BATCH_UPLOAD_BYTES)
 studio_store = StudioStore(default_studio_db_path(), logo_dir=default_studio_logo_dir(), oss_provider=_studio_oss_provider)
 studio_jobs = StudioJobs(
@@ -2527,17 +2731,28 @@ app.include_router(create_account_router(account_store))
 app.include_router(create_naming_router(naming_store))
 
 
+class _ImmutableAssets(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 if WEB_DIST.is_dir():
-    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets", check_dir=False), name="assets")
+    app.mount("/assets", _ImmutableAssets(directory=WEB_DIST / "assets", check_dir=False), name="assets")
 
 
-@app.get("/{path:path}")
+@app.api_route("/{path:path}", methods=["GET", "HEAD"])
 def serve_frontend(request: Request, path: str = ""):
     index = WEB_DIST / "index.html"
     if index.is_file():
         requested = (WEB_DIST / path).resolve()
         if requested.is_file() and WEB_DIST.resolve() in requested.parents:
-            return FileResponse(requested)
+            media = requested.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".svg", ".ico", ".avif", ".gif"}
+            public = media and requested.parent == WEB_DIST.resolve() and not path.startswith("api/")
+            policy = "public, max-age=86400" if public else "private, no-cache"
+            return FileResponse(requested, headers={"Cache-Control": policy})
         return FileResponse(index, headers={"Cache-Control": "private, no-cache"})
     return JSONResponse(
         {"message": "前端尚未构建，请运行 npm install && npm run build，或使用 npm run dev。"},

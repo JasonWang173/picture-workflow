@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import os
 import tempfile
 import threading
 import time
@@ -10,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -204,6 +207,7 @@ class ConversionAPITest(unittest.TestCase):
         for value in self.patches: value.start()
 
     def tearDown(self):
+        self.jobs.job_manager.wait_and_shutdown()
         self.executor.shutdown(wait=True)
         for value in reversed(self.patches): value.stop()
         self.client.close(); self.other.close(); self.directory.cleanup()
@@ -213,7 +217,18 @@ class ConversionAPITest(unittest.TestCase):
         response = self.client.post('/api/converter/upload', data={'job': job, 'output_format': format},
                                     files=[('files', (name, content, 'application/octet-stream')) for name, content in files])
         self.assertEqual(response.status_code, 200, response.text)
-        return job, self.client.get('/api/converter/'+job).json()
+        return job, self.wait_status(job, selecting=True)
+
+    def wait_status(self, job, selecting=False):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            response = self.client.get(f'/api/converter/{job}')
+            response.raise_for_status()
+            state = response.json()
+            if state['status'] in {'failed', 'done', 'cancelled'} or (selecting and state['status'] == 'selecting'):
+                return state
+            time.sleep(.01)
+        self.fail(f'Conversion did not finish: {job}')
 
     def test_converter_json_cache_headers(self):
         for response in (self.client.get('/api/converter/capabilities'),
@@ -230,8 +245,9 @@ class ConversionAPITest(unittest.TestCase):
             self.assertEqual(response.status_code, 400)
         options = {'output_format': 'webp', 'quality': 75, 'background': '#AABBCC'}
         self.client.post('/api/converter/upload', data={'job': job, **options}, files=files)
+        self.wait_status(job, selecting=True)
         self.client.post('/api/converter/start', json={'id': job, 'frames': {}})
-        state = self.client.get('/api/converter/'+job).json()
+        state = self.wait_status(job)
         self.assertEqual((state['quality'], state['background']), (75, '#aabbcc'))
         first, second = state['images']
         self.assertEqual(first['input_bytes'], len(content))
@@ -256,7 +272,7 @@ class ConversionAPITest(unittest.TestCase):
             self.assertEqual(self.other.get('/api/converter/'+job).status_code, 404)
             response = self.client.post('/api/converter/start', json={'id': job, 'frames': {}})
             self.assertEqual(response.status_code, 200, response.text)
-            state = self.client.get('/api/converter/'+job).json()
+            state = self.wait_status(job)
             self.assertEqual((state['status'], state['done'], len(state['images']), len(state['skipped'])), ('done', 3, 2, 1))
             first, second = state['images']
             self.assertNotEqual(first['name'], second['name'])
@@ -282,7 +298,7 @@ class ConversionAPITest(unittest.TestCase):
         content = encoded(original)
         job, _ = self.upload([('transparent.png', content)])
         self.client.post('/api/converter/start', json={'id': job, 'frames': {}})
-        output = self.client.get(f'/api/converter/{job}').json()['images'][0]
+        output = self.wait_status(job)['images'][0]
         url = output['url'] + '/thumb'
         self.assertEqual(self.other.get(url).status_code, 404)
         with patch('food_compositor.conversion_api.result_thumbnail', wraps=core.result_thumbnail) as renderer:
@@ -309,7 +325,7 @@ class ConversionAPITest(unittest.TestCase):
         self.assertEqual(preview.status_code, 200)
         self.assertEqual(Image.open(io.BytesIO(preview.content)).convert('RGB').getpixel((2, 2)), (0, 0, 255))
         self.client.post('/api/converter/start', json={'id': job, 'frames': {'1': 1}})
-        output = self.client.get('/api/converter/'+job).json()['images'][0]
+        output = self.wait_status(job)['images'][0]
         self.assertEqual(output['frame'], 1)
         self.assertEqual(Image.open(io.BytesIO(self.client.get(output['url']).content)).convert('RGB').getpixel((2, 2)), (0, 0, 255))
 
@@ -359,18 +375,18 @@ class ConversionAPITest(unittest.TestCase):
             self.assertEqual(owner.post(f'/api/converter/{job}/cancel').status_code, 200)
             result.result(timeout=4)
             owner.close()
-        state = self.client.get('/api/converter/'+job).json()
+        state = self.wait_status(job)
         self.assertEqual((state['status'], state['done'], len(state['images'])), ('cancelled', 1, 1))
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.client.get(state['images'][0]['url']).status_code, 200)
         next_job, _ = self.upload([('next.png', encoded(Image.new('RGB', (10, 20))))])
         self.client.post('/api/converter/start', json={'id': next_job, 'frames': {}})
-        self.assertEqual(self.client.get('/api/converter/'+next_job).json()['status'], 'done')
+        self.assertEqual(self.wait_status(next_job)['status'], 'done')
 
     def test_zip_disk_guard_keeps_results_and_cleanup_expiration(self):
         job, _ = self.upload([('a.png', encoded(Image.new('RGB', (40, 30))))])
         self.client.post('/api/converter/start', json={'id': job, 'frames': {}})
-        state = self.client.get('/api/converter/'+job).json()
+        state = self.wait_status(job)
         with patch('food_compositor.conversion_api.ensure_space', side_effect=StorageFull('磁盘不足')):
             self.assertEqual(self.client.post(f'/api/converter/{job}/download').status_code, 507)
         self.assertEqual(list((self.root/job).glob('*.zip')), [])
@@ -400,3 +416,128 @@ class ConversionAPITest(unittest.TestCase):
             owner.close()
         self.assertFalse((self.root/job/'inputs').exists())
         self.assertEqual(list((self.root/job).glob('preview-*.lease')), [])
+
+    def group_plan(self, files):
+        job = self.client.post('/api/converter/reserve').json()['id']
+        base = f'/api/converter/{job}'
+        plan = {'output_format': 'webp', 'quality': 79, 'background': '#AABBCC',
+                'files': [{'name': name, 'bytes': len(data)} for name, data in files]}
+        self.assertEqual(self.client.post(base + '/plan', json=plan).status_code, 200)
+        return job, base, plan
+
+    def test_grouped_upload_resumes_after_truncation_and_preserves_order_and_options(self):
+        data = [encoded(Image.new('RGB', (i, 8), 'red')) for i in (13, 14, 15)]
+        job, base, plan = self.group_plan(list(zip(('one.png', 'two.png', 'three.png'), data)))
+        group = base + '/file-groups?indices='
+        self.assertEqual(self.other.get(base + '/uploads').status_code, 404)
+        self.assertEqual(self.other.put(group + '1', content=data[0]).status_code, 404)
+        self.assertEqual(self.client.put(group + '2,3', content=data[1] + data[2][:6]).status_code, 400)
+        result = self.client.get(base + '/uploads')
+        self.assertEqual(result.json(), {'received': [2]})
+        self.assertEqual(result.headers['cache-control'], 'private, no-store')
+        self.assertFalse(list((self.root/job/'incoming').iterdir()))
+        self.assertEqual(self.client.post(base + '/upload-complete').status_code, 409)
+        self.assertEqual(self.client.post(base + '/plan', json=plan).status_code, 200)
+        self.assertEqual(self.client.post(base + '/plan', json={**plan, 'quality': 99}).status_code, 409)
+        self.assertEqual(self.client.put(group + '2', content=data[1]).status_code, 409)
+        self.assertEqual(self.client.put(group + '3,1', content=data[2] + data[0]).status_code, 200)
+        for i, expected in enumerate(data, 1):
+            self.assertEqual((self.root/job/'inputs'/f'{i:04d}.image').read_bytes(), expected)
+        with patch.object(self.jobs, 'inspect', wraps=self.jobs.inspect) as inspect, \
+                patch('food_compositor.request_limits.ensure_space', side_effect=StorageFull('no multipart space')):
+            for _ in range(2):
+                self.assertEqual(self.client.post(base + '/upload-complete').status_code, 200)
+            state = self.wait_status(job, selecting=True)
+            self.assertEqual(inspect.call_count, 1)
+        self.assertEqual([item['name'] for item in state['inputs']], ['one.png', 'two.png', 'three.png'])
+        self.assertEqual((state['quality'], state['background']), (79, '#aabbcc'))
+        self.assertEqual(self.client.post('/api/converter/start', json={'id': job, 'frames': {}}).status_code, 200)
+        state = self.wait_status(job)
+        self.assertEqual(state['status'], 'done')
+        self.assertEqual([image['name'] for image in state['images']],
+                         ['000000001_one.webp', '000000002_two.webp', '000000003_three.webp'])
+
+    def test_group_limits_large_single_stream_and_cancel_cleanup(self):
+        big = b'z' * (8 * 1024 ** 2 + 1)
+        job, base, _ = self.group_plan([('big.png', big)] + [('small.jpg', b'abc')] * 33)
+        group = base + '/file-groups?indices='
+        for invalid in ('1,1', '0', 'a', ',1', ','.join(str(n) for n in range(1, 34))):
+            self.assertEqual(self.client.put(group + invalid).status_code, 400)
+        self.assertEqual(self.client.put(group + '1,2').status_code, 413)
+        self.assertEqual(self.client.put(group + '1', content=big).status_code, 200)
+        self.assertEqual((self.root/job/'inputs'/'0001.image').stat().st_size, len(big))
+        self.assertEqual(self.client.put(group + '2', content=b'abcd').status_code, 413)
+
+        async def cancel_stream():
+            async def chunks():
+                yield b'abcx'
+                self.assertEqual((self.root/job/'inputs'/'0002.image').read_bytes(), b'abc')
+                self.assertTrue((self.root/job/'incoming'/'0003.part').is_file())
+                self.assertEqual(self.client.post(base + '/cancel').json()['status'], 'cancelled')
+                yield b'yz'
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.client.app),
+                                         base_url=self.client.base_url, cookies=dict(self.client.cookies)) as client:
+                return await client.put(group + '2,3', content=chunks())
+        self.assertEqual(asyncio.run(cancel_stream()).status_code, 409)
+        self.assertFalse(list((self.root/job).rglob('*.part')))
+        self.assertFalse((self.root/job/'inputs').exists())
+
+    def test_abandoned_group_upload_is_cleaned_after_inactivity(self):
+        job, base, _ = self.group_plan([('x.jpg', b'abc'), ('y.jpg', b'xyz')])
+        self.assertEqual(self.client.put(base + '/file-groups?indices=1', content=b'abc').status_code, 200)
+        self.jobs.purge()
+        self.assertEqual(self.jobs.read(job)['status'], 'uploading')
+        os.utime(self.root/job/'upload.activity', (1, 1))
+        self.jobs.purge()
+        self.assertEqual(self.jobs.read(job)['status'], 'failed')
+        self.assertFalse((self.root/job/'inputs').exists())
+
+    def test_group_plan_validation_and_storage_guard(self):
+        job = self.client.post('/api/converter/reserve').json()['id']
+        plan = f'/api/converter/{job}/plan'
+        valid = {'files': [{'name': 'x.png', 'bytes': 10}]}
+        for fields in ({'files': []}, {'files': [{'name': 'x', 'bytes': True}]}, {'files': [{'name': 'x', 'bytes': 0}]},
+                       {'files': [{'name': 'x', 'bytes': 201 * 1024**2}]}, {'quality': 0}, {'quality': 101},
+                       {'background': 'red'}, {'output_format': 'gif'}):
+            self.assertIn(self.client.post(plan, json={**valid, **fields}).status_code, (400, 413))
+        with patch.object(self.jobs, 'max_batch_bytes', 5):
+            self.assertEqual(self.client.post(plan, json=valid).status_code, 413)
+        with patch('food_compositor.conversion_api.ensure_space', side_effect=StorageFull('空间不足')):
+            self.assertEqual(self.client.post(plan, json=valid).status_code, 507)
+        self.assertEqual(self.client.post(plan, content=b' ' * (2 * 1024**2 + 1)).status_code, 413)
+        self.assertEqual(self.jobs.read(job)['status'], 'reserved')
+
+    def test_shutdown_interrupts_inspection_and_conversion(self):
+        for inspecting in (True, False):
+            self.jobs.job_manager.startup()
+            started, release = threading.Event(), threading.Event()
+            data = encoded(Image.new('RGB', (12, 12)))
+            job, base, _ = self.group_plan([('file.png', data)])
+            self.client.put(base + '/file-groups?indices=1', content=data)
+            if not inspecting:
+                self.client.post(base + '/upload-complete')
+                self.wait_status(job, selecting=True)
+
+            def slow(*args, **kwargs):
+                started.set()
+                release.wait(4)
+                return {}
+
+            target = '_inspect' if inspecting else '_convert'
+            with patch('food_compositor.conversion_api.' + target, side_effect=slow):
+                try:
+                    if inspecting:
+                        self.client.post(base + '/upload-complete')
+                    else:
+                        self.client.post('/api/converter/start', json={'id': job, 'frames': {}})
+                    self.assertTrue(started.wait(2))
+                    self.jobs.job_manager.wait_and_shutdown(timeout=1)
+                    self.assertEqual(self.jobs.job_manager.stats()['active_jobs'], 0)
+                    state = self.jobs.read(job)
+                    self.assertEqual(state['status'], 'failed')
+                    self.assertIn('服务重启', state['error'])
+                    self.assertFalse((self.root/job/'inputs').exists())
+                    self.assertEqual(self.client.post('/api/converter/reserve').status_code, 503)
+                finally:
+                    release.set()
