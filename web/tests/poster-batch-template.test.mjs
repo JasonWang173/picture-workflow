@@ -10,12 +10,70 @@ async function load(name) {
   })
   return import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
 }
-const { DEFAULT_BATCH_SLOT, fitStickerToSlot, slotFromHitBox, generateBatchStickerPages,
+const { DEFAULT_BATCH_SLOT, moveBatchSlot, resizeBatchSlot, fitStickerToSlot, slotFromHitBox, generateBatchStickerPages,
   generateBatchTextPages, mergeGeneratedPages, syncBatchPlacementToGroup } = await load('posterBatch')
 const { createPosterPage, createPosterHistory, duplicatePosterPage, buildPosterBatchSubmission,
   applyPresetToPage } = await load('posterDesigner')
 const { createDefaultText, createDefaultWatermark, pushHistory, undoHistory } = await load('studioRecipe')
 const { resolveWatermarkSize, computeAnchorPosition } = await load('studioCanvas')
+
+const initialSlot = Object.freeze({ x_pct: 20, y_pct: 15, w_pct: 40, h_pct: 30, fit_mode: 'width' })
+
+test('slot move uses the original snapshot, clamps both axes and snaps to canvas or fixed layers unless Alt is held', () => {
+  const move = (dx, dy, options) => moveBatchSlot(initialSlot, 1000, 2000, dx, dy, options)
+  assert.deepEqual(move(-9000, 9000).slot, { ...initialSlot, x_pct: 0, y_pct: 70 })
+  assert.deepEqual(move(9000, -9000, { snap: true }).slot, { ...initialSlot, x_pct: 60, y_pct: 0 })
+  assert.deepEqual(move(97, 403, { snap: true }), {
+    slot: { ...initialSlot, x_pct: 30, y_pct: 35 }, guides: { x: 500, y: 1000 },
+  })
+  for (const options of [{ snap: false }, { snap: true, altKey: true }, { snap: true, threshold: 2 }]) {
+    assert.deepEqual(move(97, 403, options), { slot: { ...initialSlot, x_pct: 29.7, y_pct: 35.15 }, guides: {} })
+  }
+  const logo = { id: 'logo', kind: 'watermark', locked: true, anchor: 'center', x: 660, y: 1180, w: 60, h: 100 }
+  assert.deepEqual(move(58, 282, { snap: true, others: [logo] }), {
+    slot: { ...initialSlot, x_pct: 26, y_pct: 29 }, guides: { x: 660, y: 1180 },
+  })
+})
+
+test('all eight slot handles anchor the opposite side or corner and ignore motion on inactive axes', () => {
+  const expected = {
+    nw: [30, 25, 30, 20], ne: [20, 25, 50, 20], sw: [30, 15, 30, 40], se: [20, 15, 50, 40],
+    n: [20, 25, 40, 20], s: [20, 15, 40, 40], w: [30, 15, 30, 30], e: [20, 15, 50, 30],
+  }
+  for (const [handle, [x_pct, y_pct, w_pct, h_pct]] of Object.entries(expected)) {
+    const result = resizeBatchSlot(initialSlot, 1000, 2000, handle, 100, 200, handle.length === 1)
+    assert.deepEqual(result, { x_pct, y_pct, w_pct, h_pct, fit_mode: 'width' }, handle)
+  }
+  const half = resizeBatchSlot(initialSlot, 2000, 2000, 'nw', 1.1, 1.1)
+  assert.equal(half.x_pct + half.w_pct, 60)
+  assert.equal(half.y_pct + half.h_pct, 45)
+})
+
+test('slot resize stops at five percent or the canvas boundary without moving the anchor', () => {
+  for (const handle of ['nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e']) {
+    const west = handle.includes('w'), north = handle.includes('n')
+    const horizontal = west || handle.includes('e'), vertical = north || handle.includes('s')
+    const resize = delta => resizeBatchSlot(initialSlot, 1081, 1921, handle,
+      west ? -delta : delta, north ? -delta : delta)
+    assert.deepEqual(resize(-5000), { ...initialSlot, x_pct: west ? 55 : 20, y_pct: north ? 40 : 15,
+      w_pct: horizontal ? 5 : 40, h_pct: vertical ? 5 : 30 }, handle)
+    assert.deepEqual(resize(5000), { ...initialSlot, x_pct: west ? 0 : 20, y_pct: north ? 0 : 15,
+      w_pct: west ? 60 : horizontal ? 80 : 40, h_pct: north ? 45 : vertical ? 85 : 30 }, handle)
+  }
+})
+
+test('Shift corner resizing scales both dimensions together up to the first limiting edge', () => {
+  for (const handle of ['nw', 'ne', 'sw', 'se']) {
+    const west = handle.includes('w'), north = handle.includes('n')
+    const resize = (dx, dy) => resizeBatchSlot(initialSlot, 1000, 2000, handle, west ? -dx : dx, north ? -dy : dy, true)
+    const check = (slot, w, h) => assert.deepEqual(slot, { ...initialSlot, w_pct: w, h_pct: h,
+      x_pct: west ? 60 - w : 20, y_pct: north ? 45 - h : 15 }, handle)
+    check(resize(130, 0), 44, 33)
+    check(resize(-9000, -9000), 6.67, 5)
+    if (handle === 'se') check(resize(9000, 9000), 80, 60)
+    else check(resize(9000, 9000), 60, 45)
+  }
+})
 
 function sticker(index, naturalWidth = 720, naturalHeight = 180) {
   return { name: '活动.' + index + '.png', assetKey: 'art' + index, naturalWidth, naturalHeight }

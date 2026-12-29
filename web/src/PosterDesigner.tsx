@@ -246,7 +246,8 @@ export default function PosterDesigner(props: Props) {
 
   function select(id: string | null) {
     setSelected(id)
-    setProperties(true)
+    // On narrow screens the properties pane replaces the batch controls.
+    setProperties(id !== null || !batchOpen)
   }
   function commit(next: PosterDocument, merge = false) {
     setError('')
@@ -506,7 +507,8 @@ export default function PosterDesigner(props: Props) {
     void withLoading(async () => { await removePreset(p.id); setNotice('已删除预设') })
   }
   const draftSlot = page.batchSlot ?? DEFAULT_BATCH_SLOT
-  const replacing = batch.mode === 'stickers' && batch.watermarkId
+  const replacing = batch.mode === 'stickers' ? batch.watermarkId : undefined
+  const showSlot = batchOpen && batch.showSlot && (queueDrops || !batch.textId)
   const masterLike = !page.batchGroupId && (!!page.presetId || !!page.batchSlot || !!replacing ||
     (!page.backgroundImage && (page.background === 'transparent' || (!page.texts.length && !page.watermarks.length))))
   const replaceMaster = batch.replaceMaster ?? masterLike
@@ -515,9 +517,9 @@ export default function PosterDesigner(props: Props) {
   function updateBatch(patch: Partial<BatchDraft>) {
     setBatch(prev => ({ ...prev, ...patch }))
   }
-  function updateSlot(slot: PosterBatchSlot) {
+  function updateSlot(slot: PosterBatchSlot, merge = slider.current === 'moving') {
     if (page.batchSlot && (Object.keys(slot) as (keyof PosterBatchSlot)[]).every(key => slot[key] === draftSlot[key])) return
-    patchPage({ batchSlot: slot }, slider.current === 'moving')
+    patchPage({ batchSlot: slot }, merge)
     if (slider.current) slider.current = 'moving'
   }
   function targetSlot(id: string) {
@@ -739,7 +741,9 @@ export default function PosterDesigner(props: Props) {
         </aside>
         <PosterCanvas key={page.id} page={page} resources={resources} selected={selected} selectedBox={selectedBox} select={select}
           hitBoxes={hitBoxes}
-          batchSlotOverlay={batchOpen && batch.showSlot && (queueDrops || !batch.textId) ? draftSlot : null}
+          batchSlotOverlay={showSlot ? draftSlot : null} batchTargetId={replacing}
+          onChangeBatchSlot={showSlot && !replacing ? updateSlot : undefined}
+          batchPreviewSticker={queueDrops ? batchStickers[0] : null}
           checkerTone={checkerTone} chooseChecker={chooseChecker}
           backdropImage={visibleBackdrop(page)}
           toggleBackdrop={photo && !page.backgroundImage ? togglePhoto : undefined}

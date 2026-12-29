@@ -3,17 +3,47 @@
 .poster-designer[data-batch-drop].is-dropping .poster-stage::after { content: '松开即可加入待套版队列'; }
 .poster-batch-overlay {
   position: absolute;
-  box-sizing: border-box;
+  z-index: 1;
   pointer-events: none;
   user-select: none;
+  overflow: visible;
+  background: #477fff14;
+}
+/* Draw the border separately so it never offsets the pixel-accurate preview or handles. */
+.poster-batch-overlay::after {
+  content: '';
+  position: absolute;
+  inset: 0;
   border: 2px dashed #2969ed;
-  background: #477fff20;
-  border-radius: 4px;
+  border-radius: 3px;
+  pointer-events: none;
+}
+.poster-batch-overlay ~ .studio-text-selection { z-index: 2; }
+.poster-batch-overlay.is-editable {
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+.poster-batch-overlay.is-editable:is(:hover, :focus-visible, .is-dragging)::after {
+  border-color: #1553df;
+  box-shadow: inset 0 0 0 1px #ffffffaa, 0 0 0 1px #ffffffb0;
+}
+.poster-batch-overlay.is-editable:focus-visible { outline: 2px solid #3065e9; outline-offset: 3px; }
+.poster-batch-overlay.is-editable:active, .poster-batch-overlay.is-dragging { cursor: grabbing; }
+.poster-batch-overlay.is-dragging span { visibility: hidden; }
+.poster-batch-preview {
+  position: absolute;
+  pointer-events: none;
+  max-width: none;
+  opacity: .78;
 }
 .poster-batch-overlay span {
   position: absolute;
-  inset: 3px auto auto 3px;
-  max-width: calc(100% - 6px);
+  left: 0;
+  bottom: calc(100% + 10px);
+  width: max-content;
+  max-width: 90cqw;
+  pointer-events: none;
   white-space: nowrap;
   text-overflow: ellipsis;
   overflow: hidden;
@@ -22,7 +52,40 @@
   background: #215ad6;
   color: white;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   line-height: 1.4;
+}
+.poster-batch-overlay span[data-right] { left: auto; right: 0; }
+.poster-batch-overlay .studio-handle {
+  position: absolute;
+  z-index: 1;
+  width: 12px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid var(--accent);
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 0 0 1px white, 0 1px 4px #10214d42;
+  touch-action: none;
+}
+.poster-batch-overlay .studio-handle:is(.n,.s) { left: 50%; cursor: ns-resize; }
+.poster-batch-overlay .studio-handle:is(.w,.e) { top: 50%; cursor: ew-resize; }
+.poster-batch-overlay .studio-handle.n { top: 0; }
+.poster-batch-overlay .studio-handle.s { top: 100%; }
+.poster-batch-overlay .studio-handle.w { left: 0; }
+.poster-batch-overlay .studio-handle.e { left: 100%; }
+.poster-batch-overlay .studio-handle:is(:hover,:focus-visible) { background: var(--accent); }
+/* Leave the middle draggable even at 5% zoomed out on a phone. */
+.poster-batch-overlay[data-narrow] .studio-handle:is(.nw,.sw) { left: -5px; }
+.poster-batch-overlay[data-narrow] .studio-handle:is(.ne,.se) { left: calc(100% + 5px); }
+.poster-batch-overlay[data-short] .studio-handle:is(.nw,.ne) { top: -5px; }
+.poster-batch-overlay[data-short] .studio-handle:is(.sw,.se) { top: calc(100% + 5px); }
+@media (pointer: coarse) {
+  .poster-batch-overlay:not([data-narrow],[data-short]) .studio-handle::before {
+    content: '';
+    position: absolute;
+    inset: -6px;
+  }
 }
 .poster-designer .poster-batch-name {
   display: block;

@@ -1,8 +1,9 @@
-import { computeRotatedBounds, inverseAnchorOffset, resolveWatermarkSize, type CanvasHitBox } from './studioCanvas'
+import { computeRotatedBounds, inverseAnchorOffset, resolveWatermarkSize, snapLayer, type CanvasHitBox } from './studioCanvas'
 import { clamp, createDefaultText, createDefaultWatermark, round2, type WatermarkLayer } from './studioRecipe'
 import { duplicatePosterPage, POSTER_MAX_IMAGES, POSTER_MAX_TEXTS, type PosterDocument, type PosterPage } from './posterDesigner.ts'
 
 export type BatchFitMode = 'contain' | 'width'
+export type BatchSlotHandle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e'
 export interface PosterBatchSlot {
   x_pct: number
   y_pct: number
@@ -21,19 +22,61 @@ export interface BatchStickerInput {
 export const DEFAULT_BATCH_SLOT: PosterBatchSlot = { x_pct: 11, y_pct: 11, w_pct: 78, h_pct: 22, fit_mode: 'contain' }
 export const POSTER_BATCH_MAX_ITEMS = 50
 
+const MIN_SLOT_PCT = 5
+
 export function normalizeSlot(slot: PosterBatchSlot): PosterBatchSlot {
-  const w_pct = round2(clamp(slot.w_pct, 5, 100))
-  const h_pct = round2(clamp(slot.h_pct, 5, 100))
+  const w_pct = round2(clamp(slot.w_pct, MIN_SLOT_PCT, 100))
+  const h_pct = round2(clamp(slot.h_pct, MIN_SLOT_PCT, 100))
   return { w_pct, h_pct, fit_mode: slot.fit_mode,
     x_pct: round2(clamp(slot.x_pct, 0, 100 - w_pct)),
     y_pct: round2(clamp(slot.y_pct, 0, 100 - h_pct)) }
 }
 
+// Both transforms use total pointer displacement from the original slot, in output pixels.
+export function moveBatchSlot(slot: PosterBatchSlot, canvasW: number, canvasH: number, dxPx: number, dyPx: number,
+  options: { snap?: boolean; altKey?: boolean; others?: CanvasHitBox[]; threshold?: number } = {}) {
+  const w = slot.w_pct * canvasW / 100, h = slot.h_pct * canvasH / 100
+  let x = clamp(slot.x_pct * canvasW / 100 + dxPx, 0, canvasW - w)
+  let y = clamp(slot.y_pct * canvasH / 100 + dyPx, 0, canvasH - h)
+  let guides: { x?: number; y?: number } = {}
+  if (options.snap && !options.altKey) {
+    const box: CanvasHitBox = { id: '__batch_slot__', kind: 'watermark', x, y, w, h, anchor: 'center', rotation: 0 }
+    const aligned = snapLayer(box, options.others ?? [], canvasW, canvasH, options.threshold ?? 5)
+    x = clamp(aligned.x, 0, canvasW - w)
+    y = clamp(aligned.y, 0, canvasH - h)
+    guides = aligned.guides
+  }
+  return { slot: normalizeSlot({ ...slot, x_pct: x * 100 / canvasW, y_pct: y * 100 / canvasH }), guides }
+}
+
+export function resizeBatchSlot(slot: PosterBatchSlot, canvasW: number, canvasH: number, handle: BatchSlotHandle,
+  dxPx: number, dyPx: number, keepAspect = false): PosterBatchSlot {
+  const sx = handle.includes('w') ? -1 : handle.includes('e') ? 1 : 0
+  const sy = handle.includes('n') ? -1 : handle.includes('s') ? 1 : 0
+  const { x_pct: x, y_pct: y, w_pct: w, h_pct: h } = slot
+  const maxW = sx < 0 ? x + w : 100 - x
+  const maxH = sy < 0 ? y + h : 100 - y
+  let width = clamp(w + sx * dxPx * 100 / canvasW, MIN_SLOT_PCT, maxW)
+  let height = clamp(h + sy * dyPx * 100 / canvasH, MIN_SLOT_PCT, maxH)
+  if (keepAspect && sx && sy) {
+    // Project onto the original pixel diagonal, just like a corner drag on a layer.
+    const pxW = w * canvasW / 100, pxH = h * canvasH / 100
+    const ratio = 1 + (sx * dxPx * pxW + sy * dyPx * pxH) / (pxW ** 2 + pxH ** 2)
+    const factor = clamp(ratio, Math.max(MIN_SLOT_PCT / w, MIN_SLOT_PCT / h), Math.min(maxW / w, maxH / h))
+    width = w * factor
+    height = h * factor
+  }
+  // Round dimensions first so half-step rounding never shifts the opposite edge.
+  const w_pct = round2(width), h_pct = round2(height)
+  return normalizeSlot({ ...slot, w_pct, h_pct,
+    x_pct: sx < 0 ? x + w - w_pct : x, y_pct: sy < 0 ? y + h - h_pct : y })
+}
+
 export function slotFromHitBox(canvasW: number, canvasH: number, box: CanvasHitBox,
   fit_mode: BatchFitMode = 'contain'): PosterBatchSlot {
   const bounds = computeRotatedBounds(box.w, box.h, box.rotation ?? 0)
-  const w_pct = clamp(bounds.width * 100 / canvasW, 5, 100)
-  const h_pct = clamp(bounds.height * 100 / canvasH, 5, 100)
+  const w_pct = clamp(bounds.width * 100 / canvasW, MIN_SLOT_PCT, 100)
+  const h_pct = clamp(bounds.height * 100 / canvasH, MIN_SLOT_PCT, 100)
   return normalizeSlot({ w_pct, h_pct, fit_mode,
     x_pct: (box.x + box.w / 2) * 100 / canvasW - w_pct / 2,
     y_pct: (box.y + box.h / 2) * 100 / canvasH - h_pct / 2 })

@@ -113,6 +113,8 @@ export function PosterBatchPanel({ page, logos, presets, draft, stickers, replac
         <option value="">在槽位中心新建文字</option>
         {page.texts.map((t, i) => !t.locked && <option key={t.id} value={t.id}>替换文字 {i + 1} · {t.content.slice(0, 30)}</option>)}
       </select>}
+      {images && target ? <small>直接拖动画布上的原贴纸或拉动控制点，调整替换位置和大小。</small>
+        : !target && draft.showSlot && <small>拖动蓝框调整位置，拉动边角缩放。按住 Shift 拖角可等比缩放。</small>}
       {!target && <SlotControls slot={slot} update={updateSlot} />}
       {images && <select aria-label="贴纸适配方式" value={slot.fit_mode}
         onChange={e => updateSlot({ ...slot, fit_mode: e.target.value === 'width' ? 'width' : 'contain' })}>

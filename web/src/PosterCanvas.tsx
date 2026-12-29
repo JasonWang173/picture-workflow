@@ -1,13 +1,15 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from 'react'
 import { Minus, Plus, Scan } from 'lucide-react'
 import {
-  hitTestCanvas, inverseAnchorOffset, renderStudioPreviewCanvas, snapLayer,
+  computeAnchorPosition, hitTestCanvas, inverseAnchorOffset, renderStudioPreviewCanvas, resolveWatermarkSize, snapLayer,
   type CanvasHitBox, type StudioFontInfo,
 } from './studioCanvas'
 import { clamp, type TextLayer, type WatermarkLayer } from './studioRecipe'
 import { StudioHandles } from './StudioHandles'
-import { transformLayer, type LayerHandle, type Layer } from './studioTransform'
-import type { PosterBatchSlot } from './posterBatch'
+import { handles, transformLayer, type LayerHandle, type Layer } from './studioTransform'
+import {
+  fitStickerToSlot, moveBatchSlot, resizeBatchSlot, slotFromHitBox, type BatchSlotHandle, type PosterBatchSlot,
+} from './posterBatch'
 import { pageToStudioRecipe, type PosterPage } from './posterDesigner.ts'
 
 export interface PosterResources {
@@ -64,9 +66,25 @@ function outlineStyle(box: CanvasHitBox, scale: number) {
   }
 }
 
-type Feedback = { handle?: LayerHandle; guides: { x?: number; y?: number } }
+type Feedback = { slot?: boolean; handle?: LayerHandle; guides: { x?: number; y?: number } }
+type Rect = Pick<CanvasHitBox, 'x' | 'y' | 'w' | 'h' | 'rotation'>
+type PreviewSticker = { url: string; naturalWidth: number; naturalHeight: number }
 
-function dragLabel(box: CanvasHitBox, feedback: Feedback, width: number, height: number) {
+function stickerPreview(slot: PosterBatchSlot, sticker: PreviewSticker, width: number, height: number) {
+  const { naturalWidth, naturalHeight } = sticker
+  try {
+    const wm = fitStickerToSlot(width, height, slot, naturalWidth, naturalHeight)
+    const { targetW, targetH } = resolveWatermarkSize(width, height, naturalWidth, naturalHeight,
+      wm.scale_pct, wm.scale_base, wm.scale_y_pct)
+    const { x, y } = computeAnchorPosition(width, height, targetW, targetH, wm.anchor, wm.offset_x_pct, wm.offset_y_pct)
+    return { x, y, w: targetW, h: targetH }
+  } catch {
+    // A very narrow image may not fit at minimum scale. Keep the slot editable.
+    return null
+  }
+}
+
+function dragLabel(box: Rect, feedback: Feedback, width: number, height: number) {
   if (feedback.handle === 'rotate') return { text: Math.round(box.rotation ?? 0) + '°' }
   if (feedback.handle) return { text: Math.round(box.w) + ' × ' + Math.round(box.h) + ' px' }
   const x = box.x + box.w / 2, y = box.y + box.h / 2
@@ -78,13 +96,18 @@ function dragLabel(box: CanvasHitBox, feedback: Feedback, width: number, height:
   return { text: 'X ' + Math.round(x) + ' · Y ' + Math.round(y) }
 }
 
-type Drag = {
-  pointer: number; box: CanvasHitBox; x: number; y: number; handle?: LayerHandle; layer: Layer; moved: boolean
-}
+type Drag = { pointer: number; x: number; y: number; moved: boolean } & (
+  | { box: CanvasHitBox; handle?: LayerHandle; layer: Layer }
+  | { slot: PosterBatchSlot; handle?: BatchSlotHandle }
+)
 
 export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, checkerTone, chooseChecker,
-  selected, selectedBox, hitBoxes, batchSlotOverlay, select, change, snap, actions, pageNumber, count }: {
+  selected, selectedBox, hitBoxes, batchSlotOverlay, batchTargetId, onChangeBatchSlot, batchPreviewSticker,
+  select, change, snap, actions, pageNumber, count }: {
   batchSlotOverlay?: PosterBatchSlot | null
+  batchTargetId?: string
+  onChangeBatchSlot?: (slot: PosterBatchSlot, merge: boolean) => void
+  batchPreviewSticker?: PreviewSticker | null
   hitBoxes?: RefObject<CanvasHitBox[]>
   page: PosterPage; resources: PosterResources; selected: string | null; select: (id: string | null) => void
   change: (id: string, patch: Partial<TextLayer & WatermarkLayer>, merge: boolean) => void
@@ -101,6 +124,7 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
   const [hoveredId, setHoveredId] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const selection = useRef<HTMLDivElement>(null)
+  const slotFrame = useRef<HTMLDivElement>(null)
   const hud = useRef<HTMLDivElement>(null)
   const drag = useRef<Drag | null>(null)
   const { width, height } = page
@@ -112,8 +136,20 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
   const edge = Math.min(4096, Math.max(1000, Math.ceil(Math.max(width, height) * scale * window.devicePixelRatio)))
   const box = boxes.find(b => b.id === selected)
   const hovered = boxes.find(b => b.id === hoveredId)
+  // Read the live hit box when replacing a layer, including during resize, rotation and undo.
+  const target = batchTargetId && boxes.find(b => b.id === batchTargetId && b.kind === 'watermark' && !b.locked)
+  const slot = batchTargetId
+    ? target && batchSlotOverlay ? slotFromHitBox(width, height, target, batchSlotOverlay.fit_mode) : null
+    : batchSlotOverlay
+  const slotBox = slot && {
+    x: width * slot.x_pct / 100, y: height * slot.y_pct / 100,
+    w: width * slot.w_pct / 100, h: height * slot.h_pct / 100,
+  }
+  const editable = !!(slot && onChangeBatchSlot)
+  const preview = slot && batchPreviewSticker && stickerPreview(slot, batchPreviewSticker, width, height)
   const guides = feedback?.guides
-  const label = feedback && box && !box.locked ? dragLabel(box, feedback, width, height) : null
+  const activeBox = feedback?.slot ? slotBox : box && !box.locked ? box : null
+  const label = feedback && activeBox ? dragLabel(activeBox, feedback, width, height) : null
   useLayoutEffect(() => {
     selectedBox.current = box ?? null
     return () => { selectedBox.current = null }
@@ -133,16 +169,25 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
       if (current && target.hasPointerCapture(current.pointer)) target.releasePointerCapture(current.pointer)
     }
   }, [])
+  // Dragging a slot only changes metadata. Keep the master canvas and its hit boxes intact.
   useLayoutEffect(() => {
     const result = renderStudioPreviewCanvas({ canvas: canvas.current!, source: null, blankCanvas: page, backdropImage,
       recipe: pageToStudioRecipe(page), ...resources, maxRenderEdge: edge })
     if (hitBoxes) hitBoxes.current = result.hitBoxes
     setBoxes(result.hitBoxes)
-  }, [page, resources, edge, backdropImage, hitBoxes])
+  }, [width, height, page.background, page.backgroundImage, page.texts, page.watermarks, resources, edge, backdropImage, hitBoxes])
+
+  useLayoutEffect(() => {
+    if (!editable && drag.current && 'slot' in drag.current) {
+      drag.current = null
+      setFeedback(null)
+    }
+  }, [editable])
 
   // Use the transformed selection bounds, so the badge stays upright at every angle and zoom.
   const positionHud = useCallback(() => {
-    const panel = viewport.current, border = selection.current, badge = hud.current, surface = canvas.current
+    const panel = viewport.current, badge = hud.current, surface = canvas.current
+    const border = drag.current && 'slot' in drag.current ? slotFrame.current : selection.current
     if (!panel || !border || !badge || !surface) return
     const view = panel.getBoundingClientRect(), rect = border.getBoundingClientRect()
     const x = rect.left + rect.width / 2 - view.left - badge.offsetWidth / 2
@@ -153,7 +198,7 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
     badge.style.left = clamp(x, 5, panel.clientWidth - badge.offsetWidth - 5) + 'px'
     badge.style.top = clamp(y, 5, panel.clientHeight - badge.offsetHeight - 5) + 'px'
   }, [])
-  useLayoutEffect(positionHud, [positionHud, label?.text, box, scale, area])
+  useLayoutEffect(positionHud, [positionHud, label?.text, box, slot, scale, area])
 
   const point = (e: Pick<PointerEvent, 'clientX' | 'clientY'>) => {
     const rect = canvas.current!.getBoundingClientRect()
@@ -172,10 +217,21 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
     canvas.current!.setPointerCapture(e.pointerId)
     drag.current = { pointer: e.pointerId, box: hit, ...p, handle, moved: false, layer }
   }
+  function startSlot(e: PointerEvent, handle?: BatchSlotHandle) {
+    if (!slot || !onChangeBatchSlot || !e.isPrimary || e.button !== 0 || drag.current) return
+    e.preventDefault()
+    e.stopPropagation()
+    setHoveredId(null)
+    select(null)
+    // Capture on the frame: an edge handle can disappear as the slot shrinks.
+    slotFrame.current!.focus({ preventScroll: true })
+    slotFrame.current!.setPointerCapture(e.pointerId)
+    drag.current = { pointer: e.pointerId, slot, ...point(e), handle, moved: false }
+  }
   function move(e: PointerEvent) {
     const d = drag.current
     if (!d) {
-      if (e.pointerType === 'touch') return
+      if (e.pointerType === 'touch' || e.currentTarget !== canvas.current) return
       const p = point(e)
       setHoveredId(hitTestCanvas(boxes, p.x, p.y, true)?.id ?? null)
       return
@@ -184,6 +240,20 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
     const p = point(e)
     const dx = p.x - d.x, dy = p.y - d.y
     if (!d.moved && Math.hypot(dx, dy) * scale < 1) return
+    if ('slot' in d) {
+      if (!onChangeBatchSlot) return
+      const result = d.handle
+        ? { slot: resizeBatchSlot(d.slot, width, height, d.handle, dx, dy, e.shiftKey), guides: {} }
+        : moveBatchSlot(d.slot, width, height, dx, dy, { snap, altKey: e.altKey, others: boxes, threshold: 5 / scale })
+      setFeedback({ slot: true, handle: d.handle, guides: result.guides })
+      // Snapping or a clamped edge can leave the first few frames unchanged.
+      const next = result.slot
+      if (!d.moved && next.x_pct === d.slot.x_pct && next.y_pct === d.slot.y_pct &&
+          next.w_pct === d.slot.w_pct && next.h_pct === d.slot.h_pct) return
+      onChangeBatchSlot(next, d.moved)
+      d.moved = true
+      return
+    }
     const { box: b, handle } = d
     const angle = b.rotation ?? 0
     let patch: Partial<TextLayer & WatermarkLayer>
@@ -246,11 +316,35 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
               }} />
             {hovered && hovered.id !== selected && !feedback &&
               <div className="poster-hover-box" aria-hidden="true" style={outlineStyle(hovered, scale)} />}
-            {batchSlotOverlay && <div className="poster-batch-overlay" aria-hidden="true" style={{
-              left: batchSlotOverlay.x_pct + '%', top: batchSlotOverlay.y_pct + '%',
-              width: batchSlotOverlay.w_pct + '%', height: batchSlotOverlay.h_pct + '%',
-            }}>
-              <span>替换槽位 · {Math.round(width * batchSlotOverlay.w_pct / 100)}×{Math.round(height * batchSlotOverlay.h_pct / 100)} px</span>
+            {slot && slotBox && <div ref={slotFrame}
+              className={'poster-batch-overlay' + (editable ? ' is-editable' : '') + (feedback?.slot ? ' is-dragging' : '')}
+              role="group" aria-label="替换槽位" tabIndex={editable ? 0 : undefined}
+              data-narrow={slotBox.w * scale < 32 || undefined} data-short={slotBox.h * scale < 32 || undefined}
+              style={{ left: slot.x_pct + '%', top: slot.y_pct + '%', width: slot.w_pct + '%', height: slot.h_pct + '%' }}
+              onPointerDown={e => startSlot(e)} onPointerMove={move} onPointerUp={release}
+              onPointerCancel={release} onLostPointerCapture={release}
+              onKeyDown={e => {
+                if (!onChangeBatchSlot || selected || drag.current || e.ctrlKey || e.metaKey || e.altKey) return
+                const step = e.shiftKey ? 10 : 1
+                const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+                const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
+                if (!dx && !dy) return
+                e.preventDefault()
+                onChangeBatchSlot(moveBatchSlot(slot, width, height, dx, dy).slot, false)
+              }}>
+              {preview && batchPreviewSticker && <img className="poster-batch-preview" alt="" draggable={false}
+                src={batchPreviewSticker.url} style={{
+                  left: (preview.x - slotBox.x) * scale, top: (preview.y - slotBox.y) * scale,
+                  width: preview.w * scale, height: preview.h * scale,
+                }} />}
+              <span data-right={slot.x_pct > 50 || undefined}>{batchPreviewSticker && !preview ? '贴纸过窄，请加高槽位' :
+                (preview ? '预览第 1 张' : '替换槽位') + ' · ' + Math.round(slotBox.w) + '×' + Math.round(slotBox.h) + ' px'}</span>
+              {editable && handles.map(handle => {
+                if (handle === 'rotate' || ((handle === 'e' || handle === 'w') && slotBox.h * scale < 32) ||
+                  ((handle === 'n' || handle === 's') && slotBox.w * scale < 32)) return null
+                return <button type="button" key={handle} className={'studio-handle ' + handle}
+                  aria-label={'缩放替换槽位 ' + handle} onPointerDown={e => startSlot(e, handle)} />
+              })}
             </div>}
             {guides?.x !== undefined && <i className="studio-snap-x" style={{ left: guides.x * scale }} />}
             {guides?.y !== undefined && <i className="studio-snap-y" style={{ top: guides.y * scale }} />}
