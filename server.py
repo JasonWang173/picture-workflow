@@ -49,6 +49,8 @@ from food_compositor.archive_snapshot import (
 )
 from food_compositor.archive_thumbs import ArchiveThumbCache, archive_thumb_key
 from food_compositor.db_backup import DailyBackupScheduler
+from food_compositor.desktop_release import valid_filename as valid_desktop_filename
+from food_compositor.desktop_release_api import UPDATES_PATH, create_desktop_release_router
 from food_compositor.naming_api import create_naming_router
 from food_compositor.naming_store import NamingStore
 from food_compositor.lifecycle import RESTART, ServiceShuttingDown, lifecycle
@@ -82,7 +84,8 @@ _local_oss_settings = ROOT / "runtime" / "local-oss.json"
 if _local_oss_settings.is_file():
     try:
         _settings = json.loads(_local_oss_settings.read_text(encoding="utf-8"))
-        for _name in ("OSS_BUCKET", "OSS_ENDPOINT", "OSS_TEMPLATE_PREFIX", "OSS_COMPOSITION_PREFIX", "OSS_TRANSPORT"):
+        for _name in ("OSS_BUCKET", "OSS_ENDPOINT", "OSS_TEMPLATE_PREFIX", "OSS_COMPOSITION_PREFIX", "OSS_TRANSPORT",
+                      "OSS_DESKTOP_RELEASE_PREFIX"):
             if isinstance(_settings.get(_name), str):
                 os.environ.setdefault(_name, _settings[_name])
     except (OSError, ValueError, AttributeError):
@@ -193,6 +196,13 @@ class RequireAccount:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             path = get_route_path(scope)
+            # The native updater has no browser login cookie. Never exempt the
+            # rest of /api/desktop or forward malformed paths to the SPA.
+            if scope["method"] in {"GET", "HEAD"} and path.startswith(UPDATES_PATH):
+                if not valid_desktop_filename(path[len(UPDATES_PATH):]):
+                    return await JSONResponse({"detail": "Not Found"}, status_code=404,
+                                              headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return await self.app(scope, receive, send)
             if path == "/api/internal/diagnostics":
                 if not _local_diagnostics(Request(scope)):
                     return await JSONResponse({"detail": "Not Found"}, status_code=404,
@@ -2728,6 +2738,7 @@ studio_jobs = StudioJobs(
 app.include_router(conversion_jobs.router)
 app.include_router(studio_jobs.router)
 app.include_router(create_account_router(account_store))
+app.include_router(create_desktop_release_router(lambda: _oss_bucket()))
 app.include_router(create_naming_router(naming_store))
 
 

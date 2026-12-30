@@ -33,4 +33,4 @@ function windowBounds(saved, displays, primary) {
   return { width: Math.min(1440, primary.width), height: Math.min(900, primary.height) }
 }
 
-module.exports = { startURL, webURL, trustedSender, windowBounds }
+module.exports = { production, startURL, webURL, trustedSender, windowBounds }

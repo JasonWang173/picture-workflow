@@ -3,6 +3,7 @@ const { app, BrowserWindow, Menu, dialog, screen, session, shell } = require('el
 const fs = require('node:fs')
 const path = require('node:path')
 const { registerBridge } = require('./ipc.cjs')
+const { setupUpdater } = require('./updater.cjs')
 const { startURL, webURL, windowBounds } = require('./policy.cjs')
 
 function readSettings(file) {
@@ -37,7 +38,7 @@ function downloads() {
   return { getDirectory, saveDirectory }
 }
 
-function setupNavigation(win, start) {
+function setupNavigation(win, start, checkForUpdates) {
   const contents = win.webContents
   let timer, offline = false
   function failed(reason) {
@@ -86,6 +87,7 @@ function setupNavigation(win, start) {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: '工坊', submenu: [
       { label: '当前桌面壳版本 v' + app.getVersion(), enabled: false },
+      { label: '检查桌面端更新…', click: () => { void checkForUpdates() } },
       { type: 'separator' },
       { label: '刷新', accelerator: 'F5', click: refresh },
       { label: '重新加载', accelerator: 'Ctrl+R', click: refresh },
@@ -124,8 +126,9 @@ function openWindow() {
   })
   if (state.maximized === true) win.maximize()
   win.on('close', () => saveSettings('window-state.json', { ...win.getNormalBounds(), maximized: win.isMaximized() }))
-  registerBridge(win, start.origin, downloads())
-  setupNavigation(win, start)
+  const writes = registerBridge(win, start.origin, downloads())
+  const checkForUpdates = setupUpdater({ app, win, dialog, origin: start.origin, writes })
+  setupNavigation(win, start, checkForUpdates)
 }
 
 if (!app.requestSingleInstanceLock()) {

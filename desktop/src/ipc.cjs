@@ -50,10 +50,10 @@ function registerBridge(win, origin, preferences) {
 
   // Let a two-step rename or replacement finish even if the window closes mid-write.
   const mutations = new Set(['overwriteFile', 'renameFile', 'writeFileToDirectory', 'copyFileToDirectory'])
-  let pending = 0, closing = false
+  let pending = 0, closing = false, installing = false
   for (const [name, method] of Object.entries(methods)) {
     ipcMain.handle('framefood:' + name, async (event, ...args) => {
-      if (closing || !trustedSender(event, contents, origin)) return { error: '此页面无权使用本机文件' }
+      if (installing || closing || !trustedSender(event, contents, origin)) return { error: '当前窗口无法使用本机文件' }
       if (mutations.has(name)) pending++
       try {
         return { value: await method(...args) }
@@ -74,6 +74,11 @@ function registerBridge(win, origin, preferences) {
   win.on('closed', () => {
     for (const name of Object.keys(methods)) ipcMain.removeHandler('framefood:' + name)
   })
+  return {
+    hasPendingMutations: () => pending > 0,
+    // Prevent an IPC call from starting between quitAndInstall and Electron's close event.
+    setInstalling: value => { installing = value },
+  }
 }
 
 module.exports = { registerBridge }

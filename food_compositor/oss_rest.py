@@ -9,7 +9,9 @@ import base64
 import hashlib
 import hmac
 import mimetypes
+import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,7 +53,28 @@ class Bucket:
         self.base_url = f'https://{bucket}.{parsed.netloc}'
         self.timeout = connect_timeout
 
-    def _request(self, method: str, key: str = '', *, params: dict | None = None, data=None, content_type: str = ''):
+    def _signature(self, method: str, resource: str, date: str, content_type: str = '') -> str:
+        sign_data = f'{method}\n\n{content_type}\n{date}\n{resource}'.encode('utf-8')
+        digest = hmac.new(self.auth.access_key_secret.encode('utf-8'), sign_data, hashlib.sha1).digest()
+        return base64.b64encode(digest).decode('ascii')
+
+    def sign_url(self, method: str, key: str, expires: int = 900, *,
+                 response_content_disposition: str | None = None) -> str:
+        expires_ts = int(time.time()) + max(60, min(expires, 3600))
+        resource = f'/{self.bucket}/{key}'
+        query = {'OSSAccessKeyId': self.auth.access_key_id, 'Expires': str(expires_ts)}
+        if response_content_disposition is not None:
+            if '\r' in response_content_disposition or '\n' in response_content_disposition:
+                raise ValueError('下载文件名无效')
+            # The V1 canonical resource includes the *unescaped* response override.
+            resource += '?response-content-disposition=' + response_content_disposition
+            query['response-content-disposition'] = response_content_disposition
+        query['Signature'] = self._signature(method, resource, str(expires_ts))
+        return (self.base_url + '/' + urllib.parse.quote(key, safe='/') + '?'
+                + urllib.parse.urlencode(query, quote_via=urllib.parse.quote))
+
+    def _request(self, method: str, key: str = '', *, params: dict | None = None, data=None,
+                 content_type: str = '', content_length: int | None = None):
         date = formatdate(usegmt=True)
         resource = f'/{self.bucket}/{key}'
         # ListObjectsV2 continuation-token is a signed V1 subresource (unlike
@@ -60,10 +83,10 @@ class Bucket:
         if params and 'continuation-token' in params:
             token = params['continuation-token']
             resource += '?continuation-token' + ('=' + token if token else '')
-        sign_data = f'{method}\n\n{content_type}\n{date}\n{resource}'.encode('utf-8')
-        digest = hmac.new(self.auth.access_key_secret.encode('utf-8'), sign_data, hashlib.sha1).digest()
-        signature = base64.b64encode(digest).decode('ascii')
+        signature = self._signature(method, resource, date, content_type)
         headers = {'Date': date, 'Authorization': f'OSS {self.auth.access_key_id}:{signature}'}
+        if content_length is not None:
+            headers['Content-Length'] = str(content_length)
         if content_type:
             headers['Content-Type'] = content_type
         url = self.base_url + '/' + urllib.parse.quote(key, safe='/')
@@ -98,14 +121,25 @@ class Bucket:
     def get_object(self, key: str):
         return self._request('GET', key)
 
+    def object_exists(self, key: str) -> bool:
+        try:
+            with self._request('HEAD', key):
+                return True
+        except NoSuchKey:
+            return False
+
     def get_object_to_file(self, key: str, filename: str):
         with self.get_object(key) as source, open(filename, 'wb') as target:
             while chunk := source.read(65536):
                 target.write(chunk)
 
     def put_object_from_file(self, key: str, filename: str):
+        content_type = mimetypes.guess_type(key)[0] or 'application/octet-stream'
         with open(filename, 'rb') as source:
-            self.put_object(key, source.read())
+            # urllib streams the open file. An explicit length avoids chunked transfer.
+            with self._request('PUT', key, data=source, content_type=content_type,
+                               content_length=os.fstat(source.fileno()).st_size):
+                pass
 
     def put_object(self, key: str, data):
         if isinstance(data, str):

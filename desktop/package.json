@@ -1,7 +1,7 @@
 {
   "name": "framefood-desktop",
   "productName": "FrameFood 海报工坊",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "FrameFood 海报工坊 Windows 桌面客户端",
   "author": "FrameFood",
   "private": true,
@@ -21,6 +21,13 @@
   "build": {
     "appId": "com.ainiankj.framefood",
     "productName": "FrameFood 海报工坊",
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://cwb.ainiankj.com/api/desktop/updates",
+        "useMultipleRangeRequest": false
+      }
+    ],
     "files": [
       "src/**/*",
       "assets/icon.ico"
@@ -33,6 +40,7 @@
       ]
     },
     "nsis": {
+      "artifactName": "FrameFood-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
@@ -41,5 +49,9 @@
       "allowElevation": false,
       "perMachine": false
     }
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11",
+    "semver": "7.7.4"
   }
 }

@@ -208,7 +208,9 @@ python -m tools.manage_accounts list
 
 点击顶栏账号可查看本机免登录到期日。「退出登录」立即吊销本机凭证。「修改密码」需验证原密码，修改后所有设备均须使用新密码重新登录。
 
-除 `/api/health`、`/api/ready` 和 `/api/auth/` 下的认证接口外，所有 `/api/*` 请求均需有效会话。未登录时可正常加载首页和前端静态资源。
+除 `/api/health`、`/api/ready`、`/api/auth/` 下的认证接口及白名单内的桌面更新文件外，业务接口均需有效会话。未登录时可正常加载首页和前端静态资源。
+
+登录后，普通浏览器可通过顶栏的「下载桌面端」获取最新 Windows 安装包。`/api/desktop/latest` 和 `/api/desktop/download` 需要登录。客户端通过 `GET` 或 `HEAD /api/desktop/updates/{filename}` 独立更新，无需登录，仅可访问更新清单、符合发布命名的安装包与差量文件。大文件通过 15 分钟有效的 OSS 签名地址下载。详见[桌面端使用和发布说明](desktop/README.md)。
 
 账号管理命令还支持 `reset-password`、`disable` 和 `enable`。重设密码或停用账号后，已有登录会话和所有浏览器的免登录凭证立即失效。账号数据默认保存在同主机的 `runtime/accounts.sqlite3`，可通过 `WORKFLOW_ACCOUNTS_DB` 指定路径。正式环境通过 HTTPS 登录，本机回环地址可用于开发测试。
 

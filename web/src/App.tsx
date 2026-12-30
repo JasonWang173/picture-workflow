@@ -9,6 +9,7 @@ import { IdleHistoryWall } from './IdleHistoryWall'
 import { ProductSelection } from './productSelection'
 import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
 import { AccountControls } from './AccountControls'
+import { DesktopDownloadButton } from './DesktopDownloadButton'
 import { LoginScreen, SessionLoading } from './LoginScreen'
 import { composeBlocker, firstOutputFilename } from './compositionGuidance'
 import { dayIdentity } from './compositionArchiveFolders'
@@ -1400,6 +1401,7 @@ function WorkbenchApp({ account, session, onChange }: {
             setArchiveOpen(true)
             window.location.hash = 'space-station'
           }}>合成空间站</button>
+          <DesktopDownloadButton />
           <AccountControls account={account} session={session} onChange={onChange} open={accountOpen} setOpen={setAccountOpen} />
           <span className="engine-status"><i /> Python compositor</span>
           <span className="version">v0.1</span>

@@ -1,10 +1,11 @@
 # FrameFood 海报工坊 · Windows x64
 
-客户端启动时访问 `https://cwb.ainiankj.com`。安装包只包含 Electron、文件桥、离线页及图标。首次发布时请同时发布本分支的 `web/dist/`。以后在文件桥 v1 能力范围内更新网站，用户刷新窗口即可使用新功能。
+客户端启动时访问 `https://cwb.ainiankj.com`。网站更新后刷新窗口即可使用新功能。文件桥、离线页和 Electron 运行环境随桌面安装包更新。
 
 ## 使用
 
-- 安装版位于 `dist/FrameFood 海报工坊 Setup 1.0.0.exe`。可选择当前用户可写的安装位置，例如 D 盘。浏览器缓存、窗口尺寸和上次保存目录仍由 Electron 保存在用户数据目录中。
+- 在普通浏览器登录工作台，点击顶栏「下载桌面端」。安装包文件名为 `FrameFood-Setup-1.0.1.exe`。可选择当前用户可写的安装位置，例如 D 盘。浏览器缓存、窗口尺寸和上次保存目录仍由 Electron 保存在用户数据目录中。
+- 1.0.0 没有内置更新器，需手动安装一次 1.0.1。此后客户端启动 8 秒后自动检查，也可以按 Alt 打开「工坊 → 检查桌面端更新」。选择下载后，可立即重启安装或等到退出时安装。写入文件时暂不能立即重启。
 - 免安装版需要保留整个 `dist/win-unpacked/`。双击其中的 `FrameFood 海报工坊.exe` 即可启动。重复启动会激活当前窗口。
 - 在受信任的电脑上选择登录页的 30 天快捷登录选项。重启后按网站原有规则选择账号。桌面端不保存账号密码。
 - 按 Alt 展开菜单。F5 或 Ctrl+R 刷新，Ctrl+Shift+R 忽略缓存刷新，Ctrl+=、Ctrl+- 和 Ctrl+0 调整缩放。
@@ -41,3 +42,21 @@ npm start --prefix desktop -- --url=http://127.0.0.1:8000
 也可用环境变量 `DESKTOP_START_URL` 指定地址。只有显式指定端口的 `http://127.0.0.1` 或 `http://localhost` 可用于本机联调。使用本地地址时仅该来源能够使用文件桥。请只连接自己信任的本机服务。
 
 发布前可在两个临时子文件夹中分别放入一张同名 PNG 和一个内容不同的视频。在客户端中验证模板工坊同名覆盖、命名器原位改名及撤销、转换器另存和变格式覆盖。检查旧图进入回收站，在普通浏览器中确认原有下载与文件夹授权流程仍可使用。未配置签名证书时，生成的程序和安装包均未签名。
+
+## 发布桌面版本
+
+先按[发布与恢复](../docs/operations.md)部署支持下载接口的后端与网页。每次发布桌面版本时递增 `desktop/package.json` 的版本号并同步锁文件，再从仓库根目录执行以下命令。
+
+```powershell
+npm run build:win --prefix desktop
+python tools/publish_desktop_release.py --dist desktop/dist --dry-run
+python tools/publish_desktop_release.py --dist desktop/dist
+```
+
+发布脚本读取 `OSS_BUCKET`、`OSS_ENDPOINT`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`。可传入 `--env-file` 指定含上述变量的私有配置文件。发布机与服务端使用相同的 `OSS_DESKTOP_RELEASE_PREFIX`，默认值为 `desktop-releases/win-x64/`。外网发布时使用公网 HTTPS endpoint。ECS 可使用阿里云内网 endpoint，服务端会将下载链接转换为对应区域的公网地址。
+
+脚本校验大小和 SHA-512，依次上传 EXE、同名 .blockmap，最后更新 latest.yml。请保留历史版本的差量文件，避免并发发布到同一前缀。清单缓存 60 秒，未找到版本时缓存 15 秒。发布后核对[公开清单](https://cwb.ainiankj.com/api/desktop/updates/latest.yml)并实测登录后的下载按钮。任何人都可通过公开更新接口取得桌面安装包，私有桶的其他内容仍受原有访问控制保护。
+
+安装版会优先复用已有安装包缓存，以单段 Range 请求获取变更块。缓存缺失或差量失败时会回退到整包下载。两种路径都验证 SHA-512。当前版本没有 Windows 代码签名，SHA-512 用于检查文件与清单是否一致，发布端必须保护好存储桶写权限和 HTTPS 站点。
+
+开发模式默认不检查更新。测试打包版时可将 `DESKTOP_UPDATE_URL` 指向本机回环 HTTP 服务，例如 `http://127.0.0.1:8310/updates`。仅使用可信测试服务和隔离的缓存目录。
