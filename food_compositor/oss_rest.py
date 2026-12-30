@@ -42,7 +42,8 @@ class Auth:
 
 
 class Bucket:
-    def __init__(self, auth: Auth, endpoint: str, bucket: str, connect_timeout: int = 15):
+    def __init__(self, auth: Auth, endpoint: str, bucket: str, connect_timeout: int = 15, *,
+                 private_uploads: bool = False):
         parsed = urllib.parse.urlsplit(endpoint)
         if parsed.scheme != 'https' or not parsed.hostname or parsed.path not in ('', '/') or parsed.query or parsed.fragment or parsed.username or parsed.password:
             raise ValueError('OSS_ENDPOINT 必须是 HTTPS OSS 服务地址')
@@ -52,9 +53,13 @@ class Bucket:
         self.bucket = bucket
         self.base_url = f'https://{bucket}.{parsed.netloc}'
         self.timeout = connect_timeout
+        self.private_uploads = private_uploads
 
-    def _signature(self, method: str, resource: str, date: str, content_type: str = '') -> str:
-        sign_data = f'{method}\n\n{content_type}\n{date}\n{resource}'.encode('utf-8')
+    def _signature(self, method: str, resource: str, date: str, content_type: str = '',
+                   oss_headers: dict[str, str] | None = None) -> str:
+        # V1 places sorted, lower-case x-oss-* headers immediately before the resource.
+        canonical = ''.join(f'{name}:{value}\n' for name, value in sorted((oss_headers or {}).items()))
+        sign_data = f'{method}\n\n{content_type}\n{date}\n{canonical}{resource}'.encode('utf-8')
         digest = hmac.new(self.auth.access_key_secret.encode('utf-8'), sign_data, hashlib.sha1).digest()
         return base64.b64encode(digest).decode('ascii')
 
@@ -83,8 +88,9 @@ class Bucket:
         if params and 'continuation-token' in params:
             token = params['continuation-token']
             resource += '?continuation-token' + ('=' + token if token else '')
-        signature = self._signature(method, resource, date, content_type)
-        headers = {'Date': date, 'Authorization': f'OSS {self.auth.access_key_id}:{signature}'}
+        oss_headers = {'x-oss-object-acl': 'private'} if self.private_uploads and method == 'PUT' else {}
+        signature = self._signature(method, resource, date, content_type, oss_headers)
+        headers = {'Date': date, 'Authorization': f'OSS {self.auth.access_key_id}:{signature}', **oss_headers}
         if content_length is not None:
             headers['Content-Length'] = str(content_length)
         if content_type:

@@ -55,7 +55,9 @@ python tools/publish_desktop_release.py --dist desktop/dist
 
 发布脚本读取 `OSS_BUCKET`、`OSS_ENDPOINT`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`。可传入 `--env-file` 指定含上述变量的私有配置文件。发布机与服务端使用相同的 `OSS_DESKTOP_RELEASE_PREFIX`，默认值为 `desktop-releases/win-x64/`。外网发布时使用公网 HTTPS endpoint。ECS 可使用阿里云内网 endpoint，服务端会将下载链接转换为对应区域的公网地址。
 
-脚本校验大小和 SHA-512，依次上传 EXE、同名 .blockmap，最后更新 latest.yml。请保留历史版本的差量文件，避免并发发布到同一前缀。清单缓存 60 秒，未找到版本时缓存 15 秒。发布后核对[公开清单](https://cwb.ainiankj.com/api/desktop/updates/latest.yml)并实测登录后的下载按钮。任何人都可通过公开更新接口取得桌面安装包，私有桶的其他内容仍受原有访问控制保护。
+脚本校验大小和 SHA-512，依次上传 EXE、同名 .blockmap，最后更新 latest.yml。每次上传均显式设置对象权限为 private，不改动存储桶权限。请保留历史版本的差量文件，避免并发发布到同一前缀。清单缓存 60 秒，未找到版本时缓存 15 秒。
+
+发布后核对[公开清单](https://cwb.ainiankj.com/api/desktop/updates/latest.yml)并实测登录后的下载按钮。未经签名直接访问这三个 OSS 对象应返回 403。任何人均可通过公开更新接口取得安装包的临时签名链接。
 
 安装版会优先复用已有安装包缓存，以单段 Range 请求获取变更块。缓存缺失或差量失败时会回退到整包下载。两种路径都验证 SHA-512。当前版本没有 Windows 代码签名，SHA-512 用于检查文件与清单是否一致，发布端必须保护好存储桶写权限和 HTTPS 站点。
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import io
 import os
 import tempfile
@@ -20,6 +21,39 @@ def manifest(data: bytes, version: str = "1.0.1") -> bytes:
         f"version: {version}\nfiles:\n  - url: {name}\n    sha512: {digest}\n    size: {len(data)}\n"
         f"path: {name}\nsha512: {digest}\nreleaseDate: '2026-12-30T08:10:00.000Z'\n"
     ).encode()
+
+
+class DesktopReleaseAclTests(unittest.TestCase):
+    def test_release_puts_sign_the_private_acl_but_reads_and_regular_uploads_do_not(self):
+        release = publisher.make_bucket({
+            "OSS_ACCESS_KEY_ID": "test-id", "OSS_ACCESS_KEY_SECRET": "test-secret",
+            "OSS_ENDPOINT": "https://oss.example.test", "OSS_BUCKET": "test-bucket",
+        })
+        regular = publisher.oss_rest.Bucket(release.auth, "https://oss.example.test", "test-bucket")
+        installer = "FrameFood-Setup-1.0.1.exe"
+        with tempfile.TemporaryDirectory() as folder, patch("urllib.request.urlopen") as send:
+            path = Path(folder) / installer
+            path.write_bytes(b"fixture")
+            release.put_object_from_file(installer, str(path))
+            release.put_object_from_file(installer + ".blockmap", str(path))
+            release.put_object("latest.yml", b"fixture")
+            release.get_object("latest.yml")
+            regular.put_object("template.png", b"fixture")
+        self.assertEqual(send.call_count, 5)
+        for index, call in enumerate(send.call_args_list):
+            request = call.args[0]
+            headers = {k.lower(): v for k, v in request.header_items()}
+            if index < 3:
+                self.assertEqual(headers["x-oss-object-acl"], "private")
+            else:
+                self.assertNotIn("x-oss-object-acl", headers)
+            acl = "x-oss-object-acl:private\n" if index < 3 else ""
+            canonical = (
+                f"{request.get_method()}\n\n{headers.get('content-type', '')}\n{headers['date']}\n"
+                f"{acl}/test-bucket{request.selector}"
+            )
+            digest = hmac.new(b"test-secret", canonical.encode(), hashlib.sha1).digest()
+            self.assertEqual(headers["authorization"], "OSS test-id:" + base64.b64encode(digest).decode())
 
 
 class DesktopPublisherTests(unittest.TestCase):
@@ -97,6 +131,7 @@ class DesktopPublisherTests(unittest.TestCase):
         self.assertEqual(args[0].access_key_secret, "$(echo literal)#=/+")
         self.assertEqual(args[1:], ("https://oss-private.example.test", "test-bucket"))
         self.assertGreaterEqual(kwargs["connect_timeout"], 300)
+        self.assertIs(kwargs["private_uploads"], True)
         self.assertNotIn("mock-id", text)
         self.assertNotIn("literal", text)
         self.assertEqual(self.uploads, [

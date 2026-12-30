@@ -53,7 +53,9 @@ def make_bucket(settings: Mapping[str, str]) -> oss_rest.Bucket:
     if missing:
         raise ValueError("缺少 OSS 配置 " + ", ".join(missing))
     auth = oss_rest.Auth(settings["OSS_ACCESS_KEY_ID"], settings["OSS_ACCESS_KEY_SECRET"])
-    return oss_rest.Bucket(auth, settings["OSS_ENDPOINT"], settings["OSS_BUCKET"], connect_timeout=300)
+    # Override the bucket default in each PUT so there is no public-read window.
+    return oss_rest.Bucket(auth, settings["OSS_ENDPOINT"], settings["OSS_BUCKET"],
+                           connect_timeout=300, private_uploads=True)
 
 
 def file_stamp(path: Path) -> FileStamp:
