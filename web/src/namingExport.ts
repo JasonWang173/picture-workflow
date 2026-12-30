@@ -1,6 +1,7 @@
 import { beijingDay, buildPlan, matchSources, namingType, validatePlan, type Approved, type MediaInput, type Row, type Session, type Source } from './naming'
 import { BUILTIN_RULE } from './namingRules'
 import { readableFile, sameBytes } from './namingFiles'
+import { getDesktopBridge } from './desktopBridge'
 
 type DirectoryPicker = (options: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 export function pickTarget() {
@@ -14,10 +15,23 @@ function missing(error: unknown) {
 }
 
 // The default export always uses a fresh, flat destination.
-async function newFolder(parent: FileSystemDirectoryHandle, ruleName = namingType) {
+function folderName(ruleName: string) {
   const now = Date.now()
   const time = new Date(now + 8 * 3600000).toISOString().slice(11, 19).replace(/:/g, '')
-  const base = `${ruleName}-${beijingDay(now)}-${time}`
+  return `${ruleName}-${beijingDay(now)}-${time}`
+}
+
+type ExportFolder = FileSystemDirectoryHandle | { dirPath: string; name: string }
+
+async function newFolder(pick: typeof pickTarget, ruleName = namingType): Promise<ExportFolder> {
+  const bridge = getDesktopBridge()
+  if (bridge) {
+    const selected = await bridge.pickExportDirectory({ title: '选择保存位置，将在此新建文件夹' })
+    if (!selected) throw new DOMException('已取消选择保存位置', 'AbortError')
+    return { dirPath: selected.dirPath, name: folderName(ruleName) + '-' + crypto.randomUUID().slice(0, 8) }
+  }
+  const parent = await pick()
+  const base = folderName(ruleName)
   for (let n = 1; ; n++) {
     const name = n === 1 ? base : `${base}（${n}）`
     try {
@@ -32,7 +46,7 @@ async function newFolder(parent: FileSystemDirectoryHandle, ruleName = namingTyp
 type Failure = { row: Row; reason: string }
 export type Retry = {
   approval: Approved
-  folder: FileSystemDirectoryHandle
+  folder: ExportFolder
   verify: boolean
   failures: Failure[]
 }
@@ -137,14 +151,23 @@ export async function exportApproved(session: Session, approval: Approved | null
     if (!jobs.length || jobs.length !== retry.failures.length) throw new Error('重试清单已改变，请重新检查')
   }
   // The folder handle and the original plan are kept only in this tab.
-  const folder = retry?.folder ?? await newFolder(await pick(), rule.name)
+  const folder = retry?.folder ?? await newFolder(pick, rule.name)
   const checkBytes = retry?.verify ?? verify
   const failures: Failure[] = []
   for (const [i, row] of jobs.entries()) {
     try {
-      await writeOriginal(folder, row.name, row.source, checkBytes)
+      if ('dirPath' in folder) {
+        const bridge = getDesktopBridge()
+        const { nativePath, size, modified } = row.source
+        if (!bridge || !nativePath) throw new FileProblem('请在桌面端重新关联原文件')
+        await bridge.copyFileToDirectory({
+          sourcePath: nativePath, expectedSize: size, expectedMtimeMs: modified, verify: checkBytes,
+          dirPath: folder.dirPath, relativePath: folder.name + '/' + row.name,
+        })
+      } else await writeOriginal(folder, row.name, row.source, checkBytes)
     } catch (error) {
-      const reason = error instanceof FileProblem ? error.message : '写入失败，请检查原文件、磁盘空间和写入权限'
+      const reason = error instanceof FileProblem || ('dirPath' in folder && error instanceof Error)
+        ? error.message : '写入失败，请检查原文件、磁盘空间和写入权限'
       failures.push({ row, reason })
     }
     progress(i + 1)

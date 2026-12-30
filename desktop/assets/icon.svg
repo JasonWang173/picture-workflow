@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="amber" x2=".86" y2=".72">
+      <stop stop-color="#FF7F45"/><stop offset="1" stop-color="#E25822"/>
+    </linearGradient>
+    <radialGradient id="light" cx=".18" cy=".06" r=".98">
+      <stop stop-color="#ffce93" stop-opacity=".31"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x2=".35" y2="1">
+      <stop stop-color="white" stop-opacity=".94"/><stop offset=".36" stop-color="#fff1d3" stop-opacity=".32"/>
+      <stop offset=".8" stop-color="white" stop-opacity=".06"/><stop offset="1" stop-color="#fff1d3" stop-opacity=".62"/>
+    </linearGradient>
+    <filter id="glow" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="18"/>
+    </filter>
+    <filter id="shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <clipPath id="mask"><rect x="6" y="6" width="1012" height="1012" rx="224"/></clipPath>
+    <path id="ff" d="M222 228H512V308H310V416H470V494H310V660H222Z
+      M512 364H802V444H600V552H776V630H600V796H512Z
+      M552 228H802V324H770V260H552Z M222 700H254V764H470V796H222Z"/>
+  </defs>
+  <g clip-path="url(#mask)">
+    <rect width="1024" height="1024" fill="url(#amber)"/>
+    <rect width="1024" height="1024" fill="url(#light)"/>
+    <rect x="4" y="4" width="1016" height="1016" rx="226" fill="none" stroke="white" stroke-opacity=".5" stroke-width="32" filter="url(#glow)"/>
+    <rect x="7" y="7" width="1010" height="1010" rx="223" fill="none" stroke="#ae3812" stroke-opacity=".41" stroke-width="10"/>
+    <rect x="17" y="17" width="990" height="990" rx="213" fill="none" stroke="url(#edge)" stroke-width="5"/>
+    <path d="M92 68Q146 16 238 16H742" stroke="white" stroke-width="16" stroke-linecap="round" filter="url(#glow)" opacity=".86" fill="none"/>
+    <use href="#ff" y="13" fill="#822a0f" opacity=".37" filter="url(#shadow)"/>
+    <use href="#ff" y="4" fill="#ecdcd2"/>
+    <use href="#ff" fill="#fff"/>
+  </g>
+</svg>

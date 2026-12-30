@@ -131,7 +131,9 @@ export function StudioExport({ intent, select, targets, previous, problem, resul
       )}
       {warning && <div role="alert" className="studio-warning-box">{warning}</div>}
       {overwrite && <div className="studio-field studio-access">
-        {counts ? <strong role="status">可直接覆盖 {counts.granted} 张 · 需浏览器确认授权 {counts.prompt} 张</strong>
+        {counts ? <strong role="status">{targets.length > 0 && access?.nativeCount === targets.length
+          ? `已绑定 ${counts.granted} 张本机原图，无需再次选择文件夹。覆盖后旧图将移入 Windows 回收站。`
+          : `可直接覆盖 ${counts.granted} 张 · 需浏览器确认授权 ${counts.prompt} 张`}</strong>
           : !error && <small>正在查询原图权限…</small>}
         {!!counts?.missing && <small className="studio-warning-inline">未关联原文件 {counts.missing} 张，请重新导入或下载副本</small>}
         {denied.length > 0 && <small className="studio-warning-inline">拒绝授权 {denied.length} 张，请重新导入或下载副本</small>}
@@ -145,7 +147,7 @@ export function StudioExport({ intent, select, targets, previous, problem, resul
         {problem && <div className="studio-warning-box">{problem}</div>}
         <details><summary>核对原路径与目标名称 · {targets.length} 张</summary>
           <div className="studio-check-list">{targets.map(({ source, targetName }, i) =>
-            <div key={i}>{source.path || source.file.name} → {targetName}</div>)}</div>
+            <div key={i}>{source.nativePath || source.path || source.file.name} → {targetName}</div>)}</div>
         </details>
       </div>}
       {children}

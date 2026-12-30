@@ -1,4 +1,7 @@
 import { apiFetch } from './authEvents'
+import {
+  desktopFile, desktopOverwrite, isDesktopApp, pickDesktopFiles, resolveDesktopDrop, type DesktopPickedFile,
+} from './desktopBridge'
 import { fingerprint, sameBytes } from './namingFiles'
 import type { StudioBatchItemStatus, StudioBatchStatus } from './studioRequest'
 import { importIssue, supportedStudioExtensions, type StudioLimits } from './studioPreflight'
@@ -12,6 +15,10 @@ type PickerWindow = Window & {
 }
 export interface StudioInput {
   file: File
+  nativePath?: string
+  // Folders may contain far more images than the batch limit. Only load a
+  // page of previews and the eventual selection across IPC.
+  loadFile?: () => Promise<File>
   handle?: LocalFile
   root?: Folder
   path?: string
@@ -53,7 +60,38 @@ async function collectInputs(entries: ImportEntry[], remaining: number, limits?:
   return result
 }
 
+async function collectDesktopInputs(entries: DesktopPickedFile[], remaining: number, limits?: StudioLimits, dropped?: File[]) {
+  const inputs: StudioInput[] = []
+  for (const entry of entries) {
+    const file = await desktopFile(entry, dropped, true)
+    inputs.push({
+      file, nativePath: entry.nativePath, path: entry.relativePath,
+      loadFile: importIssue(file, limits) ? undefined : () => desktopFile(entry, dropped),
+    })
+  }
+  const sorted = await collectInputs(inputs, remaining, limits)
+  if (sorted.some(input => input.path?.includes('/'))) return sorted
+  return loadStudioSelection(sorted)
+}
+
+export async function loadStudioSelection(inputs: StudioInput[], signal?: AbortSignal, previews?: Map<StudioInput, File>) {
+  const loaded: StudioInput[] = []
+  for (const item of inputs) {
+    signal?.throwIfAborted()
+    const { loadFile, ...input } = item
+    if (loadFile) input.file = previews?.get(item) ?? await loadFile()
+    loaded.push(input)
+  }
+  signal?.throwIfAborted()
+  return loaded
+}
+
 export async function pickStudioInputs(folder: boolean, remaining: number, limits?: StudioLimits) {
+  if (isDesktopApp()) {
+    const entries = await pickDesktopFiles(folder, supportedStudioExtensions)
+    if (!entries) throw new DOMException('已取消', 'AbortError')
+    return collectDesktopInputs(entries, remaining, limits)
+  }
   const browser = window as PickerWindow
   if (folder && browser.showDirectoryPicker) {
     return collectInputs([await browser.showDirectoryPicker({ mode: 'read' })], remaining, limits)
@@ -94,6 +132,10 @@ async function readDroppedFolder(directory: FileSystemDirectoryEntry): Promise<S
 export async function droppedStudioInputs(data: DataTransfer, remaining: number, limits?: StudioLimits) {
   type Item = DataTransferItem & { getAsFileSystemHandle?: () => Promise<Folder | LocalFile | null> }
   const files = Array.from(data.files)
+  if (isDesktopApp()) {
+    const entries = await resolveDesktopDrop(files, supportedStudioExtensions)
+    return collectDesktopInputs(entries, remaining, limits, files)
+  }
   const items: Item[] = Array.from(data.items || []).filter(item => item.kind === 'file')
   // The drag store closes at the first await. Never zip a filtered FileList with handles.
   const captured = items.map((item, i) => {
@@ -135,7 +177,9 @@ export function outputFileFormat(name: string) {
 }
 
 export function overwriteIssue(inputs: Array<StudioInput | undefined>) {
-  if (inputs.some(input => !input?.handle)) return '未关联原文件，请用桌面版 Chrome 或 Edge 重新打开原图。'
+  if (inputs.some(input => !input?.handle && !(isDesktopApp() && input?.nativePath))) {
+    return isDesktopApp() ? '未关联本机原文件，请重新导入。' : '未关联原文件，请用桌面版 Chrome 或 Edge 重新打开原图。'
+  }
   if (inputs.some(input => !originalFormat(input!.file.name))) return '仅支持覆盖 JPG、PNG 原图。其他格式请另存。'
   return ''
 }
@@ -237,7 +281,7 @@ export async function writeStudioFile(handle: LocalFile, blob: Blob, signal?: Ab
   }
 }
 
-// Only local handles establish identity. The server's output_name is never a write destination.
+// Only local handles or bridge-authorized paths establish original file identity.
 export interface OriginalTarget { source: StudioInput; targetName: string }
 export type OriginalJob = { source: StudioInput & { uid: string }; item: StudioBatchItemStatus; targetName?: string }
 export type WriteStage = 'committed' | 'cleanup' | 'verified'
@@ -251,6 +295,7 @@ type PermissionHandle = FileSystemHandle & {
 type Grant = { handle: PermissionHandle; state: PermissionState; targets: OriginalTarget[] }
 export interface OriginalAccess {
   groups: Grant[]
+  nativeCount: number
   missing: OriginalTarget[]
   needsFolder: OriginalTarget[]
   bindings: RootBindings
@@ -261,8 +306,10 @@ export async function inspectOriginalAccess(targets: OriginalTarget[], previous?
   const groups: Grant[] = [], missing: OriginalTarget[] = [], needsFolder: OriginalTarget[] = []
   const bindings: RootBindings = new Map()
   const roots = new Map<Folder, Grant>()
+  let nativeCount = 0
   for (const target of targets) {
     const { source, targetName } = target
+    if (isDesktopApp() && source.nativePath) { nativeCount++; continue }
     if (!source.handle) { missing.push(target); continue }
     const root = previous?.get(source.handle) ?? source.root
     if (!root && targetName !== source.file.name) { needsFolder.push(target); continue }
@@ -286,12 +333,12 @@ export async function inspectOriginalAccess(targets: OriginalTarget[], previous?
     try { group.state = await group.handle.queryPermission?.(rw) ?? 'prompt' }
     catch { group.state = 'denied' }
   }))
-  return { groups, missing, needsFolder, bindings, busy: false }
+  return { groups, nativeCount, missing, needsFolder, bindings, busy: false }
 }
 
 export function accessCounts(plan: OriginalAccess) {
   const count = (state: PermissionState) => plan.groups.reduce((n, g) => n + (g.state === state ? g.targets.length : 0), 0)
-  return { granted: count('granted'), prompt: count('prompt') + plan.needsFolder.length,
+  return { granted: plan.nativeCount + count('granted'), prompt: count('prompt') + plan.needsFolder.length,
     missing: plan.missing.length, denied: count('denied') }
 }
 
@@ -403,13 +450,16 @@ async function same(a: FileSystemHandle, b: FileSystemHandle) {
 }
 
 type Destination = OriginalTarget & { handle: LocalFile; parent?: Folder; root?: Folder }
+type DesktopDestination = OriginalTarget & { nativePath: string }
 
 // Preflight the complete selection before opening a single writer.
 export async function checkOriginalTargets(targets: OriginalTarget[], bindings: RootBindings, signal: AbortSignal,
   progress: (text: string) => void) {
-  const plan: Destination[] = []
+  const plan: (Destination | DesktopDestination)[] = []
   const names = new Map<string, Folder[]>()
   const directoryNames = new Map<Folder, Set<string>>()
+  const nativeSources = new Set<string>()
+  const nativeTargets = new Set<string>()
   for (const { source, targetName } of targets) {
     signal.throwIfAborted()
     const { file } = source
@@ -421,12 +471,26 @@ export async function checkOriginalTargets(targets: OriginalTarget[], bindings: 
     if (!outputFileFormat(targetName) || originalFormat(file.name) !== await imageFormat(file)) {
       throw new Error(`${file.name} · 原图格式与扩展名不符，请另存`)
     }
+    if (isDesktopApp() && source.nativePath) {
+      const path = source.nativePath.replace(/\\/g, '/')
+      const parent = path.slice(0, path.lastIndexOf('/') + 1)
+      if (!parent || path !== parent + file.name) throw new Error('原文件位置不一致，请重新导入')
+      const original = nameKey(path), target = nameKey(parent + targetName)
+      if (nativeSources.has(original)) throw new Error(`${file.name} · 同一张原图重复导入，请移除重复项`)
+      if (nativeTargets.has(target) || nativeSources.has(target) || nativeTargets.has(original)) {
+        throw new Error(`同目录目标重名或与原件冲突：${targetName}`)
+      }
+      nativeSources.add(original)
+      nativeTargets.add(target)
+      plan.push({ source, targetName, nativePath: source.nativePath })
+      continue
+    }
     const root = bindings.get(source.handle!) ?? source.root
     const { handle, parent } = await resolveOriginal(root, source)
     // Different handles, even across independent imports, can name the same entry.
     for (let offset = 0; offset < plan.length; offset += 32) {
       signal.throwIfAborted()
-      if ((await Promise.all(plan.slice(offset, offset + 32).map(p => same(handle, p.handle)))).some(Boolean)) {
+      if ((await Promise.all(plan.slice(offset, offset + 32).map(p => 'handle' in p && same(handle, p.handle)))).some(Boolean)) {
         throw new Error(`${file.name} · 同一张原图重复导入，请移除重复项`)
       }
     }
@@ -543,7 +607,7 @@ async function replaceOriginal(dest: Destination, blob: Blob, signal: AbortSigna
 let overwriting = false
 export async function overwriteStudioOriginals(batch: StudioBatchStatus, jobs: OriginalJob[], signal: AbortSignal,
   progress: (message: string) => void, committed: (job: OriginalJob) => void,
-  onStage: (job: OriginalJob, stage: WriteStage) => void = () => {}, bindings?: RootBindings) {
+  onStage: (job: OriginalJob, stage: WriteStage, warning?: string) => void = () => {}, bindings?: RootBindings) {
   if (overwriting) throw new Error('正在覆盖，请勿重复操作')
   const issue = overwriteIssue(jobs.map(job => job.source))
   if (issue || !jobs.length || !['done', 'failed', 'cancelled'].includes(batch.status)) {
@@ -553,7 +617,7 @@ export async function overwriteStudioOriginals(batch: StudioBatchStatus, jobs: O
   let name = ''
   try {
     const targets = jobs.map(({ source, item, targetName = source.file.name }) => {
-      name = source.path || source.file.name
+      name = source.nativePath || source.path || source.file.name
       if (overTarget(item)) throw new Error('体积超限，未覆盖原图')
       if (item.status !== 'done' || item.original_name !== source.file.name || item.original_bytes !== source.file.size ||
           !item.format || item.format !== outputFileFormat(targetName)) {
@@ -569,7 +633,7 @@ export async function overwriteStudioOriginals(batch: StudioBatchStatus, jobs: O
       signal.throwIfAborted()
       const job = jobs[i]
       const { source, item } = job
-      name = source.path || source.file.name
+      name = source.nativePath || source.path || source.file.name
       progress(`正在覆盖原图 ${i + 1} / ${plan.length} · ${dest.targetName}`)
       const blob = await fetchStudioOutput(batch.batch_id, item, signal)
       if (typeof createImageBitmap === 'function') {
@@ -577,6 +641,16 @@ export async function overwriteStudioOriginals(batch: StudioBatchStatus, jobs: O
         const matches = image.width === item.width && image.height === item.height
         image.close()
         if (!matches) throw new Error('成品尺寸与任务不一致，未覆盖原图')
+      } else if ('nativePath' in dest) {
+        throw new Error('无法验证成品尺寸，未覆盖原图')
+      }
+      if ('nativePath' in dest) {
+        signal.throwIfAborted()
+        const result = await desktopOverwrite(dest.nativePath, source.file, dest.targetName, blob)
+        committed(job)
+        onStage(job, 'committed')
+        onStage(job, 'verified', result.warning || (!result.trashedSource ? '旧图未移入回收站，请手动核对。' : undefined))
+        continue
       }
       await withStudioWriteLock(() => replaceOriginal(dest, blob, signal, () => committed(job), state => onStage(job, state)))
     }

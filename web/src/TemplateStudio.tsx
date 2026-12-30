@@ -1,5 +1,6 @@
 import './templateStudio.css'
 import { apiFetch, type Account } from './authEvents'
+import { isDesktopApp } from './desktopBridge'
 import {
   ArrowLeft, BookmarkPlus, Crop, Download, FileOutput, FolderOpen,
   Grid2X2, History, ImagePlus, Images, Layers3, Minimize2, PanelRight, Redo2,
@@ -119,6 +120,7 @@ import {
   type ResultFilter,
   updateStudioRecipe,
   uploadStudioLogo,
+  type LocalExportDirectory,
   type LocalFolderExportResult,
   type StudioBatchStatus,
   type StudioLogoRecord,
@@ -130,7 +132,7 @@ const tools = [
   ['watermarks', '水印', Stamp], ['layers', '图层', Grid2X2], ['compression', '文件', FileOutput],
 ] as const
 type CategoryTab = typeof tools[number][0]
-type WriteReceipt = { stage: WriteStage; original: string; target: string }
+type WriteReceipt = { stage: WriteStage; original: string; target: string; warning?: string }
 type RenderedState = { editor: StudioEditState; recipe: StudioRecipe; override?: ImageOverride }
 
 interface StudioQueueImage extends StudioInput {
@@ -845,7 +847,7 @@ export default function TemplateStudio({
       else (folder ? folderInputRef : fileInputRef).current?.click()
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return
-      if (!drop && err instanceof Error && err.name === 'SecurityError') {
+      if (!isDesktopApp() && !drop && err instanceof Error && err.name === 'SecurityError') {
         (folder ? folderInputRef : fileInputRef).current?.click()
       } else setError(fileError(err))
     } finally {
@@ -1358,7 +1360,7 @@ export default function TemplateStudio({
     // Acquire File System Access directory handle synchronously inside the user
     // click gesture BEFORE creating/running the async batch so Chrome/Edge never
     // rejects showDirectoryPicker() after user activation expires.
-    let prePickedDir: FileSystemDirectoryHandle | undefined
+    let prePickedDir: LocalExportDirectory | undefined
     if (!reviewFirst && intent === 'folder') {
       try {
         prePickedDir = await pickLocalExportDirectory()
@@ -1630,7 +1632,7 @@ export default function TemplateStudio({
 
   const handleExportLocalFolder = async (
     targetBatch: StudioBatchStatus,
-    prePickedDir?: FileSystemDirectoryHandle,
+    prePickedDir?: LocalExportDirectory,
     indices?: number[],
   ) => {
     if (writeAbort.current) return
@@ -1699,6 +1701,7 @@ export default function TemplateStudio({
         : overwriteJobs.some(job => outputFileFormat(job.targetName!) !== job.item.format)
           ? '成品编码与目标不一致，请返回画布重新处理。' : '')
   const renamedCount = overwriteJobs.filter(job => job.targetName !== job.source.file.name).length
+  const nativeOverwrite = isDesktopApp() && overwriteJobs.every(job => job.source.nativePath)
   const riskyCount = overwriteJobs.filter(({ item }) => qualityRisks(item, true).length).length
   const receiptsByStage = (stage: WriteStage) => [...receipts.values()].filter(r => r.stage === stage)
   const exportResults = async (bindings?: RootBindings) => {
@@ -1724,7 +1727,7 @@ export default function TemplateStudio({
     const controller = new AbortController()
     writeAbort.current = controller
     setExportBusy('overwrite')
-    setWriteProgress('正在申请写入权限…')
+    setWriteProgress(nativeOverwrite ? '正在核对本机原图…' : '正在申请写入权限…')
     setError('')
     setNotice('')
     const completed: OriginalJob[] = []
@@ -1733,10 +1736,12 @@ export default function TemplateStudio({
     try {
       await overwriteStudioOriginals(batchStatus, overwriteJobs, controller.signal, setWriteProgress,
         job => completed.push(job),
-        (job, stage) => nextReceipts.set(job.item.index, {
-          stage, original: job.source.path || job.source.file.name, target: job.targetName!,
+        (job, stage, warning) => nextReceipts.set(job.item.index, {
+          stage: warning ? 'cleanup' : stage, warning,
+          original: job.source.nativePath || job.source.path || job.source.file.name, target: job.targetName!,
         }), writeRoots.current)
-      setNotice(`已写入并验证 ${completed.length} 张图片`)
+      const warnings = completed.filter(job => nextReceipts.get(job.item.index)?.warning)
+      setNotice(`已写入并验证 ${completed.length} 张图片` + (warnings.length ? `，${warnings.length} 张需核对旧图，请查看写入结果。` : ''))
     } catch (err) {
       if (err instanceof Error && err.name === 'SecurityError') {
         setResumeAccess(true)
@@ -2308,7 +2313,7 @@ export default function TemplateStudio({
                       {receiptsByStage('committed').map((r, i) => <small key={'check' + i} className="studio-warning-inline">
                         {r.original} → {r.target} 已提交但回读未确认，请人工核查，勿重复写入</small>)}
                       {receiptsByStage('cleanup').map((r, i) => <small key={'old' + i} className="studio-warning-inline">
-                        {r.original} → {r.target} 新图已验证，旧图清理未完成，请人工核查</small>)}
+                        {r.original} → {r.target} {r.warning || '新图已验证，旧图清理未完成，请人工核查'}</small>)}
                     </div>}
                     {folderExportResult && (
                       <small className={folderExportResult.failed.length ? 'studio-warning-box' : 'studio-success'}>
@@ -2667,10 +2672,12 @@ export default function TemplateStudio({
           if (!exportBusy) setOverwriteOpen(false)
         }}>
         <h3 id="studio-overwrite-heading">确认覆盖 {overwriteJobs.length} 张原图？</h3>
-        <p>同名图片将原位覆盖。{renamedCount > 0 && `有 ${renamedCount} 张将改名或转换格式，验证新图后删除对应旧图。`}此操作无法撤销，重要原图请先备份。</p>
+        {nativeOverwrite
+          ? <p>桌面端将直接原位覆盖 {overwriteJobs.length} 张原图，无需再次选择文件夹。验证新图后，被替换的旧原图将移入 Windows 回收站。</p>
+          : <p>同名图片将原位覆盖。{renamedCount > 0 && `有 ${renamedCount} 张将改名或转换格式，验证新图后删除对应旧图。`}此操作无法撤销，重要原图请先备份。</p>}
         <div className="studio-original-list">
           {overwriteJobs.map(({ item, source, targetName }) => <div key={item.index}>
-            <span>{source.path || source.file.name} → {targetName}{targetName !== source.file.name && ' · 验证后删除旧图'}</span>
+            <span>{source.nativePath || source.path || source.file.name} → {targetName}{!source.nativePath && targetName !== source.file.name && ' · 验证后删除旧图'}</span>
             <small>{formatBytes(item.original_bytes)} → {formatBytes(item.output_bytes ?? 0)}</small>
             <small className="studio-original-info">
               {item.original_width && item.original_height ? `${item.original_width} × ${item.original_height} → ` : ''}
@@ -2683,7 +2690,7 @@ export default function TemplateStudio({
           <input type="checkbox" checked={riskAccepted} onChange={event => setRiskAccepted(event.target.checked)} />
           {[
             riskyCount > 0 && `已核对 ${riskyCount} 张画质或尺寸提示`,
-            renamedCount > 0 && `同意清理 ${renamedCount} 张变名后的旧图`,
+            renamedCount > 0 && (nativeOverwrite ? `已核对 ${renamedCount} 张改名或转格式的图片` : `同意清理 ${renamedCount} 张变名后的旧图`),
           ].filter(Boolean).join('，')}
         </label>}
         {overwriteProblem ? <div className="studio-warning-box">{overwriteProblem}</div> :

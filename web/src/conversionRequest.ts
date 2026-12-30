@@ -69,7 +69,8 @@ export class ConversionTask {
   private uploads = new Set<XMLHttpRequest>()
   private pendingCancel: Promise<void> | null = null
 
-  async upload(files: File[], outputFormat: ConversionFormat | ConversionOptions, onProgress: (value: UploadProgress) => void, onReserved?: (id: string) => void) {
+  async upload(files: File[], outputFormat: ConversionFormat | ConversionOptions, onProgress: (value: UploadProgress) => void,
+    onReserved?: (id: string) => void, loadFile?: (file: File) => Promise<File>) {
     const reserve = await conversionResponse(await apiFetch('/api/converter/reserve', { method: 'POST', signal: AbortSignal.timeout(15_000) }))
     if (!isJobId(reserve?.id)) throw new Error('服务器未返回有效转换任务')
     this.id = reserve.id
@@ -102,7 +103,9 @@ export class ConversionTask {
             if (this.requestedCancel || stopped) return
             if (!remaining.length) { report(bytes); return }
           }
-          const body = new Blob(remaining.map(part => part.file))
+          const parts = remaining.map(part => part.file)
+          const body = new Blob(loadFile ? await Promise.all(parts.map(loadFile)) : parts)
+          if (this.requestedCancel || stopped) return
           const indices = remaining.map(part => part.index).join(',')
           await this.put(`${base}/file-groups?indices=${indices}`, body, n => report(bytes - body.size + n))
           report(bytes)
@@ -202,8 +205,8 @@ export class ConversionTask {
 export type ConversionFormat = 'jpeg' | 'png' | 'webp'
 export type ConversionOptions = { format: ConversionFormat; quality?: number; background?: string }
 
-export function dedupeConversionFiles(existing: File[], incoming: File[]) {
-  const key = (file: File) => [file.name, file.size, file.lastModified].join('\0')
+export function dedupeConversionFiles(existing: File[], incoming: File[], nativePath?: (file: File) => string | undefined) {
+  const key = (file: File) => nativePath?.(file)?.toLowerCase() || [file.name, file.size, file.lastModified].join('\0')
   const seen = new Set(existing.map(key))
   const added: File[] = []
   let skippedDuplicates = 0, skippedIgnored = 0

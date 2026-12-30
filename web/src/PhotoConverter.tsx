@@ -6,6 +6,8 @@ import {
 } from './conversionRequest'
 
 import { useGlassTheme } from './styles/useGlassTheme'
+import { getDesktopBridge, isDesktopApp } from './desktopBridge'
+import { conversionPath, desktopPhotos, loadPhoto, photoTargets, writePhoto, type PhotoMode, type PhotoTarget } from './desktopConversion'
 import type { WorkbenchTarget } from './studioRequest'
 import './photoConverter.css'
 
@@ -57,13 +59,27 @@ export function FrameChoice({ job, source, value, onChange }: { job: string; sou
 
 function Thumbnail({ file, preview }: { file: File; preview: boolean }) {
   const [url, setUrl] = useState('')
+  const container = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!preview || !/\.(jpe?g|jfif|png|gif|webp|bmp|avif|ico)$/i.test(file.name)) return
-    const objectUrl = URL.createObjectURL(file)
-    setUrl(objectUrl)
-    return () => URL.revokeObjectURL(objectUrl)
+    let disposed = false, objectUrl = ''
+    const show = (image: File) => {
+      if (disposed) return
+      objectUrl = URL.createObjectURL(image)
+      setUrl(objectUrl)
+    }
+    let observer: IntersectionObserver | undefined
+    if (conversionPath(file)) {
+      observer = new IntersectionObserver(([entry]) => {
+        if (!entry.isIntersecting) return
+        observer?.disconnect()
+        void loadPhoto(file).then(show).catch(() => { /* A missing preview should not block conversion. */ })
+      })
+      observer.observe(container.current!)
+    } else show(file)
+    return () => { disposed = true; observer?.disconnect(); if (objectUrl) URL.revokeObjectURL(objectUrl) }
   }, [file, preview])
-  return <div className="cv-preview">{preview && url
+  return <div ref={container} className="cv-preview">{preview && url
     ? <img alt="" src={url} onError={() => setUrl('')} />
     : <span>{file.name.split('.').pop()?.toUpperCase()} · 服务端解码</span>}</div>
 }
@@ -141,6 +157,12 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [packing, setPacking] = useState(false)
+  const [localProgress, setLocalProgress] = useState('')
+  const [report, setReport] = useState<{
+    mode: PhotoMode; done: number; failed: PhotoTarget[]; messages: string[]; lastPath: string
+  } | null>(null)
+  const [replaced, setReplaced] = useState<string[]>([])
+  const uploaded = useRef<{ id: string; files: File[] } | null>(null)
   const [page, setPage] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [recent, setRecent] = useState(() => loadRecentConversion(account.username))
@@ -149,9 +171,12 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
   const inputRef = useRef<HTMLInputElement>(null)
   const folderRef = useRef<HTMLInputElement>(null)
   const alive = useRef(true)
-  const locked = !!taskRef.current || busy || packing || !!importing
+  const locked = !!taskRef.current || busy || packing || !!importing || !!localProgress
   const selectedIds = new Set(selected)
   const chosen = selected.length ? results.filter(image => selectedIds.has(image.id)) : results
+  const targets = isDesktopApp() && uploaded.current?.id === resultJobRef.current
+    ? photoTargets(chosen, uploaded.current.files, uploaded.current.id) : []
+  const replaceable = targets.filter(target => !replaced.includes(target.image.id))
 
   useEffect(() => {
     alive.current = true
@@ -163,7 +188,7 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
 
   const addFiles = (incoming: File[]) => {
     if (locked || !incoming.length) return
-    const { added, skippedDuplicates, skippedIgnored } = dedupeConversionFiles(files, incoming)
+    const { added, skippedDuplicates, skippedIgnored } = dedupeConversionFiles(files, incoming, conversionPath)
     if (files.length + added.length > (capabilities?.max_files || 1000)) { setError('超出本批图片数量限制，请分批选择'); return }
     setFiles((previous) => [...previous, ...added])
     setError('')
@@ -171,6 +196,21 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
     if (skippedDuplicates > 0) skipped.push(`跳过重复 ${skippedDuplicates} 张`)
     if (skippedIgnored > 0) skipped.push(`忽略杂文件 ${skippedIgnored} 个`)
     setNotice(`已添加 ${added.length} 张照片` + (skipped.length ? ' · ' + skipped.join('，') : ''))
+  }
+  const pick = async (folder: boolean, dropped?: File[]) => {
+    if (locked) return
+    if (!isDesktopApp()) {
+      if (dropped) addFiles(dropped)
+      else (folder ? folderRef : inputRef).current?.click()
+      return
+    }
+    setLocalProgress('正在读取本机素材…')
+    try {
+      const incoming = await desktopPhotos(folder, dropped)
+      if (incoming?.length) addFiles(incoming)
+      else if (incoming) setError('未找到支持的图片')
+    } catch (cause) { setError(cause instanceof Error ? cause.message : '无法读取本机素材') }
+    finally { setLocalProgress('') }
   }
   const choose = (event: ChangeEvent<HTMLInputElement>) => { addFiles(Array.from(event.target.files || [])); event.target.value = '' }
   const dragOver = (event: DragEvent<HTMLDivElement>) => {
@@ -196,7 +236,7 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
       setError('没有收到照片文件，请从文件夹中拖入照片。')
       return
     }
-    addFiles(incoming)
+    void pick(false, incoming)
   }
 
   const poll = async (id: string) => {
@@ -266,7 +306,7 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
     remember({ id: taskRef.current.id, frames: selection })
   }
   const restore = async () => {
-    if (!recent || busy) return
+    if (!recent || busy || localProgress) return
     const saved = loadRecentConversion(account.username) || recent
     setSources([]); setSkipped([])
     taskRef.current = new ConversionTask(saved.id)
@@ -288,6 +328,8 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
     if (files.some((file) => file.size > capabilities.max_file_mb * 1024**2)) { setError(`单张图片不能超过 ${capabilities.max_file_mb} MB`); return }
     if (files.reduce((sum, file) => sum + file.size, 0) > capabilities.max_batch_mb * 1024**2) { setError(`本批文件总大小不能超过 ${capabilities.max_batch_mb} MB`); return }
     setBusy(true); setCancelling(false); setError(''); setNotice(''); setResults([]); setSkipped([]); setSources([]); setPhase('uploading'); setState(null)
+    uploaded.current = null
+    setReport(null); setReplaced([])
     const task = new ConversionTask()
     taskRef.current = task
     try {
@@ -296,7 +338,10 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
         background: format === 'jpeg' ? background : undefined,
       }, (value) => {
         if (alive.current) { setUpload(value); setPhase(value.preparing ? 'preparing' : 'uploading') }
-      }, (id) => { if (alive.current) remember({ id, frames: {} }) })
+      }, (id) => {
+        if (isDesktopApp()) uploaded.current = { id, files }
+        if (alive.current) remember({ id, frames: {} })
+      }, isDesktopApp() ? loadPhoto : undefined)
       await follow(id)
     } catch (cause) {
       if (alive.current) setError(cause instanceof Error ? cause.message : '转换失败，请重试')
@@ -336,8 +381,39 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
     finally { setPacking(false) }
   }
 
+  const writeLocal = async (mode: PhotoMode, batch: PhotoTarget[]) => {
+    if (locked || !batch.length) return
+    if (mode === 'replace') {
+      const list = batch.slice(0, 6).map(item => item.sourcePath + ' → ' + item.targetName).join('\n')
+      if (!window.confirm(`确认覆盖 ${batch.length} 张原图？\n\n${list}${batch.length > 6 ? '\n…' : ''}\n\n直接写入原目录，旧原图将移入 Windows 回收站。动图和多页图片只保留所选帧或页。`)) return
+    }
+    setError(''); setReport(null)
+    const failed: PhotoTarget[] = [], messages: string[] = [], completed: PhotoTarget[] = []
+    let lastPath = ''
+    for (const [index, target] of batch.entries()) {
+      if (!alive.current) return
+      setLocalProgress(`正在写入 ${index + 1} / ${batch.length} · ${target.targetName}`)
+      try {
+        const result = await writePhoto(target, mode)
+        lastPath = result.targetPath
+        if (result.warning) messages.push(target.sourcePath + ' · ' + result.warning)
+        completed.push(target)
+      } catch (cause) {
+        failed.push(target)
+        messages.push(target.sourcePath + ' · ' + (cause instanceof Error ? cause.message : '写入失败'))
+      }
+    }
+    if (mode === 'replace' && completed.length) {
+      const retired = new Set(completed.map(target => target.original))
+      setFiles(current => current.filter(file => !retired.has(file)))
+      setReplaced(prev => [...prev, ...completed.map(target => target.image.id)])
+    }
+    setReport({ mode, done: completed.length, failed, messages, lastPath })
+    setLocalProgress('')
+  }
+
   const total = files.reduce((sum, file) => sum + file.size, 0)
-  const canClose = !importing && !packing && !(busy && (phase === 'uploading' || phase === 'preparing'))
+  const canClose = !localProgress && !importing && !packing && !(busy && (phase === 'uploading' || phase === 'preparing'))
   const uploading = phase === 'uploading' || phase === 'preparing'
   const percentage = upload?.total ? Math.round(upload.loaded/upload.total*100) : state?.total ? Math.round(state.done/state.total*100) : null
   const titles: Record<string, string> = { uploading: '正在上传图片', preparing: '服务器准备任务', inspecting: '正在识别图片与帧数', queued: '等待转换', processing: '正在转换', cancelling: '正在取消转换', restoring: '正在恢复最近一次转换' }
@@ -384,6 +460,8 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
   }
 
   const reset = () => {
+    uploaded.current = null
+    setReport(null); setReplaced([])
     setResults([]); setSelected([]); setActive(null); setFiles([]); setSkipped([])
     setSources([]); setFrames({}); setPhase('idle'); setState(null); setPage(0)
     setNotice(''); setError(''); resultJobRef.current = null
@@ -416,10 +494,10 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
           <b title={account.username}>{account.username.slice(0, 1).toUpperCase()}</b>
         </div>
       </header>
-      {!canClose && <p role="status">请等待{importing ? '导入' : packing ? '打包' : '上传'}完成后再返回海报合成。</p>}
+      {localProgress ? <p role="status">{localProgress}</p> : !canClose && <p role="status">请等待{importing ? '导入' : packing ? '打包' : '上传'}完成后再返回海报合成。</p>}
       <div className="cv-columns">
         <section className="cv-card">
-          <div className="cv-row"><h2>01　素材</h2><span>{!files.length && state?.total ? `已恢复 ${state.total} 张图片的任务` : `${files.length} 张图片 · ${sizeLabel(total)}`}</span></div>
+          <div className="cv-row"><h2>01　素材</h2><span>{!files.length && !uploaded.current && state?.total ? `已恢复 ${state.total} 张图片的任务` : `${files.length} 张图片 · ${sizeLabel(total)}`}</span></div>
           <div className="cv-drop">
             <svg width="56" height="56" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
               <rect x="5" y="8" width="36" height="30" rx="7"/><circle cx="15" cy="17" r="3"/>
@@ -428,8 +506,8 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
             <h2>{dragging ? '松开即可添加照片' : '将照片拖到这里'}</h2>
             <p>JPG、PNG、WebP、GIF、BMP、TIFF、AVIF{capabilities?.heif && '、HEIC/HEIF'} 等</p>
             <div className="cv-row">
-              <button className="cv-primary" disabled={locked} onClick={() => inputRef.current?.click()}>选择图片</button>
-              <button disabled={locked} onClick={() => folderRef.current?.click()}>选择文件夹</button>
+              <button className="cv-primary" disabled={locked} onClick={() => pick(false)}>选择图片</button>
+              <button disabled={locked} onClick={() => pick(true)}>选择文件夹</button>
               <button disabled={locked || !files.length} onClick={() => { setFiles([]); setNotice(''); setError('') }}>清空列表</button>
             </div>
             <input type="file" multiple accept={conversionAccept} hidden ref={inputRef} onChange={choose} />
@@ -438,9 +516,9 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
           </div>
           {notice && <p role="status">{notice}</p>}
           <div className="cv-grid cv-files">{files.map((file, index) =>
-            <article key={JSON.stringify([file.name, file.size, file.lastModified])}>
+            <article key={conversionPath(file) || JSON.stringify([file.name, file.size, file.lastModified])}>
               <Thumbnail file={file} preview={index < 60}/>
-              <strong title={file.name}>{file.name}</strong><small>{sizeLabel(file.size)}</small>
+              <strong title={conversionPath(file) || file.name}>{file.name}</strong><small>{sizeLabel(file.size)}</small>
               <button aria-label={`移除 ${file.name}`} disabled={locked} onClick={() => setFiles(list => list.filter(item => item !== file))}>×</button>
             </article>)}</div>
         {phase === 'selecting' && !busy && <section className="cv-frames" aria-label="选择转换帧"><h3>选择动图帧 / 图片页</h3><p>单张静态图片按原图转换；动图和多页图片按下面选择的位置转换。</p>
@@ -500,8 +578,20 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
           </>}
           <button className="cv-primary" disabled={locked} onClick={downloadAll}>{packing ? '正在打包…' :
             `下载${selected.length ? '所选' : '全部'} ${chosen.length} 张 ZIP`}</button>
-          <span role="status">{importing || '未勾选时下载或导入全部成品'}</span>
+          {!!targets.length && <>
+            <button disabled={locked || !replaceable.length} onClick={() => writeLocal('replace', replaceable)}>覆盖原图（{replaceable.length} 张）</button>
+            <button disabled={locked} onClick={() => writeLocal('save', targets)}>保存到原图目录</button>
+          </>}
+          <span role="status">{localProgress || importing || (targets.length ? '未勾选时处理全部成品，另存重名时自动编号' : '未勾选时下载或导入全部成品')}</span>
         </div>
+        {report && <div role="status">
+          <div className="cv-row">
+            <strong>已{report.mode === 'save' ? '保存' : '覆盖'} {report.done} 张 · 失败 {report.failed.length} 张</strong>
+            {report.lastPath && <button disabled={locked} onClick={() => getDesktopBridge()?.showItemInFolder(report.lastPath).catch(e => setError(e.message))}>打开所在文件夹</button>}
+            {!!report.failed.length && <button disabled={locked} onClick={() => writeLocal(report.mode, report.failed)}>重试失败项（{report.failed.length} 张）</button>}
+          </div>
+          {report.messages.map((message, i) => <p role="alert" key={i}>{message}</p>)}
+        </div>}
         <div className="cv-grid">{results.slice(page*36, (page+1)*36).map((image, index) => {
           const { percent } = savingsSummary(image.input_bytes || 0, image.bytes)
           return <article key={image.id}>

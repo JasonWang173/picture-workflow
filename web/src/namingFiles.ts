@@ -1,13 +1,23 @@
 import type { Source } from './naming'
+import { getDesktopBridge } from './desktopBridge'
 
 // The digest of fixed-size chunk digests is an internal identity, not a standard
 // file checksum. Web Crypto runs asynchronously and only one chunk is read at a time.
 const chunkSize = 4 * 1024 * 1024
 const fingerprints = new WeakMap<File, string>()
 
-export async function fingerprint(file: File): Promise<string> {
+export async function fingerprint(file: File, nativePath?: string): Promise<string> {
   const cached = fingerprints.get(file)
   if (cached) return cached
+  // The main process uses the same chunk digest, keeping large videos off IPC.
+  const bridge = getDesktopBridge()
+  if (nativePath && bridge?.fingerprintFile) {
+    const key = await bridge.fingerprintFile({
+      sourcePath: nativePath, expectedSize: file.size, expectedMtimeMs: file.lastModified,
+    })
+    fingerprints.set(file, key)
+    return key
+  }
   const hashes = new Uint8Array(32 * Math.ceil(file.size / chunkSize))
   for (let start = 0, i = 0; start < file.size; start += chunkSize, i++) {
     const end = Math.min(start + chunkSize, file.size)

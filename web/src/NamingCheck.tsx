@@ -26,7 +26,8 @@ export function ConfirmRename({ plan, onCancel, onConfirm }: {
     <header>
       <h2 id="nm-confirm-title">确认{action}</h2>
       <p>将在「{plan.folder}」内更改 <strong>{plan.pairs.length}</strong> 个文件名。</p>
-      <small>每个文件逐字节校验通过后才移除旧文件。请勿同时编辑、移动文件或关闭网页。</small>
+      <small>{plan.root ? '每个文件逐字节校验通过后才移除旧文件。请勿同时编辑、移动文件或关闭网页。'
+        : '将核对大小和修改时间，直接在原目录改名。遇到重名或文件变动时停止。'}</small>
       {count > 0 && <label className="nm-id-warning"><input type="checkbox" checked={confirmed}
         onChange={event => setConfirmed(event.target.checked)} />我已核对并确认更改 {count} 个文件的原商品 ID</label>}
     </header>

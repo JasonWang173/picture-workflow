@@ -9,8 +9,8 @@ export const namingType = BUILTIN_RULE.name
 export const storageKey = 'frame-food.naming.session.v1'
 export const acceptMedia = 'video/*,image/*,.mkv,.mov,.m4v,.mts,.m2ts,.avi,.flv,.ts,.wmv,.mpg,.mpeg,.rmvb,.heic,.heif,.avif'
 type Origin = { handle: FileSystemFileHandle; root?: FileSystemDirectoryHandle }
-export type MediaInput = File | { file: File; path: string; origin: Origin }
-export type Source = { name: string; size: number; modified: number; path: string; file?: File; fingerprint?: string; origin?: Origin }
+export type MediaInput = File | { file: File; path: string; origin?: Origin; nativePath?: string }
+export type Source = { name: string; size: number; modified: number; path: string; file?: File; fingerprint?: string; origin?: Origin; nativePath?: string }
 export type Group = { product: string; creator: string; id: string; date: string; values?: Record<string, string>; startSeq?: number; sources: Source[] }
 export type Session = {
   type: string; ruleId?: string; ruleUpdatedAt?: string
@@ -36,7 +36,8 @@ export function beijingDay(time = Date.now()) {
 
 export function mediaSource(input: MediaInput): Source & { file: File } {
   const file = 'file' in input ? input.file : input
-  const location = 'file' in input ? { path: input.path, origin: input.origin } : { path: file.webkitRelativePath || '' }
+  const location = 'file' in input ? { path: input.path, origin: input.origin, nativePath: input.nativePath }
+    : { path: file.webkitRelativePath || '' }
   return { name: file.name, size: file.size, modified: file.lastModified, ...location, file }
 }
 
@@ -61,7 +62,7 @@ export async function collectFiles(session: Session, files: MediaInput[], progre
     const file = source.file
     try {
       if (!file.size || !supportedMedia(file.name)) throw new Error()
-      const key = await fingerprint(file)
+      const key = await fingerprint(file, source.nativePath)
       const original = known.get(key)
       if (original?.file && await sameBytes(original.file, file)) {
         duplicates.push(`「${file.name}」与「${original.name}」内容相同`)
@@ -326,7 +327,7 @@ export async function inspect(session: Session, progress: (done: number, issues:
     const src = row.source
     if (src.file) {
       try {
-        const key = await fingerprint(await readableFile(src))
+        const key = await fingerprint(await readableFile(src), src.nativePath)
         if (src.fingerprint && src.fingerprint !== key) throw new Error()
         const first = seen.get(key)
         if (first && await sameBytes(first.source.file!, src.file)) {
@@ -374,7 +375,7 @@ export function remember(session: Session, username = '') {
   try {
     if (!session.type) sessionStorage.removeItem(key)
     else {
-      const metadata = (group: Group) => ({ ...group, sources: group.sources.map(({ file, origin, ...source }) => source) })
+      const metadata = (group: Group) => ({ ...group, sources: group.sources.map(({ file, origin, nativePath, ...source }) => source) })
       sessionStorage.setItem(key, JSON.stringify({ ...session, draft: metadata(session.draft), groups: session.groups.map(metadata) }))
     }
     return true
@@ -409,6 +410,7 @@ export function restore(username = ''): Session {
       for (const source of g.sources) {
         delete source.file
         delete source.origin
+        delete source.nativePath
       }
     }
     if (!value.draft.creator && username) value.draft.creator = username
@@ -432,7 +434,7 @@ export async function matchSources(sources: Source[], files: MediaInput[], progr
     const same = byName.get(file.name)?.filter(src => src.size === file.size) || []
     if (same.some(src => !src.file)) {
       try {
-        const key = await fingerprint(file)
+        const key = await fingerprint(file, selected.nativePath)
         let candidates = same.filter(s => s.fingerprint === key)
         if (!candidates.length) {
           candidates = same.filter(s => !s.fingerprint && s.modified === file.lastModified)

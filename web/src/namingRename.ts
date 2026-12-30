@@ -3,15 +3,19 @@ import { approvedRows, FileProblem, requireVacant, writeOriginal } from './namin
 import { fingerprint, readableFile } from './namingFiles'
 import { pickFolder } from './namingFolders'
 import { BUILTIN_RULE, ruleBlocks, type NamingRule } from './namingRules'
+import { desktopFile, getDesktopBridge, isDesktopApp } from './desktopBridge'
 
 type Progress = (done: number) => void
 type Folder = FileSystemDirectoryHandle
-type Job = { dir: Folder; source: Source; name: string; digest: string; group: number }
-type Batch = { session: Session; root: Folder; jobs: Job[]; rule: NamingRule }
+type Change = Pick<Row, 'source' | 'name' | 'group'>
+type BrowserJob = Change & { dir: Folder; digest: string }
+type NativeJob = Change & { nativePath: string }
+type Job = BrowserJob | NativeJob
+type Batch = { session: Session; root?: Folder; jobs: Job[]; rule: NamingRule }
 export type Undo = Batch
 export type RenamePlan = {
   folder: string
-  root: Folder
+  root?: Folder
   reverting: boolean
   pairs: { from: string; to: string; product: string; id: string }[]
   apply: (current: Session, progress: Progress) => Promise<{
@@ -53,7 +57,7 @@ function describe(error: unknown) {
   return '无法访问文件，请检查文件是否被移动、修改或占用。'
 }
 
-async function original(job: Job) {
+async function original(job: BrowserJob) {
   const { dir, source } = job
   const handle = await dir.getFileHandle(source.name)
   if (source.origin && !await source.origin.handle.isSameEntry(handle))
@@ -74,9 +78,21 @@ export async function prepareRename(session: Session, approval: Approved | null,
   pick: (startIn?: FileSystemFileHandle) => Promise<Folder> = start => pickFolder('readwrite', start),
   rule = BUILTIN_RULE): Promise<RenamePlan> {
   const rows = approvedRows(session, approval, rule)
-  const root = originalRoot(rows) ?? await pick(rows.find(row => row.source.origin)?.source.origin?.handle)
   const jobs: Job[] = []
   const paths = new Set<string>()
+  if (isDesktopApp() && rows.every(row => row.source.nativePath)) {
+    for (const [i, { source, name, group }] of rows.entries()) {
+      const nativePath = source.nativePath!
+      const key = nativePath.replace(/\//g, '\\').toLowerCase()
+      if (paths.has(key)) throw new FileProblem('清单包含重复的原文件，请重新检查。')
+      if (nativePath.split(/[\\/]/).pop() !== source.name) throw new FileProblem('原文件路径与名称不符，请重新添加。')
+      paths.add(key)
+      if (source.name !== name) jobs.push({ nativePath, source, name, group })
+      progress(i + 1)
+    }
+    return ready({ session, jobs, rule }, false)
+  }
+  const root = originalRoot(rows) ?? await pick(rows.find(row => row.source.origin)?.source.origin?.handle)
   for (const [i, { source, name, group }] of rows.entries()) {
     try {
       const dir = await sourceFolder(root, source)
@@ -101,8 +117,12 @@ export async function prepareUndo(session: Session, undo: Undo, progress: Progre
   if (session !== undo.session) throw new FileProblem('清单已改变，无法撤销。')
   for (const [i, job] of undo.jobs.entries()) {
     try {
-      await requireVacant(job.dir, job.name)
-      await original(job)
+      if ('nativePath' in job) {
+        if (!isDesktopApp()) throw new FileProblem('请在桌面端撤销改名。')
+      } else {
+        await requireVacant(job.dir, job.name)
+        await original(job)
+      }
     } catch (err) {
       throw new FileProblem(`「${job.source.name}」${describe(err)} 本次未撤销。`)
     }
@@ -111,14 +131,31 @@ export async function prepareUndo(session: Session, undo: Undo, progress: Progre
   return ready(undo, true)
 }
 
+async function renameNative(job: NativeJob): Promise<Source> {
+  const { source, name, nativePath } = job
+  const bridge = getDesktopBridge()
+  if (!bridge) throw new FileProblem('无法连接桌面端，请重新打开应用。')
+  const { targetPath } = await bridge.renameFile({
+    sourcePath: nativePath, targetName: name, expectedSize: source.size, expectedMtimeMs: source.modified,
+  })
+  // A dropped File still points at the previous path. Keep a fresh lazy
+  // reference so another inspection, export or undo sees the renamed file.
+  const path = source.path ? source.path.slice(0, -source.name.length) + name : ''
+  const file = await desktopFile({
+    nativePath: targetPath, relativePath: path || name, name, size: source.size,
+    lastModified: source.modified, mimeType: source.file?.type ?? '',
+  }, undefined, true)
+  return { ...source, file, path, name, nativePath: targetPath }
+}
+
 function ready(batch: Batch, reverting: boolean): RenamePlan {
   const { session, jobs, root, rule } = batch
   const id = ruleBlocks(rule).find(b => b.kind === 'field' && b.id === 'id')
   let used = false
   return {
-    root, folder: root.name, reverting,
+    root, folder: root?.name ?? '各自的原文件夹', reverting,
     pairs: jobs.map(({ source, name, group }) => ({
-      from: source.path || source.name, to: name, product: groupTitle(session.groups[group], group, rule),
+      from: source.nativePath || source.path || source.name, to: name, product: groupTitle(session.groups[group], group, rule),
       id: id ? ruleFieldValue(session.groups[group], id) : '',
     })),
     async apply(current, progress) {
@@ -126,15 +163,23 @@ function ready(batch: Batch, reverting: boolean): RenamePlan {
       used = true
       // Request write access on the confirmation click, never while browsing files.
       const access = root as Folder & { requestPermission?: (options: {mode: 'readwrite'}) => Promise<PermissionState> }
-      if (jobs.length && access.requestPermission && await access.requestPermission({ mode: 'readwrite' }) !== 'granted')
+      if (jobs.length && access?.requestPermission && await access.requestPermission({ mode: 'readwrite' }) !== 'granted')
         throw new FileProblem('未获得原文件夹的写入权限，没有修改文件。')
       const replacements = new Map<Source, Source>()
       const reverse: Job[] = []
       let error = ''
       for (const job of jobs) {
-        const { source, dir, name, digest } = job
+        const { source, name } = job
         try {
           safeName(name)
+          if ('nativePath' in job) {
+            const next = await renameNative(job)
+            replacements.set(source, next)
+            reverse.push({ nativePath: next.nativePath!, source: next, name: source.name, group: job.group })
+            progress(replacements.size)
+            continue
+          }
+          const { dir, digest } = job
           const { handle, file } = await original(job)
           // The public filesystem may not support a native move. Only remove the
           // original after a full readback and a fresh check of both entries.
@@ -156,7 +201,8 @@ function ready(batch: Batch, reverting: boolean): RenamePlan {
           replacements.set(source, next)
           reverse.push({ dir, source: next, name: source.name, digest, group: job.group })
         } catch (err) {
-          error = `「${source.name}」${describe(err)}`
+          const message = 'nativePath' in job && err instanceof Error ? err.message : describe(err)
+          error = `「${source.name}」${message}`
           break
         }
         progress(replacements.size)
@@ -165,7 +211,9 @@ function ready(batch: Batch, reverting: boolean): RenamePlan {
       const next = completed ? { ...session, groups: session.groups.map(g => ({
         ...g, sources: g.sources.map(s => replacements.get(s) ?? s),
       })) } : session
-      const remaining = reverting ? jobs.slice(completed) : reverse
+      // Native moves can reuse a name freed by an earlier row. Undo those
+      // moves in reverse order to free each original name before restoring it.
+      const remaining = reverting ? jobs.slice(completed) : root ? reverse : reverse.reverse()
       const undo = remaining.length ? { session: next, root, jobs: remaining, rule } : undefined
       return { session: next, completed, error, undo }
     },

@@ -1,5 +1,6 @@
 import { groupTitle, supportedMedia, type MediaInput, type Session } from './naming'
-import { BUILTIN_RULE } from './namingRules'
+import { BUILTIN_RULE, mediaExtensions } from './namingRules'
+import { desktopFile, getDesktopBridge, isDesktopApp, pickDesktopFiles, resolveDesktopDrop, type DesktopPickedFile } from './desktopBridge'
 
 type Folder = FileSystemDirectoryHandle
 type Browser = Window & {
@@ -19,7 +20,25 @@ export function pickFolder(mode: 'read' | 'readwrite', startIn?: FileSystemHandl
 export type FolderListing = {
   root?: Folder
   name: string
-  entries: Map<string, FileSystemFileHandle | File>
+  entries: Map<string, FileSystemFileHandle | File | DesktopPickedFile>
+}
+
+// File pickers return metadata only. Even a large folder never needs to move
+// through the renderer to show the selection dialog.
+export async function pickNativeFolder(): Promise<FolderListing | null> {
+  const picked = await getDesktopBridge()?.pickDirectory({ title: '选择命名素材文件夹', extensions: mediaExtensions })
+  if (!picked) return null
+  return { name: picked.rootName, entries: new Map(picked.files.map(file => [file.relativePath, file])) }
+}
+
+async function nativeInput(meta: DesktopPickedFile, dropped?: File[]): Promise<MediaInput> {
+  const file = await desktopFile(meta, dropped, true)
+  return { file, path: meta.relativePath, nativePath: meta.nativePath }
+}
+
+export async function pickNativeMedia() {
+  const picked = await pickDesktopFiles(false, mediaExtensions)
+  return picked ? Promise.all(picked.map(meta => nativeInput(meta))) : null
 }
 
 // Enumerate names, not contents. Only selected media will be read and hashed.
@@ -63,11 +82,14 @@ export function folderItems(listing: FolderListing, session: Session, rule = BUI
     const title = groupTitle(group, group === session.draft ? session.editing ?? i : i, rule)
     for (const source of group.sources) {
       if (source.origin?.root && source.origin.root !== listing.root) continue
-      const path = source.path || listing.name + '/' + source.name
+      const path = source.nativePath?.toLowerCase() || source.path || listing.name + '/' + source.name
       used.set(path, title)
     }
   }
-  return [...listing.entries.keys()].sort(compare).map(path => ({ path, usedBy: used.get(path) }))
+  return [...listing.entries.keys()].sort(compare).map(path => {
+    const entry = listing.entries.get(path)
+    return { path, usedBy: used.get(entry && 'nativePath' in entry ? entry.nativePath.toLowerCase() : path) }
+  })
 }
 
 export async function selectedMedia(listing: FolderListing, paths: string[]): Promise<MediaInput[]> {
@@ -75,7 +97,8 @@ export async function selectedMedia(listing: FolderListing, paths: string[]): Pr
   for (const path of paths) {
     const entry = listing.entries.get(path)
     if (!entry) throw new Error('文件列表有变化，请重新选择。')
-    if ('getFile' in entry) {
+    if ('nativePath' in entry) result.push(await nativeInput(entry))
+    else if ('getFile' in entry) {
       result.push({ file: await entry.getFile(), path, origin: { root: listing.root, handle: entry } })
     } else result.push(entry)
   }
@@ -87,6 +110,10 @@ export async function selectedMedia(listing: FolderListing, paths: string[]): Pr
 export async function droppedMedia(data: DataTransfer, root?: Folder) {
   type Item = DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemFileHandle | Folder | null> }
   const files = Array.from(data.files)
+  if (isDesktopApp()) {
+    const picked = await resolveDesktopDrop(files, mediaExtensions)
+    return Promise.all(picked.map(meta => nativeInput(meta, files)))
+  }
   const items: Item[] = Array.from(data.items || []).filter(item => item.kind === 'file')
   const handles = await Promise.all(items.map(async item => {
     try { return await item.getAsFileSystemHandle?.() } catch { return null }

@@ -127,7 +127,13 @@ export function sourceStem(filename: string) {
   return dot > 0 ? leaf.slice(0, dot) : leaf
 }
 
-export const mediaSuffix = /\.(mp4|mov|webm|avi|mkv|m4v|wmv|flv|mpg|mpeg|mpe|rmvb|rm|ts|mts|m2ts|3gp|3g2|mxf|ogv|vob|asf|m2v|f4v|m4s|jpg|jpeg|jfif|jpe|png|apng|webp|avif|heic|heif|gif|bmp|tiff?|jxl|dng|cr[23]|arw|nef|ico|svg)$/i
+export const mediaExtensions = [
+  'mp4', 'mov', 'webm', 'avi', 'mkv', 'm4v', 'wmv', 'flv', 'mpg', 'mpeg', 'mpe', 'rmvb', 'rm', 'ts',
+  'mts', 'm2ts', '3gp', '3g2', 'mxf', 'ogv', 'vob', 'asf', 'm2v', 'f4v', 'm4s',
+  'jpg', 'jpeg', 'jfif', 'jpe', 'png', 'apng', 'webp', 'avif', 'heic', 'heif', 'gif', 'bmp', 'tif',
+  'tiff', 'jxl', 'dng', 'cr2', 'cr3', 'arw', 'nef', 'ico', 'svg',
+]
+export const mediaSuffix = new RegExp('\\.(' + mediaExtensions.join('|') + ')$', 'i')
 
 export function smartParseExample(raw: string): NamingBlock[] {
   const name = raw.trim().replace(mediaSuffix, '')

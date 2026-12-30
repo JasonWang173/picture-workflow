@@ -1,4 +1,5 @@
 import { apiFetch } from './authEvents'
+import { desktopWrite, getDesktopBridge, isDesktopApp } from './desktopBridge'
 /**
  * Template Studio HTTP API client, streaming batch uploader/poller,
  * and batch downloads. Local originals are handled separately in studioFiles.
@@ -931,14 +932,22 @@ export async function downloadStudioZip(batch: StudioBatchStatus, indices?: numb
 }
 
 export function canExportToLocalFolder(): boolean {
-  return typeof window !== 'undefined' && typeof (window as Window & { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function'
+  return isDesktopApp() || (typeof window !== 'undefined' && typeof (window as Window & { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function')
 }
+
+export type LocalExportDirectory = FileSystemDirectoryHandle | { dirPath: string; dirName: string }
 
 /**
  * Open the browser File System Access directory picker immediately inside a user
  * click gesture so transient user activation is never lost across async batch runs.
  */
-export async function pickLocalExportDirectory(): Promise<FileSystemDirectoryHandle> {
+export async function pickLocalExportDirectory(): Promise<LocalExportDirectory> {
+  const desktop = getDesktopBridge()
+  if (desktop) {
+    const folder = await desktop.pickExportDirectory({ title: '选择批处理成品的保存文件夹' })
+    if (!folder) throw new DOMException('已取消', 'AbortError')
+    return folder
+  }
   const browser = (typeof window !== 'undefined' ? window : undefined) as
     | (Window & { showDirectoryPicker?: (opts: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle> })
     | undefined
@@ -996,8 +1005,8 @@ export async function exportStudioBatchToLocalFolder(
     indices?: number[]
     signal?: AbortSignal
     onProgress?: (written: number, total: number) => void
-    parentDir?: FileSystemDirectoryHandle
-    pickDirectory?: () => Promise<FileSystemDirectoryHandle>
+    parentDir?: LocalExportDirectory
+    pickDirectory?: () => Promise<LocalExportDirectory>
   },
 ): Promise<LocalFolderExportResult> {
   const selectedSet = options?.indices ? new Set(options.indices) : null
@@ -1023,6 +1032,14 @@ export async function exportStudioBatchToLocalFolder(
       const blob = await fetchStudioOutput(batch.batch_id, item, options?.signal)
       await withStudioWriteLock(async () => {
         options?.signal?.throwIfAborted()
+        if ('dirPath' in folder) {
+          // A batch provides a filename, never a subdirectory or executable.
+          if (/[\\/]/.test(desiredName) || outputFileFormat(desiredName) !== item.format) {
+            throw new Error('成品文件名无效')
+          }
+          await desktopWrite(folder.dirPath, desiredName, blob, 'rename')
+          return
+        }
         const resolved = await resolveNonOverwritingFileHandle(folder, desiredName, usedNames)
         finalName = resolved.filename
         const empty = async () => {
@@ -1053,5 +1070,5 @@ export async function exportStudioBatchToLocalFolder(
     options?.onProgress?.(i + 1, targets.length)
   }
 
-  return { folderName: folder.name, succeeded, failed }
+  return { folderName: 'dirPath' in folder ? folder.dirName : folder.name, succeeded, failed }
 }

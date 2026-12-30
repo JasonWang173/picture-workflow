@@ -1,4 +1,5 @@
 import type { Account } from './authEvents'
+import { isDesktopApp } from './desktopBridge'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { ArrowLeft, ArrowDown, ArrowUp, ArrowUpDown, Files, FolderOpen, ListChecks, Moon, Settings2, ShieldCheck, Sun, Tag, X } from 'lucide-react'
 import { useGlassTheme } from './styles/useGlassTheme'
@@ -22,7 +23,7 @@ import { originalRoot, prepareRename, prepareUndo, type RenamePlan, type Undo } 
 import NamingFolderPicker from './NamingFolderPicker'
 import {
   canPickFolder, droppedMedia, folderItems, listLegacyFiles, listMedia, pickFolder as pickSourceFolder,
-  selectedMedia, type FolderListing,
+  pickNativeFolder, pickNativeMedia, selectedMedia, type FolderListing,
 } from './namingFolders'
 
 const pointerLight = window.matchMedia('(pointer: fine) and (prefers-reduced-motion: no-preference)')
@@ -50,7 +51,7 @@ function Names({ rows, move, remove }: { rows: Row[]; move?: (index: number, off
   return <ol className="nm-names">{rows.map((row, index) =>
     <li key={index}>
       <b>{serial(row.sequence)}</b>
-      <div><small>{row.source.file ? '' : '待关联 · '}{row.source.name}</small><span>{row.name}</span></div>
+      <div><small title={row.source.nativePath}>{row.source.file ? '' : '待关联 · '}{row.source.name}</small><span>{row.name}</span></div>
       {move && <>
         <button aria-label={'上移 ' + row.source.name} disabled={!index} onClick={() => move(index, -1)}><ArrowUp size={15}/></button>
         <button aria-label={'下移 ' + row.source.name} disabled={index === rows.length - 1} onClick={() => move(index, 1)}><ArrowDown size={15}/></button>
@@ -126,7 +127,8 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
   const { groups, draft, editing } = session
   const saved = useMemo(() => buildPlan(groups, rule), [groups, rule])
   const root = useMemo(() => originalRoot(saved.flat()) ?? verifiedRoot, [saved, verifiedRoot])
-  const inPlace = inPlaceChoice ?? !!root
+  const desktop = isDesktopApp()
+  const inPlace = inPlaceChoice ?? (desktop || !!root)
   const history = useMemo(() => new Map(groups.map(g => [g.product, g.id])), [groups])
   const items = useMemo(() => folderOpen && folder ? folderItems(folder, session, rule) : [], [folderOpen, folder, session, rule])
 
@@ -305,10 +307,26 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     finally { setBusy('') }
   }
 
+  async function browseFiles(reconnect = false) {
+    if (busy || plan || folderOpen) return
+    if (!desktop) {
+      const input = reconnect ? (retry ? retryFiles : matchFiles) : pickFiles
+      input.current?.click()
+      return
+    }
+    start('读取所选文件', 0)
+    try {
+      const files = await pickNativeMedia()
+      if (files) await (reconnect ? reconnectFiles(files) : addFiles(files))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '无法读取所选文件，请重新选择。')
+    } finally { setBusy('') }
+  }
+
   async function browseFolder(reconnect = false, chooseAnother = false) {
     if (busy || plan || folderOpen) return
     const previous = chooseAnother || reconnect ? undefined : folder
-    if (!previous && !canPickFolder()) {
+    if (!previous && !desktop && !canPickFolder()) {
       const input = reconnect ? matchFolder : pickFolder
       input.current?.click()
       return
@@ -316,14 +334,17 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     start('读取文件夹', 0)
     try {
       const listing = previous && !previous.root ? previous
+        : desktop ? await pickNativeFolder()
         : await listMedia(previous?.root ?? await pickSourceFolder('read'), session)
+      if (!listing) return
       setFolder(listing)
       if (reconnect) {
         const files = await selectedMedia(listing, [...listing.entries.keys()])
         await reconnectFiles(files)
       } else setFolderOpen(true)
     } catch (err) {
-      if (!(err instanceof Error && err.name === 'AbortError')) setError('无法读取该文件夹，请检查权限或重新选择。')
+      if (!(err instanceof Error && err.name === 'AbortError'))
+        setError(desktop && err instanceof Error ? err.message : '无法读取该文件夹，请检查权限或重新选择。')
     } finally { setBusy('') }
   }
 
@@ -343,8 +364,10 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     start('读取拖入的文件', 0)
     try {
       const result = await droppedMedia(data, folder?.root ?? verifiedRoot)
-      if (Array.isArray(result)) await addFiles(result)
-      else {
+      if (Array.isArray(result)) {
+        if (desktop && !result.length) setError('没有可用的视频或图片，请重新拖入。')
+        else await addFiles(result)
+      } else {
         setFolder(await listMedia(result, session))
         setFolderOpen(true)
       }
@@ -451,7 +474,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     if (!plan || busy) return
     setPlan(undefined)
     const action = plan.reverting ? '恢复原名' : '原路径重命名'
-    start(action + '并逐字节校验', plan.pairs.length)
+    start(plan.root ? action + '并逐字节校验' : action, plan.pairs.length)
     try {
       const result = await plan.apply(session, setProgress)
       setUndo(result.undo)
@@ -459,13 +482,15 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
       setVerifiedRoot(undefined)
       setInPlace(undefined)
       if (result.completed) {
+        if (!plan.root) setFolder(undefined)
         setSession(result.session)
         setMemoryOK(remember(result.session, account.username))
       }
       if (result.error) {
         setError(`${action}已停止，完成 ${result.completed} / ${plan.pairs.length} 个。 ${result.error}`)
       } else {
-        setNotice(`「${plan.folder}」已${plan.reverting ? '恢复' : '重命名'} ${result.completed} 个文件，逐字节校验全部一致。`)
+        const suffix = plan.root ? '，逐字节校验全部一致。' : '。'
+        setNotice(`「${plan.folder}」已${plan.reverting ? '恢复' : '重命名'} ${result.completed} 个文件${suffix}`)
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : '操作中断，请检查原文件夹。')
@@ -496,7 +521,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
     } finally { setBusy('') }
   }
 
-  const exportLabel = inPlace ? '核对原路径改名' : '确认一键导出'
+  const exportLabel = inPlace ? (desktop ? '原位重命名' : '核对原路径改名') : '确认一键导出'
   const exportOptions = <div className="nm-export-options">
     <div role="radiogroup" aria-label="导出方式">
       <label><input type="radio" name="nm-destination" checked={inPlace} disabled={!!busy}
@@ -505,7 +530,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
         onChange={() => setInPlace(false)} />另存新文件夹</label>
     </div>
     {inPlace ? <small className="nm-source-hint" title={root?.name}>
-      {root ? '原文件夹 · ' + root.name : '确认前将选择原文件夹'} · 重名时停止
+      {desktop ? '直接在各自原目录改名' : root ? '原文件夹 · ' + root.name : '确认前将选择原文件夹'} · 重名时停止
     </small>
       : <label className="nm-verify"><input type="checkbox" checked={verify} disabled={!!busy}
         onChange={e => setVerify(e.target.checked)} />导出后逐字节校验</label>}
@@ -613,7 +638,7 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
           <div className={'nm-drop' + (drag ? ' is-dragging' : '')}>
             <strong><Files size={21}/>拖入视频或图片</strong>
             <div>
-              <button type="button" onClick={() => pickFiles.current?.click()}>选择文件</button>
+              <button type="button" onClick={() => void browseFiles()}>选择文件</button>
               <button type="button" onClick={() => void browseFolder()}><FolderOpen size={15}/>{folder ? '从原文件夹选取' : '选择文件夹'}</button>
             </div>
             {folder && <div className="nm-source">
@@ -660,13 +685,13 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
             <ol>{retry.failures.map(({ row, reason }) => <li key={row.name}>
               <b>第 {row.group + 1} 组 · {row.source.name}</b><span>{reason}</span>
             </li>)}</ol>
-            <button disabled={!!busy} onClick={() => retryFiles.current?.click()}>重新关联失败的原文件</button>
+            <button disabled={!!busy} onClick={() => void browseFiles(true)}>重新关联失败的原文件</button>
             <input ref={retryFiles} type="file" multiple hidden accept={acceptMedia} onChange={e => void reconnect(e.target)} />
           </section>}
           {report && <CheckReport report={report} onDetails={!retry && !busy ? () => setReviewOpen(true) : undefined} />}
           {missing && <div className="nm-relink">
             <span>清单已恢复。请重新选择原文件，系统会核对文件内容并按原顺序关联。</span>
-            <button disabled={!!busy} onClick={() => matchFiles.current?.click()}>重新关联原文件</button>
+            <button disabled={!!busy} onClick={() => void browseFiles(true)}>重新关联原文件</button>
             <button disabled={!!busy} onClick={() => void browseFolder(true)}>关联文件夹</button>
             <input hidden type="file" multiple ref={matchFiles} accept={acceptMedia} onChange={e => reconnect(e.target)} />
             <input hidden type="file" multiple ref={matchFolder} {...{ webkitdirectory: '', directory: '' }} onChange={e => reconnect(e.target)} />
@@ -711,7 +736,8 @@ export default function NamingTool({ account, open, onClose }: { account: Accoun
         </div>}
         <div className="nm-bottom">
           <div><strong>{quantity}</strong>
-            <small>{hasInput ? '请先保存或清除本组' : retry ? '仅重试失败项，原文件夹和序号不变' : '原路径改名将逐字节核验'}</small>
+            <small>{hasInput ? '请先保存或清除本组' : retry ? '仅重试失败项，原文件夹和序号不变'
+              : desktop ? '支持跨文件夹原位改名与撤销' : '原路径改名将逐字节核验'}</small>
           </div>
           {!retry && !reviewOpen && exportOptions}
           {busy === '检查' ? <button className="nm-check" onClick={() => setReviewOpen(true)}>查看检查进度</button>

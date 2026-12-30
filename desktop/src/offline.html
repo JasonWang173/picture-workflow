@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self'">
+  <title>暂时无法连接 · FrameFood 海报工坊</title>
+  <style>
+    body { display:grid; place-items:center; margin:0; min-height:100vh; background:radial-gradient(ellipse at 55% 0%,#ffe7d2,transparent 58%),#fffaf5; color:#38281f; font:16px/1.7 system-ui,sans-serif }
+    main { max-width:32rem; padding:3rem; text-align:center }
+    h1 { font-size:1.9rem; margin:1.4rem 0 .25rem }
+    p,small { color:#735d4e }
+    a { display:inline-block; color:white; text-decoration:none; font-weight:600; background:#c74915; border-radius:24px; padding:.6rem 2rem; margin:1rem auto 2rem }
+    a:hover { background:#a63a13 }
+    small { display:block }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="../assets/icon.ico" width="80" height="80" alt="FrameFood">
+    <h1>暂时无法连接海报工坊</h1>
+    <p>请检查网络连接，或稍后重试。</p>
+    <small id="reason"></small>
+    <a href="?retry">重新连接</a>
+    <small>本地联调可用 <code>--url=http://127.0.0.1:5173</code> 重新启动。</small>
+  </main>
+  <script src="offline.cjs"></script>
+</body>
+</html>
