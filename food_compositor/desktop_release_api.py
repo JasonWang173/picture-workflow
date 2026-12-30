@@ -53,9 +53,9 @@ def _redirect(bucket, method, key, attachment=None):
         if isinstance(getattr(bucket, 'bucket_name', None), str):
             # oss2.Bucket takes response overrides as query params.
             params = {'response-content-disposition': disposition} if disposition else None
-            signed = bucket.sign_url(method, key, expires=900, params=params, slash_safe=True)
+            signed = bucket.sign_url(method, key, expires=3600, params=params, slash_safe=True)
         else:
-            signed = bucket.sign_url(method, key, expires=900, response_content_disposition=disposition)
+            signed = bucket.sign_url(method, key, expires=3600, response_content_disposition=disposition)
         url = urlsplit(signed)
         if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password:
             raise ValueError('无效 OSS 服务地址')

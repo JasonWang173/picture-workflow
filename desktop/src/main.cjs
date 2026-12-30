@@ -38,7 +38,7 @@ function downloads() {
   return { getDirectory, saveDirectory }
 }
 
-function setupNavigation(win, start, checkForUpdates) {
+function setupNavigation(win, start, checkForUpdates, writes) {
   const contents = win.webContents
   let timer, offline = false
   function failed(reason) {
@@ -75,12 +75,30 @@ function setupNavigation(win, start, checkForUpdates) {
   })
   contents.on('did-start-navigation', event => {
     if (!event.isMainFrame || event.isSameDocument || offline) return
+    void writes.clearGrants()
     clearTimeout(timer)
     timer = setTimeout(() => failed('连接超时，请检查网络'), 35000)
   })
   contents.on('did-finish-load', () => clearTimeout(timer))
+  contents.on('did-stop-loading', () => clearTimeout(timer))
   contents.on('did-fail-load', (_event, code, description, _url, mainFrame) => {
+    if (mainFrame) clearTimeout(timer)
     if (mainFrame && code !== -3) failed(description || '网络错误 ' + code)
+  })
+  contents.on('will-prevent-unload', event => {
+    if (writes.isClosingOrInstalling()) {
+      event.preventDefault()
+      return
+    }
+    const leave = dialog.showMessageBoxSync(win, {
+      type: 'question',
+      title: 'FrameFood 海报工坊',
+      message: '当前有未完成的任务，确定要离开或关闭窗口吗？',
+      buttons: ['仍要离开', '留在当前页'],
+      defaultId: 1,
+      cancelId: 1,
+    })
+    if (leave === 0) event.preventDefault()
   })
   win.on('closed', () => clearTimeout(timer))
   const refresh = () => offline ? load() : contents.reload()
@@ -128,7 +146,7 @@ function openWindow() {
   win.on('close', () => saveSettings('window-state.json', { ...win.getNormalBounds(), maximized: win.isMaximized() }))
   const writes = registerBridge(win, start.origin, downloads())
   const checkForUpdates = setupUpdater({ app, win, dialog, origin: start.origin, writes })
-  setupNavigation(win, start, checkForUpdates)
+  setupNavigation(win, start, checkForUpdates, writes)
 }
 
 if (!app.requestSingleInstanceLock()) {

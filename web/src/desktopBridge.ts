@@ -36,6 +36,7 @@ export interface PictureWorkflowDesktop {
   writeFileToDirectory(req: Destination & Bytes & { conflictPolicy?: Conflict; trashExisting?: boolean }): Promise<DesktopRenameResult>
   copyFileToDirectory(req: Destination & Original & { verify?: boolean }): Promise<DesktopRenameResult>
   showItemInFolder(targetPath: string): Promise<void>
+  clearGrants?(): Promise<void>
 }
 
 declare global {
@@ -48,6 +49,10 @@ export function getDesktopBridge() {
 }
 
 export function isDesktopApp() { return !!getDesktopBridge() }
+
+export async function clearDesktopGrants() {
+  try { await getDesktopBridge()?.clearGrants?.() } catch { /* Window or older shell may not support clearGrants. */ }
+}
 
 function requiredBridge() {
   const bridge = getDesktopBridge()

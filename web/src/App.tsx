@@ -12,6 +12,7 @@ import { fingerprint } from './namingFiles'
 import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
 import { AccountControls } from './AccountControls'
 import { DesktopDownloadButton } from './DesktopDownloadButton'
+import { clearDesktopGrants } from './desktopBridge'
 import { LoginScreen, SessionLoading } from './LoginScreen'
 import { composeBlocker, firstOutputFilename } from './compositionGuidance'
 import { dayIdentity } from './compositionArchiveFolders'
@@ -585,6 +586,7 @@ function App() {
       setWorkspaceActive(!!next.account)
       clearArchiveQueries(true)
       clearCachedGallery()
+      void clearDesktopGrants()
     }
     username.current = next.account?.username
     setSession(next)

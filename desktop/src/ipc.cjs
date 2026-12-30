@@ -46,6 +46,7 @@ function registerBridge(win, origin, preferences) {
     writeFileToDirectory: files.writeFileToDirectory,
     copyFileToDirectory: files.copyFileToDirectory,
     showItemInFolder: async target => shell.showItemInFolder(await files.authorizeReveal(target)),
+    clearGrants: () => files.clearGrants(),
   }
 
   // Let a two-step rename or replacement finish even if the window closes mid-write.
@@ -76,6 +77,8 @@ function registerBridge(win, origin, preferences) {
   })
   return {
     hasPendingMutations: () => pending > 0,
+    isClosingOrInstalling: () => installing || closing,
+    clearGrants: () => files.clearGrants().catch(() => {}),
     // Prevent an IPC call from starting between quitAndInstall and Electron's close event.
     setInstalling: value => { installing = value },
   }

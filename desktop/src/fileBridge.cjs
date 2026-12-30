@@ -41,7 +41,7 @@ function checkTarget(name, allowed = media) {
   if (!validName(name) || !allowed.has(extension(name))) throw new Error('文件名无效或文件格式不受支持')
 }
 
-function localPath(value) {
+function localPath(value, { allowDriveRoot = false } = {}) {
   // Reject traversal, device prefixes, alternate data streams and UNC paths before normalization.
   if (typeof value !== 'string' || !path.isAbsolute(value) ||
       (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(value))) throw new Error('请使用本机绝对路径')
@@ -49,7 +49,7 @@ function localPath(value) {
   if (parts.some(name => !validName(name))) throw new Error('路径无效，禁止越界访问')
   const resolved = path.resolve(value)
   const normalized = key(resolved)
-  if (!parts.length || /^(?:Windows|Program Files(?: \(x86\))?|ProgramData|\$Recycle\.Bin|System Volume Information)$/i.test(parts[0]) ||
+  if ((!parts.length && !allowDriveRoot) || /^(?:Windows|Program Files(?: \(x86\))?|ProgramData|\$Recycle\.Bin|System Volume Information)$/i.test(parts[0] || '') ||
       protectedPaths.some(root => normalized === root || normalized.startsWith(root + path.sep))) {
     throw new Error('禁止访问系统目录或磁盘根目录')
   }
@@ -71,8 +71,10 @@ function assertSame(stat, original) {
 }
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest()
+// Keep temporary names short so Windows 260-char MAX_PATH and shell.trashItem
+// keep working even for files inside deeply nested folders.
 const tempPath = (target, kind) => path.join(path.dirname(target),
-  '.' + path.basename(target).slice(0, 190) + '.' + randomUUID() + '.pw-' + kind)
+  '.' + randomUUID().slice(0, 12) + '.pw-' + kind)
 
 async function readExact(file, bytes, position) {
   for (let offset = 0; offset < bytes.length;) {
@@ -100,14 +102,14 @@ function createFileBridge({ trashItem, io = fs } = {}) {
   const files = new Map()
   const dirs = new Map()
 
-  async function inspect(value, directory, stat) {
-    const absolute = localPath(value)
+  async function inspect(value, directory, stat, { resolveCanonical = false, allowDriveRoot = false } = {}) {
+    const absolute = localPath(value, { allowDriveRoot })
     stat ??= await io.lstat(absolute)
     if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())) {
       throw new Error('禁止访问符号链接或无效的文件类型')
     }
-    const real = localPath(await io.realpath(absolute))
-    if (key(real) !== key(absolute)) throw new Error('路径包含链接或已被重定向，禁止访问')
+    const real = localPath(await io.realpath(absolute), { allowDriveRoot })
+    if (!resolveCanonical && key(real) !== key(absolute)) throw new Error('路径包含链接或已被重定向，禁止访问')
     return { absolute: real, stat }
   }
 
@@ -130,22 +132,32 @@ function createFileBridge({ trashItem, io = fs } = {}) {
     const filter = new Set(extensions.map(ext => key(ext).replace(/^\./, '')))
     const selected = new Map()
     const result = []
-    async function visit(value, prefix, dropIndex, isDirectory) {
+    async function visit(value, prefix, dropIndex, isDirectory, nested = false) {
       const absolute = localPath(value)
       const stat = isDirectory === undefined ? await io.lstat(absolute) : undefined
       if (isDirectory ?? stat.isDirectory()) {
-        const dir = await inspect(absolute, true, stat)
+        const dir = await inspect(absolute, true, stat, { resolveCanonical: !nested })
         const subpath = prefix + path.basename(dir.absolute) + '/'
-        const entries = await io.readdir(dir.absolute, { withFileTypes: true })
+        let entries
+        try {
+          entries = await io.readdir(dir.absolute, { withFileTypes: true })
+        } catch (err) {
+          if (nested) return
+          throw err
+        }
         for (const entry of entries) {
           if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory()) || !validName(entry.name)) continue
           if (entry.isFile() && !accept(entry.name)) continue
-          await visit(path.join(dir.absolute, entry.name), subpath, undefined, entry.isDirectory())
+          try {
+            await visit(path.join(dir.absolute, entry.name), subpath, undefined, entry.isDirectory(), true)
+          } catch {
+            // Skip unreadable descendants or transiently removed files instead of aborting the whole folder.
+          }
         }
         return
       }
       if (!accept(absolute) || selected.has(key(absolute))) return
-      const entry = await inspect(absolute, false, stat)
+      const entry = await inspect(absolute, false, stat, { resolveCanonical: !nested })
       selected.set(key(entry.absolute), entry)
       const name = path.basename(entry.absolute)
       result.push({
@@ -159,18 +171,18 @@ function createFileBridge({ trashItem, io = fs } = {}) {
       const ext = extension(name)
       return media.has(ext) && (!filter.size || filter.has(ext))
     }
-    for (const [i, value] of paths.entries()) await visit(value, '', i)
+    for (const [i, value] of paths.entries()) await visit(value, '', i, undefined, false)
     for (const entry of selected.values()) remember(entry)
     return result
   }
 
   async function registerDirectory(value, options) {
-    const { absolute: rootPath } = await inspect(value, true)
+    const { absolute: rootPath } = await inspect(value, true, undefined, { resolveCanonical: true })
     return { rootPath, rootName: path.basename(rootPath), files: await registerFiles([rootPath], options) }
   }
 
   async function registerExportDirectory(value) {
-    const { absolute: dirPath } = await inspect(value, true)
+    const { absolute: dirPath } = await inspect(value, true, undefined, { resolveCanonical: true })
     dirs.set(key(dirPath), { absolute: dirPath, canOverwrite: true })
     return { dirPath, dirName: path.basename(dirPath) }
   }
@@ -229,7 +241,7 @@ function createFileBridge({ trashItem, io = fs } = {}) {
   }
 
   async function outputTarget({ dirPath, relativePath, conflictPolicy = 'error' }) {
-    const dir = dirs.get(key(localPath(dirPath)))
+    const dir = dirs.get(key(localPath(dirPath, { allowDriveRoot: true })))
     if (!dir) throw new Error('目录未授权，请先选择导出目录')
     const parts = typeof relativePath === 'string' ? relativePath.split(/[\\/]/) : []
     if (!parts.length || !parts.every(validName)) throw new Error('相对路径无效，禁止越界访问')
@@ -239,7 +251,7 @@ function createFileBridge({ trashItem, io = fs } = {}) {
     if (parts.length && !dir.canOverwrite) throw new Error('子目录未授权，请先选择导出目录')
     checkTarget(name, dir.canOverwrite ? exportsAllowed : media)
     if (!['error', 'rename', 'overwrite'].includes(conflictPolicy)) throw new Error('无效的重名处理方式')
-    let parent = (await inspect(dir.absolute, true)).absolute
+    let parent = (await inspect(dir.absolute, true, undefined, { allowDriveRoot: !dir.canOverwrite })).absolute
     for (const part of parts) {
       const child = path.join(parent, part)
       try { await io.mkdir(child) } catch (error) { if (error.code !== 'EEXIST') throw error }
@@ -256,7 +268,9 @@ function createFileBridge({ trashItem, io = fs } = {}) {
     const { name: stem, ext } = path.parse(name)
     const taken = new Set((await io.readdir(parent)).map(key))
     for (let n = 1; ; n++) {
-      const next = stem + ' (' + n + ')' + ext
+      const suffix = ' (' + n + ')' + ext
+      const trimmed = stem.slice(0, Math.max(1, 255 - suffix.length)).replace(/[ .]+$/, '') || 'file'
+      const next = trimmed + suffix
       checkTarget(next, exportsAllowed)
       if (!taken.has(key(next))) return { target: path.join(parent, next) }
     }
@@ -281,7 +295,17 @@ function createFileBridge({ trashItem, io = fs } = {}) {
       // Never remove a file another program has placed at the reserved path.
       const current = await io.lstat(target).catch(() => undefined)
       if (current && current.dev === marker.dev && current.ino === marker.ino &&
-          current.size === 0 && current.mtimeMs === marker.mtimeMs) await io.unlink(target)
+          current.size === 0 && current.mtimeMs === marker.mtimeMs) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            await io.unlink(target)
+            break
+          } catch (cleanupErr) {
+            if (cleanupErr.code === 'ENOENT' || attempt === 2) break
+            await new Promise(resolve => setTimeout(resolve, 40))
+          }
+        }
+      }
       throw error
     }
   }
@@ -317,7 +341,9 @@ function createFileBridge({ trashItem, io = fs } = {}) {
       await moveToVacant(absolute, targetPath)
     }
     files.delete(key(absolute))
-    remember({ absolute: targetPath, stat })
+    const updated = await inspect(targetPath, false)
+    if (updated.stat.size !== stat.size) throw new Error(modified)
+    remember(updated)
     return { targetPath }
   }
 
@@ -402,9 +428,12 @@ function createFileBridge({ trashItem, io = fs } = {}) {
     const original = await source(req)
     const { target } = await outputTarget({ ...req, conflictPolicy: 'error' })
     const tmp = tempPath(target, 'tmp')
-    await io.copyFile(original.absolute, tmp, fs.constants.COPYFILE_EXCL)
     let committed = false
+    let createdTmp = false
     try {
+      await io.copyFile(original.absolute, tmp, fs.constants.COPYFILE_EXCL)
+      createdTmp = true
+      await io.chmod(tmp, 0o666).catch(() => {})
       const staged = await inspect(tmp, false)
       if (staged.stat.size !== original.stat.size) throw new Error('导出文件大小不一致')
       if (req.verify) {
@@ -417,8 +446,14 @@ function createFileBridge({ trashItem, io = fs } = {}) {
       committed = true
       remember({ absolute: target, stat: staged.stat })
       return { targetPath: target }
+    } catch (error) {
+      if (error.code !== 'EEXIST') createdTmp = true
+      throw error
     } finally {
-      if (!committed) await io.unlink(tmp).catch(error => { if (error.code !== 'ENOENT') throw error })
+      if (!committed && createdTmp) {
+        await io.chmod(tmp, 0o666).catch(() => {})
+        await io.unlink(tmp).catch(error => { if (error.code !== 'ENOENT') throw error })
+      }
     }
   }
 
@@ -449,6 +484,7 @@ function createFileBridge({ trashItem, io = fs } = {}) {
     writeFileToDirectory: serialize(writeFileToDirectory),
     copyFileToDirectory: serialize(copyFileToDirectory),
     authorizeReveal: serialize(authorizeReveal),
+    clearGrants: serialize(() => { files.clear(); dirs.clear() }),
   }
 }
 

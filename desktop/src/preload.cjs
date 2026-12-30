@@ -14,7 +14,13 @@ if (process.isMainFrame && location.origin === argument('--framefood-origin')) {
   let dropped = new Set()
   window.addEventListener('drop', event => {
     if (!event.isTrusted) return
-    const paths = new Set(Array.from(event.dataTransfer.files, file => webUtils.getPathForFile(file)).filter(Boolean))
+    const rawFiles = event.dataTransfer?.files?.length
+      ? Array.from(event.dataTransfer.files)
+      : Array.from(event.dataTransfer?.items ?? [])
+        .filter(item => item.kind === 'file')
+        .map(item => item.getAsFile())
+        .filter(Boolean)
+    const paths = new Set(rawFiles.map(file => webUtils.getPathForFile(file)).filter(Boolean))
     dropped = paths
     setTimeout(() => paths.clear(), 0)
   }, true)
@@ -41,5 +47,6 @@ if (process.isMainFrame && location.origin === argument('--framefood-origin')) {
     writeFileToDirectory: request => invoke('writeFileToDirectory', request),
     copyFileToDirectory: request => invoke('copyFileToDirectory', request),
     showItemInFolder: path => invoke('showItemInFolder', path),
+    clearGrants: () => invoke('clearGrants'),
   })
 }
