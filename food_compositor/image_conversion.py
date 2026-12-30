@@ -141,15 +141,21 @@ def convert_image(source, destination, output_format, *, frame=None, quality=95,
             check_cancelled()
             # Pillow applies and removes the current TIFF page's orientation
             # during load. Save its EXIF first and reverse the pixel transform.
-            reverse = UNDO_TIFF_ORIENTATION.get(original.tag_v2.get(ORIENTATION)) if input_format == 'TIFF' else None
-            exif = original.getexif().tobytes() if reverse is not None else None
+            tiff_orientation = original.tag_v2.get(ORIENTATION) if input_format == 'TIFF' else None
+            reverse = UNDO_TIFF_ORIENTATION.get(tiff_orientation) if tiff_orientation is not None else None
+            exif_obj = original.getexif()
+            exif_orientation = tiff_orientation if tiff_orientation is not None else exif_obj.get(ORIENTATION)
+            exif = exif_obj.tobytes() if reverse is not None else None
             original.load()
             if reverse is not None and ORIENTATION not in original.tag_v2:
                 image = original.transpose(reverse)
             else:
                 image = original.copy()
             if exif is None and original.getexif():
-                exif = original.getexif().tobytes()
+                loaded_exif = original.getexif()
+                exif = loaded_exif.tobytes()
+                if exif_orientation is None:
+                    exif_orientation = loaded_exif.get(ORIENTATION)
             icc = image.info.get('icc_profile')
             alpha = image.convert('RGBA').getchannel('A') if ('A' in image.getbands() or 'transparency' in image.info) else None
             if image.mode in {'F'}:
@@ -205,8 +211,11 @@ def convert_image(source, destination, output_format, *, frame=None, quality=95,
             else:
                 image.save(destination, format=output_format.upper(), **options)
             check_cancelled()
+            swapped = exif_orientation in {5, 6, 7, 8}
+            display_width, display_height = (image.height, image.width) if swapped else (image.width, image.height)
             return {'input_format': input_format, 'format': output_format, 'width': image.width,
-                    'height': image.height, 'bytes': destination.stat().st_size, 'frame': frame, 'warnings': notes}
+                    'height': image.height, 'display_width': display_width, 'display_height': display_height,
+                    'bytes': destination.stat().st_size, 'frame': frame, 'warnings': notes}
     except BaseException:
         destination.unlink(missing_ok=True)
         raise

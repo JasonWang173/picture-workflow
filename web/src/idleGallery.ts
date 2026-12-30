@@ -36,6 +36,10 @@ export function galleryLayout(width: number, height: number, orientation: Galler
 }
 const CACHE_KEY = 'frame-food:idle-gallery:v1'
 
+export function clearCachedGallery(): void {
+  try { localStorage.removeItem(CACHE_KEY) } catch { /* Storage may be disabled. */ }
+}
+
 export function validGalleryPage(value: GalleryPage, now = Date.now()): GalleryPage {
   if (!value || !Array.isArray(value.items) || !Number.isFinite(value.total) || typeof value.version !== 'string') throw new Error('Invalid gallery')
   return { ...value, items: value.items.filter(item => /^[a-f0-9]{32}$/.test(item.id) && item.expires_at > now

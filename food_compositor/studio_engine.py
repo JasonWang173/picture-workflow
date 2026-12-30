@@ -361,6 +361,7 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
         "offset_x_pct": offset_x_pct,
         "offset_y_pct": offset_y_pct,
         "background_color": background_color,
+        "composite_background": _as_bool(rc_raw.get("composite_background"), False),
         "rotate": rotate,
         "flip_horizontal": flip_h,
         "flip_vertical": flip_v,
@@ -754,6 +755,10 @@ def _apply_geometry(image: Image.Image, rc: dict[str, Any]) -> Image.Image:
         if scale < 0.98 and not has_alpha:
             rgb_sharp = resized.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.45, percent=105, threshold=3))
             resized = rgb_sharp.convert("RGBA")
+        if rc.get("composite_background") and rc["background_color"] != "transparent":
+            bg_canvas = Image.new("RGBA", (target_w, target_h), (*_hex_to_rgb(rc["background_color"]), 255))
+            bg_canvas.alpha_composite(resized)
+            return bg_canvas
         return resized
 
     # fit == "contain"

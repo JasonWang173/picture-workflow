@@ -265,10 +265,11 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
     if (next.error) setError(next.error)
   }
   const convert = async (id: string, selection: Record<string, number>) => {
-    setPhase('queued'); setBusy(true); setError(''); setNotice('')
-    setState((previous) => ({ status: 'queued', done: 0, total: previous?.total || files.length }))
+    setBusy(true); setError(''); setNotice('')
     await conversionResponse(await apiFetch('/api/converter/start', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id, frames: selection }), signal: AbortSignal.timeout(15_000) }))
+    setPhase('queued')
+    setState((previous) => ({ status: 'queued', done: 0, total: previous?.total || files.length }))
     const next = await poll(id)
     finished(id, next)
   }
@@ -314,11 +315,11 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
     try { await follow(saved.id, saved.frames) }
     catch (cause) {
       if (!alive.current) return
+      taskRef.current = null
+      setPhase('idle')
       if (cause instanceof ConversionRequestError && cause.status === 404) {
         forgetRecentConversion(saved.id, account.username)
         setRecent(null)
-        taskRef.current = null
-        setPhase('idle')
         setError('最近一次转换已过期或已无法访问。')
       } else setError(cause instanceof Error ? cause.message : '恢复转换任务失败，请重试')
     } finally { if (alive.current) { setBusy(false); setCancelling(false) } }
@@ -332,6 +333,7 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
     setReport(null); setReplaced([])
     const task = new ConversionTask()
     taskRef.current = task
+    let uploadedToServer = false
     try {
       const id = await task.upload(files, {
         format, quality: format === 'png' ? undefined : quality,
@@ -342,10 +344,17 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
         if (isDesktopApp()) uploaded.current = { id, files }
         if (alive.current) remember({ id, frames: {} })
       }, isDesktopApp() ? loadPhoto : undefined)
+      uploadedToServer = true
       await follow(id)
     } catch (cause) {
       if (alive.current) setError(cause instanceof Error ? cause.message : '转换失败，请重试')
-      if (!task.id) taskRef.current = null
+      if (!uploadedToServer) {
+        if (task.id) void task.cancel().catch(() => {})
+        taskRef.current = null
+        if (alive.current) setPhase('idle')
+      } else if (!task.id) {
+        taskRef.current = null
+      }
     } finally { if (alive.current) { setBusy(false); setUpload(null); setCancelling(false) } }
   }
   const resume = async () => {

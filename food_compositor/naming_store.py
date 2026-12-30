@@ -109,9 +109,16 @@ def _validate_blocks(blocks: list) -> list[dict]:
         result.append(item)
     if all(b["kind"] == "fixed" for b in result):
         stem = "".join(b["joiner"] + b["text"] for b in result)
-        if stem in (".", "..") or re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", stem, re.I):
+        if _is_reserved_win_name(stem):
             raise ValueError("不能使用保留文件名")
     return result
+
+
+_RESERVED_WIN_NAME = re.compile(r"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)", re.I)
+
+
+def _is_reserved_win_name(value: str) -> bool:
+    return value in (".", "..") or bool(_RESERVED_WIN_NAME.match(value)) or value.lower().endswith(".asar")
 
 
 def _summary(blocks: list[dict]) -> dict:
@@ -130,7 +137,7 @@ def _rule_fields(data: dict) -> dict:
     if data.get("id") == BUILTIN_RULE["id"] or data.get("builtin"):
         raise ValueError("内置规则受保护")
     name = _block_text(data.get("name"), "规则名称", 40)
-    if name == BUILTIN_RULE["name"] or name in (".", ".."):
+    if name == BUILTIN_RULE["name"] or _is_reserved_win_name(name):
         raise ValueError("规则名称保留或与内置规则重名")
     if "blocks" in data:
         blocks = _validate_blocks(data["blocks"])

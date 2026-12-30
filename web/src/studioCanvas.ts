@@ -903,7 +903,7 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
     const bg = rc.background_color
     const format = recipe.compression.output_format
     const transparentPadding = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' && bg === 'transparent'
-    const supportsAlpha = format === 'png' || format === 'webp' || (format === 'original' && (transparentPadding || options.sourceType !== 'image/jpeg'))
+    const supportsAlpha = format === 'png' || format === 'webp' || (format === 'original' && (options.sourceType !== 'image/jpeg' || (transparentPadding && !recipe.compression.preserve_format)))
     if (!supportsAlpha || (placement.mode === 'contain' && bg !== 'transparent')) {
       ctx.fillStyle = bg === 'transparent' ? '#FFFFFF' : bg
       ctx.fillRect(0, 0, canvasW, canvasH)

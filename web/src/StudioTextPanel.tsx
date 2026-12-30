@@ -7,17 +7,17 @@ import { STROKE_STEPS_PER_EM, textStrokeRadius, type StudioFontInfo } from './st
 import { FontStatus, StudioFontLibrary } from './StudioFontLibrary'
 import { fontName, type FontState } from './studioFonts'
 
-import { getStyles, readStyle, stylesKey, type SavedStyle } from './studioStyles'
+import { currentStylesKey, getStyles, readStyle, type SavedStyle } from './studioStyles'
 
 function StyleShelf({ layer, fonts, update }: {
   layer: TextLayer; fonts: StudioFontInfo[]; update: (patch: TextOverride) => void
 }) {
-  const [saved, setSaved] = useState(getStyles)
+  const [saved, setSaved] = useState(() => getStyles())
   const [name, setName] = useState('')
   const [error, setError] = useState('')
   const store = (next: SavedStyle[]) => {
     try {
-      localStorage.setItem(stylesKey, JSON.stringify(next))
+      localStorage.setItem(currentStylesKey(), JSON.stringify(next))
       setSaved(next)
       setName('')
       setError('')

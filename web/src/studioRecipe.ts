@@ -85,6 +85,7 @@ export interface ResizeCropConfig {
   offset_x_pct: number
   offset_y_pct: number
   background_color: string
+  composite_background?: boolean
   rotate: RotateAngle
   flip_horizontal: boolean
   flip_vertical: boolean

@@ -202,23 +202,28 @@ export function syncBatchPlacementToGroup(pages: PosterPage[], source: PosterPag
   if (box.id !== source.batchTargetLayerId || box.locked) return pages
   const peers = new Set(batchPeers(pages, source))
   if (!peers.size) return pages
-  const slot = slotFromHitBox(source.width, source.height, box, source.batchSlot?.fit_mode)
+  const sourceWatermark = source.watermarks.find(w => w.id === box.id)
+  const slotBox = sourceWatermark && box.rotation
+    ? { ...box, x: box.x, y: box.y, w: box.w, h: box.h, rotation: 0 }
+    : box
+  const slot = slotFromHitBox(source.width, source.height, slotBox, source.batchSlot?.fit_mode)
   const text = source.texts.find(t => t.id === box.id)
   return pages.map(page => {
     if (page.id === source.id) return { ...page, batchSlot: slot }
     if (!peers.has(page)) return page
     if (text) {
-      const { anchor, offset_x_pct, offset_y_pct, font_size_pct, font_size_base, stretch_x, stretch_y } = text
+      const { anchor, offset_x_pct, offset_y_pct, font_size_pct, font_size_base, stretch_x, stretch_y, max_width_pct, rotation } = text
       const texts = page.texts.map(t => t.id !== page.batchTargetLayerId ? t : { ...t,
-        anchor, offset_x_pct, offset_y_pct, font_size_pct, font_size_base, stretch_x, stretch_y })
+        anchor, offset_x_pct, offset_y_pct, font_size_pct, font_size_base, stretch_x, stretch_y, max_width_pct, rotation })
       return { ...page, batchSlot: { ...slot }, texts }
     }
+    const targetRotation = sourceWatermark?.rotation
     const watermarks = page.watermarks.map(w => {
       if (w.id !== page.batchTargetLayerId) return w
       const img = dimensions(w)
       if (!img) throw new Error('同批贴纸尚未加载或已失效，请检查图片后重试')
       const fit = fitStickerToSlot(page.width, page.height, slot, img.naturalWidth, img.naturalHeight)
-      return { ...w, ...fit, opacity: w.opacity, rotation: w.rotation, enabled: w.enabled, locked: w.locked }
+      return { ...w, ...fit, opacity: w.opacity, rotation: targetRotation ?? w.rotation, enabled: w.enabled, locked: w.locked }
     })
     return { ...page, batchSlot: { ...slot }, watermarks }
   })

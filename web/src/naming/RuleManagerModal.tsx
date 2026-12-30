@@ -21,7 +21,13 @@ export default function RuleManagerModal({ username, rules, activeId, inUse, onC
   }, [])
   function edit(rule?: NamingRule, copy = false) {
     setEditing(copy ? '' : rule?.id ?? '')
-    setInitial({ name: copy ? '' : rule?.name ?? '', blocks: rule ? ruleBlocks(rule) : [] })
+    const rawBlocks = rule ? ruleBlocks(rule) : []
+    const cloned = copy
+      ? rawBlocks.map((b, idx) => (b.id === 'product' || b.id === 'id')
+        ? { ...b, id: 'b' + Date.now().toString(36) + idx.toString(36) + Math.random().toString(36).slice(2, 6) }
+        : { ...b })
+      : rawBlocks
+    setInitial({ name: copy ? '' : rule?.name ?? '', blocks: cloned })
     setVersion(n => n + 1)
     setError('')
     requestAnimationFrame(() => modal.current?.querySelector<HTMLInputElement>('.nm-builder input')?.focus())

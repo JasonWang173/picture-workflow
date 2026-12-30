@@ -43,15 +43,21 @@ test('explicit library backgrounds use original bytes once per source, cover eac
     return new Response('unaltered', { headers: { 'Content-Type': 'image/jpeg' } })
   }
   const backgroundImage = { sourceType: 'logo', logoId: 'brand' }
-  const pages = [createPosterPage({ backgroundImage }), createPosterPage({ backgroundImage, width: 750, height: 1000 })]
+  const pages = [
+    createPosterPage({ backgroundImage }),
+    createPosterPage({ backgroundImage, width: 750, height: 1000, background: 'transparent' }),
+  ]
   const { items, tempWatermarks } = await buildPosterBatchSubmission(pages, new Map())
   assert.equal(reads, 1)
   assert.equal(tempWatermarks.size, 0)
   for (const [i, { file, override }] of items.entries()) {
     assert.equal(file.type, 'image/jpeg')
     assert.equal(await file.text(), 'unaltered')
-    assert.deepEqual(override.resize_crop, { enabled: true, mode: 'custom', fit: 'cover', width: pages[i].width,
-      height: pages[i].height, offset_x_pct: 0, offset_y_pct: 0 })
+    assert.deepEqual(override.resize_crop, {
+      enabled: true, mode: 'custom', fit: 'cover', width: pages[i].width,
+      height: pages[i].height, offset_x_pct: 0, offset_y_pct: 0,
+      ...(pages[i].background !== 'transparent' ? { background_color: pages[i].background, composite_background: true } : {}),
+    })
   }
   globalThis.fetch = async () => new Response(null, { status: 404 })
   await assert.rejects(buildPosterBatchSubmission(pages, new Map()), /读取图片库背景失败/)

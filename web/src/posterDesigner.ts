@@ -209,7 +209,10 @@ export async function buildPosterBatchSubmission(pages: PosterPage[], tempFiles:
         : original.type === 'image/png' ? 'png' : original instanceof File && original.name.split('.').pop()
       if (!ext || !/^(png|jpe?g|webp)$/i.test(ext)) throw new Error('背景图格式无效，请重新选择图片')
       const file = new File([original], basename + '.' + ext, { type: original.type })
-      overrides[i].resize_crop = { enabled: true, mode: 'custom', width, height, fit: 'cover', offset_x_pct: 0, offset_y_pct: 0 }
+      overrides[i].resize_crop = {
+        enabled: true, mode: 'custom', width, height, fit: 'cover', offset_x_pct: 0, offset_y_pct: 0,
+        ...(background !== 'transparent' ? { background_color: background, composite_background: true } : {}),
+      }
       items.push({ file, override: overrides[i] })
       continue
     }

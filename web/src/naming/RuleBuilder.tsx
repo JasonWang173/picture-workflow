@@ -30,7 +30,8 @@ function newId() {
 }
 
 function changeKind(block: NamingBlock, kind: Kind): NamingBlock {
-  const { id, joiner } = block
+  const { joiner } = block
+  const id = (block.id === 'product' || block.id === 'id') ? newId() : block.id
   const base = { id, joiner }
   switch (kind) {
     case 'fixed': return { ...base, kind, text: block.kind === 'field' ? block.label : '' }

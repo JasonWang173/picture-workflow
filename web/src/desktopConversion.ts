@@ -25,7 +25,7 @@ export async function loadPhoto(file: File) {
 
 type Output = {
   id: string; name: string; input_name: string; input_bytes?: number
-  width: number; height: number; bytes: number; url: string
+  width: number; height: number; display_width?: number; display_height?: number; bytes: number; url: string
 }
 export type PhotoTarget = { image: Output; original: File; sourcePath: string; targetName: string }
 export type PhotoMode = 'replace' | 'save'
@@ -58,12 +58,20 @@ export async function writePhoto(target: PhotoTarget, mode: PhotoMode) {
   if (!response.ok) throw new Error('无法下载转换结果，请稍后重试')
   const blob = await response.blob()
   if (!blob.size || blob.size !== image.bytes) throw new Error('成品大小不符，未写入')
-  const bitmap = await createImageBitmap(blob, { imageOrientation: 'none' })
+  const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' })
   try {
-    if (bitmap.width !== image.width || bitmap.height !== image.height) throw new Error('成品尺寸不符，未写入')
+    const expectedWidth = image.display_width ?? image.width
+    const expectedHeight = image.display_height ?? image.height
+    const matchesDisplay = bitmap.width === expectedWidth && bitmap.height === expectedHeight
+    const matchesRaw = bitmap.width === image.width && bitmap.height === image.height
+    if (!matchesDisplay && !(image.display_width === undefined && matchesRaw)) {
+      throw new Error('成品尺寸不符，未写入')
+    }
   } finally { bitmap.close() }
 
   if (mode === 'replace') return desktopOverwrite(sourcePath, original, targetName, blob)
-  const dirPath = sourcePath.slice(0, Math.max(sourcePath.lastIndexOf('\\'), sourcePath.lastIndexOf('/')))
+  const sep = Math.max(sourcePath.lastIndexOf('\\'), sourcePath.lastIndexOf('/'))
+  const rawDir = sourcePath.slice(0, sep)
+  const dirPath = /^[a-z]:$/i.test(rawDir) ? rawDir + '\\' : rawDir
   return { ...await desktopWrite(dirPath, targetName, blob, 'rename'), warning: undefined }
 }

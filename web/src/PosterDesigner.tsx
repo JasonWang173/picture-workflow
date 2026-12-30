@@ -210,7 +210,11 @@ export default function PosterDesigner(props: Props) {
     const ids = new Set(logos.map(l => 'logo:' + l.id))
     setReference(prev => prev?.image.logoId && !ids.has('logo:' + prev.image.logoId) ? undefined : prev)
     setImages(old => {
-      const next = new Map([...old].filter(([key]) => key.startsWith('temp:') || ids.has(key)))
+      const next = new Map<string, HTMLImageElement>()
+      for (const [key, img] of old) {
+        if (key.startsWith('temp:') || ids.has(key)) next.set(key, img)
+        else if (urls.current.delete(img.src)) URL.revokeObjectURL(img.src)
+      }
       return next.size === old.size ? old : next
     })
   }, [logos])
@@ -424,6 +428,8 @@ export default function PosterDesigner(props: Props) {
             const logo = await props.saveLogo(file)
             loaded.set('logo:' + logo.id, img)
             addImages([{ source_type: 'logo', logo_id: logo.id }])
+            const tempUrl = pending.pop()!
+            urls.current.add(tempUrl)
           } else {
             const key = crypto.randomUUID()
             additions.push({ key, url, name: file.name })

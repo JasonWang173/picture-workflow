@@ -31,20 +31,25 @@ export function filterFonts(fonts: StudioFontInfo[], filter: FontFilter, query: 
   }).sort((a, b) => priority(a) - priority(b))
 }
 
-const favoritesKey = 'studio.favoriteFonts.v1'
+import { getConfirmedTabUser } from './authEvents'
 
-export function readFavoriteFonts(): string[] {
+const favoritesKey = 'studio.favoriteFonts.v1'
+function currentFavoritesKey(username = getConfirmedTabUser()): string {
+  return username ? `${favoritesKey}:${username}` : favoritesKey
+}
+
+export function readFavoriteFonts(username = getConfirmedTabUser()): string[] {
   try {
-    const ids = JSON.parse(localStorage.getItem(favoritesKey) || '[]')
+    const ids = JSON.parse(localStorage.getItem(currentFavoritesKey(username)) || '[]')
     return Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : []
   } catch {
     return []
   }
 }
 
-export function saveFavoriteFonts(ids: string[]) {
+export function saveFavoriteFonts(ids: string[], username = getConfirmedTabUser()) {
   try {
-    localStorage.setItem(favoritesKey, JSON.stringify(ids))
+    localStorage.setItem(currentFavoritesKey(username), JSON.stringify(ids))
   } catch {
     // Storage may be blocked in private browsing. In-memory selection still works.
   }

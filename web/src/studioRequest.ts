@@ -508,8 +508,9 @@ export async function requestStudioPreview(params: {
   }
   const originalBytes = Number(meta.original_bytes ?? response.headers.get('X-Studio-Original-Bytes') ?? params.file.size)
   const format = String(meta.format ?? response.headers.get('X-Studio-Format') ?? '')
-  const expectedFormat = config.output_format === 'original'
-    ? config.preserve_format && outputFileFormat(params.file.name) : config.output_format
+  const sourceFormat = config.output_format === 'original' && config.preserve_format
+    ? (await detectedImageFormat(params.file)) || outputFileFormat(params.file.name) : null
+  const expectedFormat = config.output_format === 'original' ? sourceFormat : config.output_format
   if (originalBytes !== params.file.size || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
     || !['jpeg', 'png', 'webp'].includes(format) || (expectedFormat && format !== expectedFormat)
     || (meta.target_kb !== undefined && meta.target_kb !== (config.enabled ? config.target_kb : null))) {
@@ -535,6 +536,17 @@ export async function requestStudioPreview(params: {
 // ---------------------------------------------------------------------------
 // Streaming Batch Upload, Polling, Retry & Cancel
 // ---------------------------------------------------------------------------
+
+async function detectedImageFormat(file: Blob): Promise<'jpeg' | 'png' | 'webp' | null> {
+  try {
+    const head = new Uint8Array(await file.slice(0, 12).arrayBuffer())
+    if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'jpeg'
+    if (head.length >= 8 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) return 'png'
+    if (head.length >= 12 && head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46
+      && head[8] === 0x57 && head[9] === 0x45 && head[10] === 0x42 && head[11] === 0x50) return 'webp'
+  } catch { /* fall back to filename */ }
+  return null
+}
 
 export async function createStudioBatch(params: {
   recipe: StudioRecipe
@@ -861,9 +873,13 @@ export async function runStreamingStudioBatch(params: {
     await uploadAssets()
     await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
   } catch (err) {
-    uploadAbort.abort()
-    await stopIncompleteBatch()
-    throw err
+    const externalCancel = uploadAbort.signal.aborted && !signal?.aborted
+      && (err instanceof Error && err.name === 'AbortError')
+    if (!externalCancel) {
+      uploadAbort.abort()
+      await stopIncompleteBatch()
+      throw err
+    }
   } finally {
     signal?.removeEventListener('abort', onExternalAbort)
   }

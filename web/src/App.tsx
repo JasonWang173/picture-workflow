@@ -6,6 +6,7 @@ import { ProcessingProgress, type BatchProgress } from './ProcessingProgress'
 import { TemplatePreviewCarousel, type TemplatePreview } from './TemplatePreviewCarousel'
 import { TemplateStop } from './TemplateStop'
 import { IdleHistoryWall } from './IdleHistoryWall'
+import { clearCachedGallery } from './idleGallery'
 import { ProductSelection } from './productSelection'
 import { fingerprint } from './namingFiles'
 import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
@@ -583,6 +584,7 @@ function App() {
     if (username.current !== next.account?.username) {
       setWorkspaceActive(!!next.account)
       clearArchiveQueries(true)
+      clearCachedGallery()
     }
     username.current = next.account?.username
     setSession(next)
@@ -865,6 +867,10 @@ function WorkbenchApp({ account, session, onChange }: {
     setResultSavedName(null)
     setExportState(null)
     setExportConnection('')
+    if (!exportPollRef.current && exportRef.current) {
+      forgetRecentExport(exportRef.current.ticket, account.username)
+      exportRef.current = null
+    }
   }
   const appendProducts = async (files: File[], replace = false) => {
     if (loading || !files.length) return
@@ -1062,7 +1068,9 @@ function WorkbenchApp({ account, session, onChange }: {
     setError('')
     try {
       const blobResponse = await apiFetch(resultUrl)
+      if (!blobResponse.ok) throw new Error('结果图片已过期或无法读取，请重新生成')
       const blob = await blobResponse.blob()
+      if (!blob.size || (blob.type && !blob.type.startsWith('image/'))) throw new Error('结果图片格式无效，请重新生成')
       const body = new FormData()
       body.append('template', new File([blob], `${cleanName}.jpg`, { type: 'image/jpeg' }))
       body.append('name', cleanName)
@@ -1407,7 +1415,11 @@ function WorkbenchApp({ account, session, onChange }: {
     <>
     <main className="app-shell" inert={!!studioOpen || archiveOpen || !!namingOpen || converterOpen}>
       <header className="topbar">
-        <a className="brand" href="/" aria-label="Frame Food 首页">
+        <a className="brand" href="#workbench" aria-label="Frame Food 首页" onClick={(event) => {
+          event.preventDefault()
+          setStudioOpen(false); setArchiveOpen(false); setNamingOpen(false); setConverterOpen(false)
+          if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search)
+        }}>
           <span className="brand-mark"><Icon name="spark" size={16} /></span>
           <span>FRAME<span>/</span>FOOD</span>
         </a>

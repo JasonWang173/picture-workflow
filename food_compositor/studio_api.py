@@ -1523,7 +1523,19 @@ class StudioJobs:
                 try:
                     latest = self._read_state(batch_dir)
                     if retry_asset:
-                        if latest["status"] not in _FINISHED_STATUSES or key in latest.get("uploaded_assets", {}):
+                        if latest["status"] not in _FINISHED_STATUSES:
+                            raise HTTPException(status_code=409, detail="重试素材必须使用未占用的新标识")
+                        existing_name = latest.get("uploaded_assets", {}).get(key)
+                        if existing_name:
+                            existing_path = _safe_child_path(uploads_dir, existing_name)
+                            if (
+                                existing_path.is_file()
+                                and existing_path.stat().st_size == size_bytes
+                                and hashlib.sha256(existing_path.read_bytes()).digest()
+                                == hashlib.sha256(tmp_dest.read_bytes()).digest()
+                            ):
+                                tmp_dest.unlink(missing_ok=True)
+                                return {"asset_key": key, "width": width, "height": height, "size_bytes": size_bytes}
                             raise HTTPException(status_code=409, detail="重试素材必须使用未占用的新标识")
                     elif latest["status"] in _FINISHED_STATUSES or (batch_dir / "cancel.requested").exists():
                         raise HTTPException(status_code=409, detail="批次已结束或已取消")

@@ -387,10 +387,43 @@ def _local_batch_retention() -> timedelta:
         return timedelta(hours=48)
 
 
+_MANAGED_TEMP_PREFIXES = (
+    "template-upload-",
+    "template-thumb-",
+    "food-compositor-",
+    "food-composites-",
+    "archive-export-",
+    "archive-snap-",
+    "archive-trash-",
+)
+
+
+def _purge_upload_temp(max_age_seconds: float = 7200.0) -> None:
+    if not UPLOAD_TEMP_ROOT.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    root = UPLOAD_TEMP_ROOT.resolve()
+    for entry in list(UPLOAD_TEMP_ROOT.iterdir()):
+        try:
+            if not entry.name.startswith(_MANAGED_TEMP_PREFIXES):
+                continue
+            if entry.is_symlink() or entry.resolve().parent != root:
+                continue
+            if max_age_seconds > 0 and entry.stat().st_mtime > cutoff:
+                continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
 def _purge_composition_storage() -> None:
     now = datetime.now(timezone.utc)
     retention = _local_batch_retention()
     root = BATCH_ROOT.resolve()
+    _purge_upload_temp(7200.0)
     for directory in BATCH_ROOT.glob("*"):
         batch_id = directory.name
         if not re.fullmatch(r"[0-9a-f]{12}", batch_id):
@@ -399,7 +432,7 @@ def _purge_composition_storage() -> None:
             if not directory.is_dir() or directory.is_symlink() or directory.resolve() != root / batch_id:
                 continue
             with _batch_locks[hash(batch_id) % len(_batch_locks)]:
-                if any(directory.glob("export-*.lease")):
+                if any(directory.glob("export-*.lease")) or any(directory.glob("trash-*.lease")):
                     continue
                 if not _batch_status_path(directory).exists():
                     if now.timestamp() - directory.stat().st_mtime > retention.total_seconds():
@@ -418,7 +451,7 @@ def _purge_composition_storage() -> None:
                 if timestamp and now - datetime.fromisoformat(timestamp) >= retention:
                     shutil.rmtree(directory)
                     continue
-                for prepared in directory.glob("download-*.zip"):
+                for prepared in list(directory.glob("download-*.zip")) + list(directory.glob("download-*.zip.tmp")):
                     if now.timestamp() - prepared.stat().st_mtime > 3600:
                         prepared.unlink(missing_ok=True)
         except (OSError, ValueError, KeyError, TypeError):
@@ -685,11 +718,13 @@ def _write_batch_status(batch_dir: Path, status: dict[str, object]) -> None:
 
 def _fail_interrupted_batches() -> None:
     """Mark batches that were still running when the service last stopped."""
+    _purge_upload_temp(0.0)
     if not BATCH_ROOT.is_dir():
         return
-    for lease in BATCH_ROOT.glob("*/export-*.lease"):
-        if re.fullmatch(r"[0-9a-f]{12}", lease.parent.name) and not lease.parent.is_symlink():
-            lease.unlink(missing_ok=True)
+    for pattern in ("*/export-*.lease", "*/trash-*.lease"):
+        for lease in BATCH_ROOT.glob(pattern):
+            if re.fullmatch(r"[0-9a-f]{12}", lease.parent.name) and not lease.parent.is_symlink():
+                lease.unlink(missing_ok=True)
     for status_path in BATCH_ROOT.glob("*/status.json"):
         try:
             payload = json.loads(status_path.read_text(encoding="utf-8"))
@@ -795,6 +830,37 @@ def _persist_template_file(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _validate_template_image(path: Path) -> None:
+    from PIL import Image, UnidentifiedImageError
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            if width <= 0 or height <= 0 or width * height > 60_000_000:
+                raise HTTPException(status_code=400, detail="模板图片尺寸无效或超过 6000 万像素限制")
+            image.verify()
+    except HTTPException:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+        raise HTTPException(status_code=400, detail="请上传有效的图片文件（JPG、PNG 或 WebP）") from None
+
+
+class _CleanupFileResponse(FileResponse):
+    def __init__(self, *args, cleanup_path: Optional[Path] = None, cleanup_dir: Optional[Path] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cleanup_path = cleanup_path
+        self._cleanup_dir = cleanup_dir
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except BaseException:
+            if self._cleanup_path is not None:
+                self._cleanup_path.unlink(missing_ok=True)
+            if self._cleanup_dir is not None:
+                shutil.rmtree(self._cleanup_dir, ignore_errors=True)
+            raise
+
+
 @app.post("/api/templates")
 async def save_template(
     background_tasks: BackgroundTasks,
@@ -805,11 +871,11 @@ async def save_template(
     suffix = _safe_upload_suffix(template.filename, ".jpg")
     template_id = uuid.uuid4().hex[:16]
     temp_dir = Path(tempfile.mkdtemp(prefix="template-upload-"))
-    background_tasks.add_task(shutil.rmtree, temp_dir, ignore_errors=True)
     destination = temp_dir / f"{template_id}{suffix}"
     thumb_path = temp_dir / f"{template_id}_thumb.jpg"
     try:
         size = await _write_upload(template, destination)
+        await run_in_threadpool(_validate_template_image, destination)
         repaired_name = _repair_latin1_utf8(name)
         repaired_filename = _repair_latin1_utf8(template.filename)
         clean_name = (repaired_name or Path(repaired_filename or "未命名模板").stem).strip()[:80] or "未命名模板"
@@ -844,6 +910,8 @@ async def save_template(
     except Exception:
         LOGGER.exception("模板保存失败")
         raise HTTPException(status_code=500, detail="模板保存失败，请稍后重试") from None
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.get("/api/templates/{template_id}/file")
@@ -893,19 +961,27 @@ def _load_template_thumbnail(background_tasks, template_id, bucket, oss2, record
         raise HTTPException(status_code=503, detail="模板库暂时不可用，请稍后重试") from exc
     object_key = str(record.get("object_key") or f"{OSS_PREFIX}{template_id}.jpg")
     temp_dir = Path(tempfile.mkdtemp(prefix="template-thumb-"))
-    background_tasks.add_task(shutil.rmtree, temp_dir, ignore_errors=True)
     source_path = temp_dir / Path(object_key).name
     thumb_path = temp_dir / f"{template_id}_thumb.jpg"
+    handed_off = False
     try:
-        bucket.get_object_to_file(object_key, str(source_path))
-        if _bounded_thumbnail(source_path, thumb_path):
-            bucket.put_object_from_file(thumb_key, str(thumb_path))
-            return FileResponse(thumb_path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
-    except oss2.exceptions.OssError:
-        LOGGER.warning("模板缩略图回填失败：%s", template_id, exc_info=True)
-    except Exception:
-        LOGGER.warning("模板缩略图生成失败：%s", template_id, exc_info=True)
-    return StreamingResponse(bucket.get_object(object_key), media_type="image/jpeg")
+        try:
+            bucket.get_object_to_file(object_key, str(source_path))
+            if _bounded_thumbnail(source_path, thumb_path):
+                bucket.put_object_from_file(thumb_key, str(thumb_path))
+                background_tasks.add_task(shutil.rmtree, temp_dir, ignore_errors=True)
+                handed_off = True
+                return _CleanupFileResponse(thumb_path, media_type="image/jpeg",
+                                            headers={"Cache-Control": "private, max-age=86400"},
+                                            background=background_tasks, cleanup_dir=temp_dir)
+        except oss2.exceptions.OssError:
+            LOGGER.warning("模板缩略图回填失败：%s", template_id, exc_info=True)
+        except Exception:
+            LOGGER.warning("模板缩略图生成失败：%s", template_id, exc_info=True)
+        return StreamingResponse(bucket.get_object(object_key), media_type="image/jpeg")
+    finally:
+        if not handed_off:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.delete("/api/templates/{template_id}")
@@ -971,7 +1047,6 @@ async def create_composition(
     created_at = datetime.now(timezone.utc)
     username = await run_in_threadpool(_request_username, request)
     temp_dir = Path(tempfile.mkdtemp(prefix="food-compositor-"))
-    background_tasks.add_task(shutil.rmtree, temp_dir, ignore_errors=True)
     try:
         product_path = None
         if product is not None:
@@ -998,23 +1073,28 @@ async def create_composition(
             manual_slot=manual_slot,
         )
     except HTTPException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         raise
     except ValueError as exc:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ServiceShuttingDown:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise HTTPException(503, RESTART) from None
-    except Exception:
+    except BaseException:
+        shutil.rmtree(temp_dir, ignore_errors=True)
         LOGGER.exception("单张合成失败")
         raise HTTPException(status_code=500, detail="合成失败，请稍后重试") from None
     dish = "空白模板" if mode == "template_replace" else _uploaded_dish_name(product.filename if product else None)
-    return FileResponse(
+    background_tasks.add_task(shutil.rmtree, temp_dir, ignore_errors=True)
+    return _CleanupFileResponse(
         output_path,
         media_type="image/jpeg",
         filename=(_account_image_name(created_at, username, _output_orientation(output_path), 1)
                   if username else _composition_filename(created_at, 1, dish)),
         headers={"X-Composition-Mode": mode},
         background=background_tasks,
+        cleanup_dir=temp_dir,
     )
 
 
@@ -1234,42 +1314,54 @@ async def create_batch_composition(
             max(1, min(100, int(quality))),
         )
     except CompositionCancelled:
-        status = _read_batch_status(batch_dir) or {}
-        status.update(status="cancelled", error=None, finished_at=datetime.now(timezone.utc).isoformat())
-        _write_batch_status(batch_dir, status)
-        shutil.rmtree(work_dir, ignore_errors=True)
+        def mark_cancelled():
+            with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+                status = _read_batch_status(batch_dir) or {}
+                status.update(status="cancelled", error=None, finished_at=datetime.now(timezone.utc).isoformat())
+                _write_batch_status(batch_dir, status)
+                shutil.rmtree(work_dir, ignore_errors=True)
+        await run_in_threadpool(mark_cancelled)
         raise HTTPException(status_code=409, detail="任务已取消") from None
     except asyncio.CancelledError:
-        status = _read_batch_status(batch_dir) or {}
-        cancelled = (batch_dir / "cancel.requested").exists()
-        status.update(status="cancelled" if cancelled else "failed", error=None if cancelled else "上传连接已中断，请重新上传",
-                      finished_at=datetime.now(timezone.utc).isoformat())
-        _write_batch_status(batch_dir, status)
-        shutil.rmtree(work_dir, ignore_errors=True)
+        def mark_aborted():
+            with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+                status = _read_batch_status(batch_dir) or {}
+                cancelled = (batch_dir / "cancel.requested").exists()
+                status.update(status="cancelled" if cancelled else "failed", error=None if cancelled else "上传连接已中断，请重新上传",
+                              finished_at=datetime.now(timezone.utc).isoformat())
+                _write_batch_status(batch_dir, status)
+                shutil.rmtree(work_dir, ignore_errors=True)
+        await run_in_threadpool(mark_aborted)
         raise
     except HTTPException as exc:
-        if exc.status_code == 503 and lifecycle.is_shutting_down():
-            status = _read_batch_status(batch_dir) or {}
-            status.update(status="failed", error="服务重启导致该批次中断，请重新上传合成",
-                          finished_at=datetime.now(timezone.utc).isoformat())
-            _write_batch_status(batch_dir, status)
-            shutil.rmtree(work_dir, ignore_errors=True)
-        elif reserved:
-            status = _read_batch_status(batch_dir) or {}
-            status.update(status="failed", error="上传未完成，请重新选择图片", finished_at=datetime.now(timezone.utc).isoformat())
-            _write_batch_status(batch_dir, status)
-            shutil.rmtree(work_dir, ignore_errors=True)
-        else:
-            shutil.rmtree(batch_dir, ignore_errors=True)
+        def mark_http_error():
+            with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+                if exc.status_code == 503 and lifecycle.is_shutting_down():
+                    status = _read_batch_status(batch_dir) or {}
+                    status.update(status="failed", error="服务重启导致该批次中断，请重新上传合成",
+                                  finished_at=datetime.now(timezone.utc).isoformat())
+                    _write_batch_status(batch_dir, status)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                elif reserved:
+                    status = _read_batch_status(batch_dir) or {}
+                    status.update(status="failed", error="上传未完成，请重新选择图片", finished_at=datetime.now(timezone.utc).isoformat())
+                    _write_batch_status(batch_dir, status)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                else:
+                    shutil.rmtree(batch_dir, ignore_errors=True)
+        await run_in_threadpool(mark_http_error)
         raise
     except Exception:
-        if reserved:
-            status = _read_batch_status(batch_dir) or {}
-            status.update(status="failed", error="上传未完成，请重新选择图片", finished_at=datetime.now(timezone.utc).isoformat())
-            _write_batch_status(batch_dir, status)
-            shutil.rmtree(work_dir, ignore_errors=True)
-        else:
-            shutil.rmtree(batch_dir, ignore_errors=True)
+        def mark_unexpected_error():
+            with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+                if reserved:
+                    status = _read_batch_status(batch_dir) or {}
+                    status.update(status="failed", error="上传未完成，请重新选择图片", finished_at=datetime.now(timezone.utc).isoformat())
+                    _write_batch_status(batch_dir, status)
+                    shutil.rmtree(work_dir, ignore_errors=True)
+                else:
+                    shutil.rmtree(batch_dir, ignore_errors=True)
+        await run_in_threadpool(mark_unexpected_error)
         LOGGER.exception("批量上传失败")
         raise HTTPException(status_code=500, detail="批量上传失败，请稍后重试") from None
     return response
@@ -1313,27 +1405,29 @@ async def create_upload_plan(batch_id: str, request: Request) -> dict:
                                  max_outputs=MAX_BATCH_OUTPUTS, max_file_bytes=MAX_UPLOAD_BYTES,
                                  max_batch_bytes=MAX_BATCH_UPLOAD_BYTES, validate_size=_validate_output_size,
                                  parse_slot=_parse_manual_slot, product_name=_uploaded_dish_name)
-    with _batch_locks[hash(batch_id) % len(_batch_locks)]:
-        status = _check_upload_open(batch_dir, request)
-        work = batch_dir / 'work'
-        if work.exists() or (batch_dir / 'upload.claimed').exists():
-            if _progressive_manifest(batch_dir) == manifest:
-                return {'batch_id': batch_id, 'total': status['total'], 'status_url': f'/api/batches/{batch_id}/status'}
-            raise HTTPException(409, '任务已有上传计划，请勿重复提交')
-        try:
-            ensure_space(batch_dir, manifest['upload_bytes'])
-        except StorageFull as exc:
-            raise HTTPException(507, str(exc)) from None
-        work.mkdir()
-        (batch_dir / 'outputs').mkdir()
-        (batch_dir / 'incoming').mkdir()
-        (work / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
-        (batch_dir / 'upload.activity').touch()
-        total = len(manifest['items']) * len(manifest['templates'])
-        status.update(total=total, template_count=len(manifest['templates']), phase='previews', progressive=True,
-                      mode=manifest['settings']['mode'], size=manifest['settings']['size'])
-        _write_batch_status(batch_dir, status)
-    return {'batch_id': batch_id, 'total': total, 'status_url': f'/api/batches/{batch_id}/status'}
+    def commit_plan() -> dict:
+        with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+            status = _check_upload_open(batch_dir, request)
+            work = batch_dir / 'work'
+            if work.exists() or (batch_dir / 'upload.claimed').exists():
+                if _progressive_manifest(batch_dir) == manifest:
+                    return {'batch_id': batch_id, 'total': status['total'], 'status_url': f'/api/batches/{batch_id}/status'}
+                raise HTTPException(409, '任务已有上传计划，请勿重复提交')
+            try:
+                ensure_space(batch_dir, manifest['upload_bytes'])
+            except StorageFull as exc:
+                raise HTTPException(507, str(exc)) from None
+            work.mkdir()
+            (batch_dir / 'outputs').mkdir()
+            (batch_dir / 'incoming').mkdir()
+            (work / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+            (batch_dir / 'upload.activity').touch()
+            total = len(manifest['items']) * len(manifest['templates'])
+            status.update(total=total, template_count=len(manifest['templates']), phase='previews', progressive=True,
+                          mode=manifest['settings']['mode'], size=manifest['settings']['size'])
+            _write_batch_status(batch_dir, status)
+            return {'batch_id': batch_id, 'total': total, 'status_url': f'/api/batches/{batch_id}/status'}
+    return await run_in_threadpool(commit_plan)
 
 
 @app.put('/api/batches/{batch_id}/files/{kind}/{index}')
@@ -1371,26 +1465,29 @@ async def _receive_batch_files(batch_id: str, kind: str, indices: list[int], req
     parts = []
     handle = None
     try:
-        with _batch_locks[hash(batch_id) % len(_batch_locks)]:
-            _check_upload_open(batch_dir, request)
-            manifest = _progressive_manifest(batch_dir)
-            entries = manifest.get({'products': 'items', 'templates': 'templates'}.get(kind, ''), [])
-            if any(not 1 <= index <= len(entries) or entries[index - 1]['work'] is None for index in indices):
-                raise HTTPException(404, '上传文件编号不存在')
-            selected = [entries[index - 1] for index in indices]
-            expected = sum(entry['bytes'] for entry in selected)
-            if any(entry['bytes'] > MAX_UPLOAD_BYTES for entry in selected) or (grouped and expected > MAX_UPLOAD_GROUP_BYTES):
-                raise HTTPException(413, '分组上传大小超过限制，请缩小分组')
-            if any((batch_dir / 'work' / entry['work']).exists() for entry in selected):
-                raise HTTPException(409, '该图片已上传，不能覆盖正在合成的素材')
-            ensure_space(batch_dir, expected)
-            for index in indices:
-                claimed = batch_dir / 'incoming' / f'{kind}-{index}.part'
-                try:
-                    claimed.touch(exist_ok=False)
-                except FileExistsError:
-                    raise HTTPException(409, '该图片正在上传，请勿重复提交') from None
-                parts.append(claimed)
+        def claim_parts():
+            with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+                _check_upload_open(batch_dir, request)
+                manifest = _progressive_manifest(batch_dir)
+                entries = manifest.get({'products': 'items', 'templates': 'templates'}.get(kind, ''), [])
+                if any(not 1 <= index <= len(entries) or entries[index - 1]['work'] is None for index in indices):
+                    raise HTTPException(404, '上传文件编号不存在')
+                picked = [entries[index - 1] for index in indices]
+                total_expected = sum(entry['bytes'] for entry in picked)
+                if any(entry['bytes'] > MAX_UPLOAD_BYTES for entry in picked) or (grouped and total_expected > MAX_UPLOAD_GROUP_BYTES):
+                    raise HTTPException(413, '分组上传大小超过限制，请缩小分组')
+                if any((batch_dir / 'work' / entry['work']).exists() for entry in picked):
+                    raise HTTPException(409, '该图片已上传，不能覆盖正在合成的素材')
+                ensure_space(batch_dir, total_expected)
+                for index in indices:
+                    claimed = batch_dir / 'incoming' / f'{kind}-{index}.part'
+                    try:
+                        claimed.touch(exist_ok=False)
+                    except FileExistsError:
+                        raise HTTPException(409, '该图片正在上传，请勿重复提交') from None
+                    parts.append(claimed)
+                return picked, total_expected
+        selected, expected = await run_in_threadpool(claim_parts)
 
         def publish(position):
             with _batch_locks[hash(batch_id) % len(_batch_locks)]:
@@ -1422,7 +1519,7 @@ async def _receive_batch_files(batch_id: str, kind: str, indices: list[int], req
                 if written == selected[position]['bytes'] and position < len(selected) - 1:
                     handle.close()
                     handle = None
-                    publish(position)
+                    await run_in_threadpool(publish, position)
                     position += 1
                     written = 0
                     handle = parts[position].open('wb')
@@ -1433,7 +1530,7 @@ async def _receive_batch_files(batch_id: str, kind: str, indices: list[int], req
             raise HTTPException(400, '图片上传不完整，请重试')
         handle.close()
         handle = None
-        publish(position)
+        await run_in_threadpool(publish, position)
         return {'indices': indices, 'bytes': received}
     except StorageFull as exc:
         raise HTTPException(507, str(exc)) from None
@@ -2115,8 +2212,9 @@ def get_batch_export(batch_id: str, ticket: str, request: Request):
 
 def _batch_zip_response(archive_path: Path, background_tasks: BackgroundTasks, filename: str) -> FileResponse:
     background_tasks.add_task(archive_path.unlink, missing_ok=True)
-    return FileResponse(archive_path, media_type="application/zip", filename=filename,
-                        headers={"Cache-Control": "private, no-store"}, background=background_tasks)
+    return _CleanupFileResponse(archive_path, media_type="application/zip", filename=filename,
+                                headers={"Cache-Control": "private, no-store"}, background=background_tasks,
+                                cleanup_path=archive_path)
 
 
 @app.get("/api/batches/{batch_id}/download")
@@ -2170,17 +2268,28 @@ def get_prepared_batch_download(batch_id: str, ticket: str, request: Request, ba
 def download_batch_image(batch_id: str, image_id: str, request: Request) -> Response:
     batch_dir = _batch_directory(batch_id)
     record = None
+    snap_dir: Optional[Path] = None
+    snapshot_path: Optional[Path] = None
     with _batch_locks[hash(batch_id) % len(_batch_locks)]:
         status = _owned_batch_status(batch_dir, request)
-        image = _result_image(status, image_id)
+        image = dict(_result_image(status, image_id))
         path = _batch_result(batch_dir, image)
         content = path.read_bytes()
         owner = status.get("owner")
+        username = status.get("username") or _request_username(request)
         if owner:
-            folder = _download_folder(owner, batch_id, status.get("username"))
+            snap_dir = Path(tempfile.mkdtemp(prefix="archive-snap-"))
+            snapshot_path = snap_dir / path.name
+            snapshot_path.write_bytes(content)
+    try:
+        if owner and snapshot_path is not None:
+            folder = _download_folder(owner, batch_id, username)
             with _composition_archive() as archive:
-                record = archive.save(owner, f"{batch_id}-{image_id}", image, path, "history", download_folder=folder,
-                                      username=status.get("username") or _request_username(request))
+                record = archive.save(owner, f"{batch_id}-{image_id}", image, snapshot_path, "history", download_folder=folder,
+                                      username=username)
+    finally:
+        if snap_dir is not None:
+            shutil.rmtree(snap_dir, ignore_errors=True)
     response = _archived_image_response(path.name, content, download=True)
     if record:
         response.headers["X-Composition-Record"] = quote(json.dumps(record, ensure_ascii=True), safe="")
@@ -2190,14 +2299,17 @@ def download_batch_image(batch_id: str, image_id: str, request: Request) -> Resp
 @app.delete("/api/batches/{batch_id}/images/{image_id}")
 def delete_batch_image(batch_id: str, image_id: str, request: Request) -> dict:
     batch_dir = _batch_directory(batch_id)
+    lease_path = batch_dir / f"trash-{uuid.uuid4().hex[:12]}.lease"
+    snap_dir: Optional[Path] = None
+    snapshot_path: Optional[Path] = None
     with _batch_locks[hash(batch_id) % len(_batch_locks)]:
         status = _owned_batch_status(batch_dir, request)
-        if status["status"] not in {"done", "failed"}:
+        if status["status"] not in {"done", "failed", "cancelled"}:
             raise HTTPException(status_code=409, detail="请等待合成结束后再删除")
         owner = status.get("owner")
         if not owner:
             raise HTTPException(status_code=409, detail="该批旧结果不支持移入回收站")
-        image = _result_image(status, image_id)
+        image = dict(_result_image(status, image_id))
         for lease in batch_dir.glob("export-*.lease"):
             try:
                 leased = image_id in json.loads(lease.read_text(encoding="utf-8"))["ids"]
@@ -2206,16 +2318,28 @@ def delete_batch_image(batch_id: str, image_id: str, request: Request) -> dict:
             if leased:
                 raise HTTPException(409, "该图片正在导出打包中，请等待导出完成后再删除")
         path = _batch_result(batch_dir, image)
-        folder = _download_folder(owner, batch_id, status.get("username"))
+        username = status.get("username") or _request_username(request)
+        snap_dir = Path(tempfile.mkdtemp(prefix="archive-trash-"))
+        snapshot_path = snap_dir / path.name
+        shutil.copyfile(path, snapshot_path)
+        lease_path.write_text(json.dumps({"ids": [image_id]}), encoding="utf-8")
+    try:
+        folder = _download_folder(owner, batch_id, username)
         with _composition_archive() as archive:
-            record = archive.save(owner, f"{batch_id}-{image_id}", image, path, "trash", download_folder=folder,
-                                  username=status.get("username") or _request_username(request))
-        status["images"] = [item for item in status["images"] if item["id"] != image_id]
-        _write_batch_status(batch_dir, status)
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            LOGGER.warning("已移入回收站的本地文件暂未清理：%s/%s", batch_id, image_id)
+            record = archive.save(owner, f"{batch_id}-{image_id}", image, snapshot_path, "trash", download_folder=folder,
+                                  username=username)
+        with _batch_locks[hash(batch_id) % len(_batch_locks)]:
+            latest = _owned_batch_status(batch_dir, request)
+            latest["images"] = [item for item in latest["images"] if item["id"] != image_id]
+            _write_batch_status(batch_dir, latest)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                LOGGER.warning("已移入回收站的本地文件暂未清理：%s/%s", batch_id, image_id)
+    finally:
+        lease_path.unlink(missing_ok=True)
+        if snap_dir is not None:
+            shutil.rmtree(snap_dir, ignore_errors=True)
     return {"status": "trashed", "item": record}
 
 

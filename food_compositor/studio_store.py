@@ -12,7 +12,7 @@ import re
 import shutil
 import sqlite3
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -769,14 +769,16 @@ class StudioStore:
             oss_info = self._oss_client()
             if oss_info is not None:
                 bucket, _sdk, _prefix = oss_info
+                tmp = local_cache.with_name(f".{local_cache.name}.{uuid.uuid4().hex[:8]}.tmp")
                 try:
                     self.logo_dir.mkdir(parents=True, exist_ok=True)
                     ensure_space(self.logo_dir, int(record["size_bytes"]) + 65536)
-                    tmp = local_cache.with_suffix(local_cache.suffix + ".tmp")
                     bucket.get_object_to_file(oss_key, str(tmp))
                     tmp.replace(local_cache)
                     return local_cache
                 except Exception:
+                    with suppress(OSError):
+                        tmp.unlink(missing_ok=True)
                     LOGGER.warning("从 OSS 回源读取 Logo 失败：%s", logo_id, exc_info=True)
         return None
 

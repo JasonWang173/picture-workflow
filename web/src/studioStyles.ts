@@ -33,10 +33,15 @@ export function readStyle(input: unknown): Style | null {
   return output as Style
 }
 
+import { getConfirmedTabUser } from './authEvents'
+
 export const stylesKey = 'studio.textStyles.v1'
-export function getStyles(): SavedStyle[] {
+export function currentStylesKey(username = getConfirmedTabUser()): string {
+  return username ? `${stylesKey}:${username}` : stylesKey
+}
+export function getStyles(username = getConfirmedTabUser()): SavedStyle[] {
   try {
-    const items = JSON.parse(localStorage.getItem(stylesKey) || '[]')
+    const items = JSON.parse(localStorage.getItem(currentStylesKey(username)) || '[]')
     if (!Array.isArray(items)) return []
     return items.slice(0, 24).flatMap(item => {
       const style = readStyle(item?.style)
