@@ -3278,6 +3278,37 @@ class StudioAPITest(unittest.TestCase):
                 rotated = _rotate_rgba_hq(stamp, deg)
                 self.assertEqual(rotated.size, expected)
 
+    def test_watermark_transparent_padding_does_not_warn_while_visible_clipping_warns(self):
+        # Watermark PNG with large transparent top/bottom padding; only the center pill is opaque.
+        wm = Image.new("RGBA", (600, 400), (0, 0, 0, 0))
+        for x in range(80, 520):
+            for y in range(140, 260):
+                wm.putpixel((x, y), (255, 200, 0, 255))
+        wm_path = self.root / "padded_logo.png"
+        wm.save(wm_path, format="PNG")
+        src = _encode_image(Image.new("RGB", (1280, 720), (240, 230, 210)), "PNG")
+
+        # 1. Transparent top margin extends above y=0, but visible pill stays cleanly inside canvas -> NO warning
+        recipe_ok = default_recipe()
+        recipe_ok["compression"].update(enabled=False, output_format="png")
+        recipe_ok["watermarks"] = [{
+            "id": "wm1", "enabled": True, "source_type": "logo", "logo_id": "padded",
+            "mode": "single", "anchor": "top_left", "scale_pct": 30.0, "scale_base": "width",
+            "offset_x_pct": 2.0, "offset_y_pct": -5.0, "opacity": 1.0, "rotation": 0.0,
+        }]
+        _, meta_ok = render_studio_image(src, recipe_ok, logo_paths={"padded": str(wm_path)})
+        self.assertEqual(meta_ok["warnings"], [])
+
+        # 2. Push further up so visible opaque pixels actually cross y=0 -> MUST still warn
+        recipe_clipped = default_recipe()
+        recipe_clipped["compression"].update(enabled=False, output_format="png")
+        recipe_clipped["watermarks"] = [{
+            **recipe_ok["watermarks"][0],
+            "offset_y_pct": -18.0,
+        }]
+        _, meta_clipped = render_studio_image(src, recipe_clipped, logo_paths={"padded": str(wm_path)})
+        self.assertTrue(any("超出画布" in w for w in meta_clipped["warnings"]), meta_clipped["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

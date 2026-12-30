@@ -42,56 +42,65 @@ test('template stop is offered only after opening the active preview, without a 
   assert.equal(controls(1, { templateDone: undefined }), '')
 })
 
-test('carousel loops seamlessly using a bounded window and preserves its anchor when new previews arrive', () => {
+test('carousel loops seamlessly using a bounded window without duplicating fewer than 5 templates', () => {
   assert.deepEqual(previewWindow([], null), [])
   assert.deepEqual(previewWindow([preview(1)], null), [preview(1)])
-  assert.deepEqual(previewWindow([preview(1), preview(2)], '2').map(image => image.id), ['2', '1', '2', '1', '2'])
+  assert.deepEqual(previewWindow([preview(1), preview(2)], '2').map(image => image.id), ['1', '2'])
+  assert.deepEqual(previewWindow([preview(1), preview(2), preview(3), preview(4)], '2').map(image => image.id), ['1', '2', '3', '4'])
   const many = Array.from({ length: 1000 }, (_, i) => preview(i + 1))
   assert.deepEqual(previewWindow(many, '999').map(image => image.id), ['999', '1000', '1', '2', '3'])
-  assert.equal(previewWindow([preview(1), preview(2), preview(3)], '2')[0].id, '2')
+  assert.deepEqual(previewWindow([preview(1), preview(2), preview(3), preview(4), preview(5)], '2').map(image => image.id), ['2', '3', '4', '5', '1'])
 })
 
-test('empty preview stage is absent and generated results play automatically without playback controls', () => {
-  const render = images => renderToStaticMarkup(createElement(TemplatePreviewCarousel, { images, templateCount: 3, onPreview: () => {} }))
+test('empty preview stage is absent, fewer than 5 templates never duplicate, and 5+ templates play automatically', () => {
+  const render = (images, templateCount = 3) => renderToStaticMarkup(createElement(TemplatePreviewCarousel, { images, templateCount, onPreview: () => {} }))
   assert.equal(render([]), '')
   const single = render([preview(1)])
   assert.match(single, /is-single/)
   assert.equal((single.match(/<img /g) || []).length, 1)
   assert.doesNotMatch(single, /暂停播放/)
-  const multiple = render([preview(2), preview(1)])
-  assert.match(multiple, /is-carousel/)
-  assert.match(multiple, /2 \/ 3 个模板/)
-  assert.doesNotMatch(multiple, /暂停播放|继续播放|上一个模板预览|下一个模板预览/)
-  assert.match(multiple, /自动循环预览/)
-  assert.match(multiple, /完成后自动结束/)
-  assert.match(multiple, /aria-live="off"/)
-  assert.equal((multiple.match(/<img /g) || []).length, 5)
+  const twoOfTen = render([preview(2), preview(1)], 10)
+  assert.match(twoOfTen, /is-preparing-previews/)
+  assert.doesNotMatch(twoOfTen, /is-carousel/)
+  assert.match(twoOfTen, /2 \/ 10 个模板/)
+  assert.equal((twoOfTen.match(/<img /g) || []).length, 2)
+  assert.match(twoOfTen, /已生成 2 \/ 10 个模板首张预览/)
+  const fiveOfTen = render([preview(5), preview(2), preview(1), preview(4), preview(3)], 10)
+  assert.match(fiveOfTen, /is-carousel/)
+  assert.match(fiveOfTen, /5 \/ 10 个模板/)
+  assert.doesNotMatch(fiveOfTen, /暂停播放|继续播放|上一个模板预览|下一个模板预览/)
+  assert.match(fiveOfTen, /自动循环预览/)
+  assert.match(fiveOfTen, /完成后自动结束/)
+  assert.match(fiveOfTen, /aria-live="off"/)
+  assert.equal((fiveOfTen.match(/<img /g) || []).length, 5)
 })
 
-test('recycling preserves visible card identities and includes newly completed template samples', () => {
-  let slides = previewWindow([preview(1), preview(2)], null).map((image, key) => ({ image, key }))
-  const next = advancePreviewSlides(slides, [preview(1), preview(2), preview(3)])
+test('recycling preserves visible card identities, never duplicates in viewport, and streams newly arrived templates in order', () => {
+  const initialFive = [1, 2, 3, 4, 5].map(preview)
+  const tenTemplates = Array.from({ length: 10 }, (_, i) => preview(i + 1))
+  let slides = previewWindow(initialFive, null).map((image, key) => ({ image, key }))
+  const next = advancePreviewSlides(slides, tenTemplates)
   for (let i = 0; i < 4; i++) assert.equal(next[i], slides[i + 1])
   assert.equal(next[4].key, 5)
-  assert.equal(next[4].image.id, '2')
-  slides = advancePreviewSlides(next, [preview(1), preview(2), preview(3)])
-  assert.equal(slides[4].image.id, '3')
-  const seen = new Set()
-  for (let i = 0; i < 30; i++) {
-    slides = advancePreviewSlides(slides, [preview(1), preview(2), preview(3)])
-    seen.add(slides[0].image.id)
+  assert.equal(next[4].image.id, '6')
+  const seen = new Set(next.map(slide => slide.image.id))
+  slides = next
+  for (let i = 0; i < 15; i++) {
+    slides = advancePreviewSlides(slides, tenTemplates)
     assert.equal(slides.length, 5)
     assert.equal(new Set(slides.map(slide => slide.key)).size, 5)
+    assert.equal(new Set(slides.map(slide => slide.image.id)).size, 5)
+    seen.add(slides[4].image.id)
   }
-  assert.deepEqual([...seen].sort(), ['1', '2', '3'])
+  assert.deepEqual([...seen].map(Number).sort((a, b) => a - b), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 })
 
 test('automatic motion starts after the template sample pass', () => {
   const pending = renderToStaticMarkup(createElement(TemplatePreviewCarousel, {
-    images: [preview(1), preview(2)], templateCount: 3, playing: false, onPreview: () => {},
+    images: [preview(1), preview(2), preview(3), preview(4), preview(5)], templateCount: 6, playing: false, onPreview: () => {},
   }))
   assert.match(pending, /is-preparing-previews/)
   assert.doesNotMatch(pending, /is-carousel/)
-  assert.equal((pending.match(/<img /g) || []).length, 2)
+  assert.equal((pending.match(/<img /g) || []).length, 5)
   assert.match(pending, /正在优先生成各模板首张成品/)
 })

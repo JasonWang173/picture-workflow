@@ -7,6 +7,7 @@ import { TemplatePreviewCarousel, type TemplatePreview } from './TemplatePreview
 import { TemplateStop } from './TemplateStop'
 import { IdleHistoryWall } from './IdleHistoryWall'
 import { ProductSelection } from './productSelection'
+import { fingerprint } from './namingFiles'
 import type { StudioWorkbenchImportResult, WorkbenchMergeStrategy, WorkbenchTarget } from './studioRequest'
 import { AccountControls } from './AccountControls'
 import { DesktopDownloadButton } from './DesktopDownloadButton'
@@ -901,7 +902,8 @@ function WorkbenchApp({ account, session, onChange }: {
   }
   const replaceTemplates = (files: File[]) => {
     const next = files.map(makeAsset)
-    templateAssets.forEach(releaseAsset)
+    templateRef.current.forEach(releaseAsset)
+    templateRef.current = next
     setTemplateAssets(next)
     setManualSlot(null)
     setError('')
@@ -910,7 +912,9 @@ function WorkbenchApp({ account, session, onChange }: {
   const appendTemplates = (files: File[]) => {
     if (loading) return
     const added = files.map(makeAsset)
-    setTemplateAssets(current => [...current, ...added])
+    const next = [...templateRef.current, ...added]
+    templateRef.current = next
+    setTemplateAssets(next)
     setManualSlot(null)
     setError('')
     resetResult()
@@ -921,12 +925,11 @@ function WorkbenchApp({ account, session, onChange }: {
     if (loading || productChecking || productSelection.pending) throw new Error('主页面正在执行合成任务，暂不可导入')
     if (!files.length) throw new Error('没有可导入的成品')
     const replace = strategy === 'replace'
-    const current = target === 'products' ? productsRef.current.length : templateAssets.length
-    const total = (replace ? 0 : current) + files.length
-    if (total > 1000) throw new Error('主页面该队列最多 1000 张，请减少勾选或选择替换')
+    const current = target === 'products' ? productsRef.current.length : templateRef.current.length
     const result = { target, strategy, requested: files.length, added: files.length, duplicates: 0, failed: 0,
-      total, modeSwitched: false }
+      total: (replace ? 0 : current) + files.length, modeSwitched: false }
     if (target === 'products') {
+      if ((replace ? 0 : current) + files.length > 1000) throw new Error('主页面该队列最多 1000 张，请减少勾选或选择替换')
       const checked = await appendProducts(files, replace)
       if (!checked) throw new Error('商品图检查中断，请重新导入')
       if (!checked.added.length && checked.failed.length === files.length) throw new Error('商品图全部读取失败或超过像素限制，已保留原队列')
@@ -934,11 +937,32 @@ function WorkbenchApp({ account, session, onChange }: {
       return { ...result, added: checked.added.length, duplicates: checked.duplicates, failed: checked.failed.length,
         total: productsRef.current.length, modeSwitched: mode === 'template_replace' }
     }
-    if (replace) replaceTemplates(files)
-    else appendTemplates(files)
-    pendingStudioNotice.current = `已从模板工坊导入 ${files.length} 张模板图，本次待合成共 ${total} 张`
+    if (replace) {
+      if (files.length > 1000) throw new Error('主页面该队列最多 1000 张，请减少勾选或选择替换')
+      replaceTemplates(files)
+      pendingStudioNotice.current = `已从模板工坊替换导入 ${files.length} 张模板图，本次待合成共 ${files.length} 张`
+      flashNotice(pendingStudioNotice.current)
+      return { ...result, added: files.length, duplicates: 0, total: files.length }
+    }
+    const existingHashes = new Set(await Promise.all(templateRef.current.map(asset => fingerprint(asset.file))))
+    const fresh: File[] = []
+    let duplicates = 0
+    for (const file of files) {
+      const hash = await fingerprint(file)
+      if (existingHashes.has(hash)) {
+        duplicates += 1
+        continue
+      }
+      fresh.push(file)
+    }
+    const nextTotal = templateRef.current.length + fresh.length
+    if (nextTotal > 1000) throw new Error('主页面该队列最多 1000 张，请减少勾选或选择替换')
+    if (fresh.length) appendTemplates(fresh)
+    pendingStudioNotice.current = fresh.length
+      ? `已从模板工坊导入 ${fresh.length} 张模板图${duplicates ? `（已自动去重 ${duplicates} 张）` : ''}，本次待合成共 ${nextTotal} 张`
+      : `所选 ${duplicates} 张模板图已在待合成列表中，未重复添加（共 ${nextTotal} 张）`
     flashNotice(pendingStudioNotice.current)
-    return result
+    return { ...result, added: fresh.length, duplicates, total: nextTotal }
   }
   const removeTemplate = (index: number) => {
     releaseAsset(templateAssets[index])

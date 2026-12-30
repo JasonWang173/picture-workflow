@@ -278,6 +278,9 @@ export default function TemplateStudio({
   const [handoffNotice, setHandoffNotice] = useState<{
     target: WorkbenchTarget; summary: string; skipped: StudioHandoffSkipped[]; failed: number
   } | null>(null)
+  const [pausedHandoff, setPausedHandoff] = useState<{
+    target: WorkbenchTarget; strategy: WorkbenchMergeStrategy
+  } | null>(null)
   const handoffAbortRef = useRef<AbortController | null>(null)
   const bridge = useRef({ open, workbenchBusy, onImportFromStudio })
   useLayoutEffect(() => {
@@ -1304,6 +1307,7 @@ export default function TemplateStudio({
     const order = indices ?? batch.items.map(item => item.index)
     setExportBusy('workbench')
     setHandoffNotice(null)
+    setPausedHandoff(null)
     setError('')
     setNotice('')
     setHandoffCounts({ completed: 0, total: order.length })
@@ -1373,6 +1377,7 @@ export default function TemplateStudio({
 
     setSaveAllOpen(false)
     setHandoffNotice(null)
+    setPausedHandoff(null)
     setBatchViewOpen(true)
     setBatchRunning(true)
     setNotice('')
@@ -1427,7 +1432,8 @@ export default function TemplateStudio({
         if ((!target && reviewFirst) || !bridge.current.open) {
           setNotice('处理完成。点击缩略图查看成品，勾选图片可限定导出范围。')
         } else if (intent !== 'overwrite' && finished.items.some(item => qualityRisks(item).length)) {
-          setError('部分成品有画质或透明背景提示，已暂停自动导出。请查看「有提示」的图片，检查后选择导出范围。')
+          if (target) setPausedHandoff({ target, strategy })
+          setError('部分成品有画质或透明背景提示，已暂停自动导出。请查看「有提示」的图片，检查后可直接继续导入或修改勾选范围。')
         } else if (target) {
           await exportToWorkbench(finished, target, strategy)
         } else if (intent === 'zip') {
@@ -1494,6 +1500,7 @@ export default function TemplateStudio({
     setBatchModeLabel('')
     setRecentOpen(false)
     setHandoffNotice(null)
+    setPausedHandoff(null)
     setError('')
     setNotice('')
     setBatchRunning(true)
@@ -2250,6 +2257,31 @@ export default function TemplateStudio({
                   />
                 </div>
 
+                {error && (
+                  <div className="studio-error-banner" role="alert">
+                    <span>{error}</span>
+                    <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                      {pausedHandoff && !batchRunning && !exportBusy && exportIndices.length > 0 && (
+                        <button
+                          type="button"
+                          className="studio-btn studio-btn-primary"
+                          onClick={() => {
+                            const pending = pausedHandoff
+                            setPausedHandoff(null)
+                            setError('')
+                            void exportToWorkbench(batchStatus, pending.target, pending.strategy, exportIndices)
+                          }}
+                        >
+                          忽略提示，直接导入{pausedHandoff.target === 'products' ? '商品图' : '模板图'}
+                        </button>
+                      )}
+                      <button type="button" className="studio-btn studio-btn-ghost" onClick={() => { setError(''); setPausedHandoff(null) }}>
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {missing.length > 0 && <div className="studio-warning-box" role="alert">
                   共 {batchStatus.expected_count} 张，已上传 {batchStatus.uploaded} 张，缺少 {missing.length} 张。
                   第 {missing.slice(0, 6).join('、')}{missing.length > 6 ? ' 等' : ''} 张未上传，不在本次导出中，请返回编辑后重新提交。
@@ -2489,10 +2521,10 @@ export default function TemplateStudio({
             </div>
           )}
 
-          {error && (
+          {error && !(batchViewOpen && batchStatus) && (
             <div className="studio-error-banner" role="alert">
               <span>{error}</span>
-              <button type="button" className="studio-btn studio-btn-ghost" onClick={() => { setError(''); preview.close() }}>
+              <button type="button" className="studio-btn studio-btn-ghost" onClick={() => { setError(''); setPausedHandoff(null); preview.close() }}>
                 ×
               </button>
             </div>

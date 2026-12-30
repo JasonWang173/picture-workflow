@@ -471,15 +471,19 @@ async function exerciseHandoff({ createElement, createRoot, flushSync, App, $, a
     await auto('模板图')
     await wait()
     check(fetched.length === count && !bar(), 'automatic transfer paused on ' + condition)
+    check($('.studio-batch-panel .studio-error-banner'), 'error banner visible inside batch panel on ' + condition)
+    if (scenario === 'risk') {
+      check(button('忽略提示，直接导入模板图'), 'one-click resume button shown when paused on risk')
+    }
     click(button('返回编辑'))
   }
   condition = 'ok'
   await auto('模板图')
-  await until(() => bar().includes('主页面共 3 张'))
-  check(all('.template-order li').length === 3 && $('.studio-shell:not([hidden])'), 'automatic template append')
+  await until(() => bar().includes('主页面共 2 张'))
+  check(bar().includes('去重 1 张') && all('.template-order li').length === 2 && $('.studio-shell:not([hidden])'), 'automatic template append deduplicates identical template')
   click(button('返回主页面合成'))
   await until(() => $('.studio-shell[hidden]'))
-  check(all('.template-order li').length === 3 && !$('.compose-button').disabled, 'all templates immediately available')
+  check(all('.template-order li').length === 2 && !$('.compose-button').disabled, 'all unique templates immediately available')
   await reopen()
   condition = 'hold'
   exportSelection('模板图')
@@ -488,13 +492,13 @@ async function exerciseHandoff({ createElement, createRoot, flushSync, App, $, a
   check($('.studio-back-btn').disabled && $('.studio-handoff-bar progress').max === 2, 'progress and navigation lock during fetch')
   click(button('取消导入'))
   await until(() => !$('.studio-handoff-bar'))
-  check(all('.template-order li').length === 3 && !$('.studio-error-banner'), 'abort does not mutate queue')
+  check(all('.template-order li').length === 2 && !$('.studio-error-banner'), 'abort does not mutate queue')
   condition = 'expired'
   exportSelection('模板图')
   click(all('.studio-handoff-strategy input')[1])
   click(button('导出到模板图'))
   await until(() => $('.studio-error-banner')?.textContent.includes('已过期'))
-  check(all('.template-order li').length === 3, 'all expired does not replace templates')
+  check(all('.template-order li').length === 2, 'all expired does not replace templates')
   condition = 'ok'
   click(all('.studio-result-grid input')[0])
   exportSelection('模板图')

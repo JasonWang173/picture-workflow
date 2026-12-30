@@ -18,11 +18,14 @@ export function orderedPreviews(images: TemplatePreview[]) {
   return [...templates.values()].sort((a, b) => a.template_index - b.template_index)
 }
 
-// Keep only a few slides mounted even for hundreds of templates.
+const CAROUSEL_WINDOW = 5
+
+// Keep only a few slides mounted even for hundreds of templates, and never duplicate
+// cards when fewer than CAROUSEL_WINDOW unique templates have arrived.
 export function previewWindow(images: TemplatePreview[], firstId: string | null) {
-  if (images.length < 2) return images
+  if (images.length < CAROUSEL_WINDOW) return images
   const start = Math.max(0, images.findIndex(image => image.id === firstId))
-  return Array.from({ length: 5 }, (_, index) => images[(start + index) % images.length])
+  return Array.from({ length: CAROUSEL_WINDOW }, (_, index) => images[(start + index) % images.length])
 }
 
 type PreviewSlide = { key: number; image: TemplatePreview }
@@ -30,10 +33,22 @@ type PreviewSlide = { key: number; image: TemplatePreview }
 export function advancePreviewSlides(slides: PreviewSlide[], images: TemplatePreview[]): PreviewSlide[] {
   if (!slides.length || !images.length) return []
   const last = slides[slides.length - 1]
-  const index = images.findIndex(image => image.id === last.image.id)
+  const remaining = slides.slice(1)
+  const visibleIds = new Set(remaining.map(slide => slide.image.id))
+  const startIndex = images.findIndex(image => image.id === last.image.id)
+  let nextImage = images[(startIndex + 1 + images.length) % images.length]
+  if (images.length > remaining.length) {
+    for (let step = 1; step <= images.length; step++) {
+      const candidate = images[(startIndex + step + images.length) % images.length]
+      if (!visibleIds.has(candidate.id)) {
+        nextImage = candidate
+        break
+      }
+    }
+  }
   // Only replace the card that has left the viewport; all visible cards keep
   // their DOM/image nodes, including across new status responses.
-  return [...slides.slice(1), { key: last.key + 1, image: images[(index + 1) % images.length] }]
+  return [...remaining, { key: last.key + 1, image: nextImage }]
 }
 
 function MovingPreviews({ images, onPreview }: { images: TemplatePreview[]; onPreview: (image: TemplatePreview) => void }) {
@@ -111,7 +126,18 @@ export function TemplatePreviewCarousel({ images, templateCount, playing = true,
   const previews = useMemo(() => orderedPreviews(images), [images])
   if (!previews.length) return null
   const multiple = previews.length > 1
-  const moving = multiple && playing
+  const canLoop = previews.length >= CAROUSEL_WINDOW
+  const moving = canLoop && playing
+  const waitingMore = previews.length < templateCount
+  const footerText = !playing
+    ? '正在优先生成各模板首张成品…'
+    : moving
+      ? '自动循环预览 · 后台继续上传与合成 · 完成后自动结束'
+      : multiple
+        ? waitingMore
+          ? `已生成 ${previews.length} / ${templateCount} 个模板首张预览 · 其余模板正在陆续生成…`
+          : '各模板首张成品已生成 · 后台继续上传与合成'
+        : '首张成品已生成 · 后台继续上传与合成'
   return (
     <section className={`live-previews ${moving ? 'is-carousel' : multiple ? 'is-preparing-previews' : 'is-single'}`} aria-label="各模板合成预览" aria-live="off">
       <div className="live-preview-heading">
@@ -119,14 +145,14 @@ export function TemplatePreviewCarousel({ images, templateCount, playing = true,
         <span className="live-preview-count">{previews.length} / {templateCount} 个模板</span>
       </div>
       <p className="live-preview-description">{canStop ? '点击放大查看，可单独停止该模板的后续合成。' : '展示本次任务的首张合成成品，可点击放大查看。'}</p>
-      <div className="live-preview-viewport">
-        {moving ? <MovingPreviews images={previews} onPreview={onPreview} /> : <div className="live-preview-track">
-          {previews.slice(0, 5).map((image, index) => <PreviewCard key={image.id} image={image} focusable={index === 0} onPreview={onPreview} />)}
+      <div className="live-preview-viewport" style={moving ? undefined : { overflowX: 'auto' }}>
+        {moving ? <MovingPreviews images={previews} onPreview={onPreview} /> : <div className="live-preview-track" style={multiple ? { margin: '0 auto' } : undefined}>
+          {previews.slice(0, CAROUSEL_WINDOW).map((image, index) => <PreviewCard key={image.id} image={image} focusable={index === 0} onPreview={onPreview} />)}
         </div>}
       </div>
       <div className="live-preview-footer">
         <span className="live-preview-status-dot" aria-hidden="true" />
-        <span>{!playing ? '正在优先生成各模板首张成品…' : multiple ? '自动循环预览 · 后台继续上传与合成 · 完成后自动结束' : '首张成品已生成 · 后台继续上传与合成'}</span>
+        <span>{footerText}</span>
       </div>
     </section>
   )

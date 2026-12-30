@@ -968,7 +968,12 @@ def _apply_watermarks(
                 cw, ch, stamp.width, stamp.height,
                 wm["anchor"], float(wm["offset_x_pct"]), float(wm["offset_y_pct"]),
             )
-            _check_layer_bounds("图片水印", x, y, stamp.width, stamp.height, canvas, warnings)
+            visible_bbox = stamp.getchannel("A").getbbox()
+            if visible_bbox is not None:
+                bx0, by0, bx1, by1 = visible_bbox
+                _check_layer_bounds("图片水印", x + bx0, y + by0, bx1 - bx0, by1 - by0, canvas, warnings)
+            else:
+                _check_layer_bounds("图片水印", x, y, stamp.width, stamp.height, canvas, warnings)
             _composite_clipped(canvas, stamp, x, y)
         else:
             _tile_stamp(canvas, stamp, wm)
