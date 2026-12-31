@@ -5,10 +5,12 @@ import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Literal, NamedTuple, Sequence
-from food_compositor.cancellation import check_cancelled, CompositionCancelled
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+
+from food_compositor.cancellation import check_cancelled, CompositionCancelled
+from food_compositor.light_slot import LightSlot, prepare_light_slot
 
 try:  # OpenCV powers placeholder detection and the cutout fallback.
     import cv2
@@ -2610,6 +2612,16 @@ def _prepare_template(identity, size, mode, preserve_logo_pill, outline_strength
                 native_slot = _TransparentSlot(*native_slot)
             elif isinstance(native_slot, _GreenSlot) and mode in {"cutout", "auto"}:
                 template, native_slot = _prepare_green_opening(template, native_slot)
+            elif (
+                type(native_slot) is tuple and mode in {"cutout", "auto"} and manual_slot is None
+                and cv2 is not None and not _has_transparency(template)
+            ):
+                light = prepare_light_slot(template, native_slot)
+                if light is not None:
+                    # Keep both layers native. Scaling a white page and its mask
+                    # separately would bake the old matte back into the edge.
+                    page, opening = light
+                    return template.size, output_size, page, opening, "cutout", None
             mapped_slot = _slot_for_contain(native_slot, output_size) if native_slot is not None else None
             if mode == "auto":
                 selected = "overlay" if mapped_slot is None and _looks_like_flat_template(template) else "cutout"
@@ -2670,6 +2682,16 @@ def compose(
         if selected == "overlay":
             background = fit_cover(product, output_size)
             result = _apply_overlay(background, None, preserve_logo_pill=preserve_logo_pill, outline_strength=outline_strength, _layers=layers)
+        elif isinstance(mapped_slot, LightSlot):
+            x0, y0, x1, y1 = mapped_slot.box
+            # Crop before scaling so extreme product aspect ratios cannot
+            # allocate a huge off-canvas image. Bleed never widens the mask.
+            plate = ImageOps.fit(product, (x1 - x0, y1 - y0), method=Image.Resampling.LANCZOS)
+            page = template_page.copy()
+            page.paste(plate, (x0, y0), mapped_slot.alpha.crop(mapped_slot.box))
+            if source_size != output_size:
+                page = fit_contain(page, output_size)
+            result = page.convert("RGB")
         else:
             result = _place_cutout(template_page, product=product, detected=mapped_slot)
         # Apply the detail pass after product compositing so both the preserved
