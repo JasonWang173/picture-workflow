@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from food_compositor import core
 
@@ -81,11 +81,13 @@ class LightSlotTest(unittest.TestCase):
         native = self.compose(product=dish, mode="auto")
         expected = core.fit_contain(native.convert("RGBA"), size).convert("RGB")
         core._prepare_template.cache_clear()
-        with patch.object(core, "prepare_light_slot", wraps=core.prepare_light_slot) as calibrate:
+        with patch.object(core, "prepare_light_slot", wraps=core.prepare_light_slot) as calibrate, \
+                patch.object(core, "fit_contain", wraps=core.fit_contain) as full_page:
             black = self.compose(mode="auto", size=size)
             actual = self.compose(product=dish, mode="auto", size=size)
             self.assertEqual(self.compose(mode="auto", size=size).tobytes(), black.tobytes())
             self.assertEqual(calibrate.call_count, 1)
+            self.assertEqual(full_page.call_count, 1)
         self.assertEqual(actual.tobytes(), expected.tobytes())
         self.assertNotEqual(actual.tobytes(), black.tobytes())
         self.assertEqual(actual.getpixel((312, 160)), (212, 108, 28))
@@ -93,6 +95,51 @@ class LightSlotTest(unittest.TestCase):
         slot = core._prepare_template(core._template_identity(self.template), size, "auto", True, .78, None)[3]
         self.assertIsInstance(slot, core.LightSlot)
         self.assertEqual(tuple(abs(a - b) for a, b in zip(slot.box, slot.alpha.getbbox())), (2,) * 4)
+
+    def test_patch_matches_whole_page_at_every_pixel_including_filter_halo(self):
+        rng = np.random.default_rng(280)
+        page = Image.fromarray(rng.integers(0, 256, (360, 640, 3), dtype=np.uint8))
+        product = Image.fromarray(rng.integers(0, 256, (107, 153, 3), dtype=np.uint8))
+        mask = Image.new("L", page.size)
+        mask.paste(Image.fromarray(rng.integers(0, 256, (228, 280), dtype=np.uint8)), (340, 51))
+        slot = core.LightSlot((338, 49, 622, 281), mask)
+        reference = page.convert("RGBA")
+        plate = ImageOps.fit(product, (284, 232), method=Image.Resampling.LANCZOS)
+        reference.paste(plate, (338, 49), mask.crop(slot.box))
+        # Downscale, upscale, portrait letterboxing, no resample and coprime
+        # dimensions. The latter must not silently round the sampling phase.
+        for size, tiled in (((400, 256), True), ((960, 540), True), ((320, 500), True),
+                            (page.size, False), ((639, 360), False)):
+            with self.subTest(size=size):
+                tile = core.light_patch(page, slot, size)
+                self.assertEqual(tile is not None, tiled)
+                backdrop = core.fit_contain(page, size).convert("RGB") if tile else page
+                actual = core._place_light_slot(backdrop, product, slot._replace(patch=tile), size)
+                expected = core.fit_contain(reference, size).convert("RGB")
+                self.assertEqual(actual.tobytes(), expected.tobytes())
+
+    def test_thin_antialiased_rule_keeps_outer_stroke_and_cleans_mixed_corners(self):
+        size = (640, 420)
+
+        def mask(pad):
+            high = Image.new("L", (3840, 2520))
+            ImageDraw.Draw(high).rounded_rectangle(
+                ((210 - pad) * 6, (45 - pad) * 6, (577 + pad) * 6 - 1, (385 + pad) * 6 - 1),
+                radius=(26 + pad) * 6, fill=255)
+            return high.resize(size, Image.Resampling.BOX)
+
+        frame = Image.new("RGB", size, (184, 50, 34))
+        frame.paste("white", (0, 0, *size), mask(9))
+        frame.paste((35, 35, 35), (0, 0, *size), mask(1))
+        opening = mask(0)
+        template = frame.copy()
+        template.paste("white", (0, 0, *size), opening)
+        template.save(self.template)
+        frame.paste("black", (0, 0, *size), opening)
+        delta = abs(np.asarray(self.compose(), dtype=np.int16) - np.asarray(frame)).max(axis=2)
+        self.assertEqual(int(delta[np.asarray(opening) == 0].max()), 0)
+        # Ambiguous points stay untouched. The uncorrected rule left 60.
+        self.assertLessEqual(int(np.count_nonzero(delta > 50)), 32)
 
     def test_independent_white_stroke_separator_and_overlapping_badge(self):
         for fill, divider in (("white", 2), ((225, 225, 225), 0)):

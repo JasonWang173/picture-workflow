@@ -1,15 +1,59 @@
 """Calibrate an already detected, opaque, near-white product panel."""
 from __future__ import annotations
 
+from math import ceil, gcd
 from typing import NamedTuple
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 
+class LightPatch(NamedTuple):
+    native: Image.Image
+    paste_at: tuple[int, int]
+    size: tuple[int, int]
+    sharpen: bool
+    crop: tuple[int, int, int, int]
+    destination: tuple[int, int]
+
+
 class LightSlot(NamedTuple):
     box: tuple[int, int, int, int]
     alpha: Image.Image
+    patch: LightPatch | None = None
+
+
+def _patch_axis(start: int, end: int, source: int, target: int):
+    # One halo for pixels affected by the photo, another for reading the
+    # original neighbours of those pixels. Lanczos has three lobes. Allow
+    # four more output pixels for the three box passes in the detail filter.
+    halo = ceil(3 * max(1, target / source)) + 4
+    # Snap outwards to whole periods of the global sampling grid. This
+    # keeps both the phase and scale identical, with no fractional PIL box.
+    period = target // gcd(source, target)
+    first = max(0, (start * target // source - 2 * halo) // period * period)
+    last = min(target, ceil((ceil(end * target / source) + 2 * halo) / period) * period)
+    lo = halo if first else 0
+    hi = last - first - (halo if last < target else 0)
+    return first * source // target, last * source // target, last - first, lo, hi, first + lo
+
+
+def light_patch(page: Image.Image, slot: LightSlot, size: tuple[int, int]) -> LightPatch | None:
+    """Cache just the native area needed for a registered update of the scaled page."""
+    if page.size == size:
+        return None
+    scale = min(size[0] / page.width, size[1] / page.height)
+    w, h = max(1, round(page.width * scale)), max(1, round(page.height * scale))
+    x0, y0, x1, y1 = slot.box
+    left, right, width, crop_x0, crop_x1, dest_x = _patch_axis(x0, x1, page.width, w)
+    top, bottom, height, crop_y0, crop_y1, dest_y = _patch_axis(y0, y1, page.height, h)
+    # Coprime dimensions or a very large opening can require the whole
+    # image. In that case do not cache an additional full-size backdrop.
+    if width * height >= .85 * w * h:
+        return None
+    destination = (dest_x + (size[0] - w) // 2, dest_y + (size[1] - h) // 2)
+    return LightPatch(page.crop((left, top, right, bottom)), (x0 - left, y0 - top),
+                      (width, height), scale < .98, (crop_x0, crop_y0, crop_x1, crop_y1), destination)
 
 
 def _fit_panel(flat: np.ndarray, pixels: np.ndarray, matte: np.ndarray, pad: int, search: int):
@@ -81,16 +125,18 @@ def _recover_transition(pixels, matte, alpha, bounds, radius, bleed):
     outside = np.where(stable[:, None], (near + far) / 2, sample(2))
     adjacent = sample(1)
     # A narrow separator in front of a white rim is the true local backing.
-    divider = (np.max(abs(far - matte), axis=1) <= 12) & (np.max(abs(adjacent - matte), axis=1) > 60)
+    rim = np.max(abs(far - matte), axis=1) <= 12
+    divider = rim & (np.max(abs(adjacent - matte), axis=1) > 60)
     outside[divider] = adjacent[divider]
     direction = matte - outside
     contrast = np.sum(direction ** 2, axis=1)
-    delta = pixels[ys, xs, :3] - outside
+    current = pixels[ys, xs, :3].astype(np.float32)
+    delta = current - outside
     coverage = np.sum(delta * direction, axis=1) / np.maximum(contrast, 1)
     residual = np.linalg.norm(delta - coverage[:, None] * direction, axis=1)
     inward = np.max(abs(sample(-1) - matte), axis=1)
     outward = np.max(abs(adjacent - matte), axis=1)
-    distance = np.max(abs(pixels[ys, xs, :3] - matte), axis=1)
+    distance = np.max(abs(current - matte), axis=1)
     valid = ((alpha[coordinates(-4)] > 0) & (contrast >= 24 ** 2)
              & (coverage >= .08) & (coverage <= 1.02)
              & (residual <= 10 + .14 * np.sqrt(contrast))
@@ -101,6 +147,22 @@ def _recover_transition(pixels, matte, alpha, bounds, radius, bleed):
     for pos, start, end, span in ((xs, left, right, bottom - top), (ys, top, bottom, right - left)):
         counts = np.bincount(pos[valid], minlength=end + 3)
         valid &= ((pos >= start) & (pos < end)) | (counts[pos] >= .3 * span)
+    # On a one-pixel separator the adjacent corner pixel can itself be
+    # antialiased white. Only refine already accepted blends, using the ink
+    # of a demonstrably uniform rule, never extending coverage onto the rim.
+    corner = (dx != 0) & (dy != 0)
+    refine = valid & divider & corner & (inward <= 8)
+    if refine.any():
+        rule = current[~corner & rim & (inward <= 8) & (distance > 60)]
+        if len(rule) >= right - left + bottom - top:
+            ink = np.median(rule, axis=0)
+            if np.mean(np.max(abs(rule - ink), axis=1) <= 5) > .95:
+                vector = matte - ink
+                estimate = np.sum((current - ink) * vector, axis=1) / np.sum(vector ** 2)
+                refine &= np.max(abs(current - ink - estimate[:, None] * vector), axis=1) < 4
+                refine &= (estimate > coverage) & (estimate < 1)
+                outside[refine] = ink
+                coverage[refine] = estimate[refine]
     y, x = ys[valid], xs[valid]
     pixels[y, x, :3] = np.rint(outside[valid])
     alpha[y, x] = np.rint(255 * np.minimum(coverage[valid], 1))
@@ -150,7 +212,7 @@ def prepare_light_slot(template: Image.Image, detected) -> tuple[Image.Image, Li
         return None
     alpha = cv2.compare(flat, 128, cv2.CMP_EQ)
     _recover_transition(pixels, matte, alpha, bounds, radius, bleed)
-    page = template.copy()
+    page = template.convert("RGB")
     page.paste(Image.fromarray(pixels), region[:2])
     opening = Image.new("L", template.size)
     opening.paste(Image.fromarray(alpha), region[:2])

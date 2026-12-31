@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from food_compositor.cancellation import check_cancelled, CompositionCancelled
-from food_compositor.light_slot import LightSlot, prepare_light_slot
+from food_compositor.light_slot import LightSlot, light_patch, prepare_light_slot
 
 try:  # OpenCV powers placeholder detection and the cutout fallback.
     import cv2
@@ -334,6 +334,13 @@ def _edge_fill_color(image: Image.Image) -> tuple[int, int, int]:
     return tuple(int(value) for value in np.median(opaque, axis=0))
 
 
+def _resize_contained(image: Image.Image, size: tuple[int, int], sharpen: bool) -> Image.Image:
+    resized = image.resize(size, Image.Resampling.LANCZOS)
+    if sharpen:
+        resized = resized.filter(ImageFilter.UnsharpMask(radius=0.45, percent=105, threshold=3))
+    return resized
+
+
 def fit_contain(
     image: Image.Image, size: tuple[int, int], *, preserve_alpha_mask: Image.Image | None = None
 ) -> Image.Image:
@@ -348,9 +355,7 @@ def fit_contain(
         return image.copy()
     scale = min(width / image.width, height / image.height)
     resized_size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
-    resized = image.resize(resized_size, Image.Resampling.LANCZOS)
-    if scale < 0.98 and preserve_alpha_mask is None:
-        resized = resized.filter(ImageFilter.UnsharpMask(radius=0.45, percent=105, threshold=3))
+    resized = _resize_contained(image, resized_size, scale < 0.98 and preserve_alpha_mask is None)
     fill = _edge_fill_color(image)
     canvas = Image.new("RGBA", size, (*fill, 255))
     left = (width - resized.width) // 2
@@ -2618,10 +2623,16 @@ def _prepare_template(identity, size, mode, preserve_logo_pill, outline_strength
             ):
                 light = prepare_light_slot(template, native_slot)
                 if light is not None:
-                    # Keep both layers native. Scaling a white page and its mask
-                    # separately would bake the old matte back into the edge.
                     page, opening = light
-                    return template.size, output_size, page, opening, "cutout", None
+                    # Do not retain the detector's RGBA page and mask while
+                    # preparing the resized backdrop for large templates.
+                    source_size = page.size
+                    del template, native_slot
+                    patch = light_patch(page, opening, output_size)
+                    if patch is not None:
+                        opening = opening._replace(patch=patch)
+                        page = fit_contain(page, output_size).convert("RGB")
+                    return source_size, output_size, page, opening, "cutout", None
             mapped_slot = _slot_for_contain(native_slot, output_size) if native_slot is not None else None
             if mode == "auto":
                 selected = "overlay" if mapped_slot is None and _looks_like_flat_template(template) else "cutout"
@@ -2643,6 +2654,23 @@ def _template_identity(path):
     path = Path(path).resolve()
     info = path.stat()
     return str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+
+
+def _place_light_slot(page: Image.Image, product: Image.Image, slot: LightSlot,
+                      output_size: tuple[int, int]) -> Image.Image:
+    x0, y0, x1, y1 = slot.box
+    # Keep the cover crop and single native matte blend independent of the
+    # canvas size. Only the portion affected by this product needs resampling.
+    plate = ImageOps.fit(product, (x1 - x0, y1 - y0), method=Image.Resampling.LANCZOS)
+    patch = slot.patch
+    native = (patch.native if patch else page).copy()
+    native.paste(plate, patch.paste_at if patch else (x0, y0), slot.alpha.crop(slot.box))
+    if patch is None:
+        return native if native.size == output_size else fit_contain(native, output_size).convert("RGB")
+    resized = _resize_contained(native, patch.size, patch.sharpen)
+    result = page.copy()
+    result.paste(resized.crop(patch.crop), patch.destination)
+    return result
 
 
 def compose(
@@ -2683,15 +2711,7 @@ def compose(
             background = fit_cover(product, output_size)
             result = _apply_overlay(background, None, preserve_logo_pill=preserve_logo_pill, outline_strength=outline_strength, _layers=layers)
         elif isinstance(mapped_slot, LightSlot):
-            x0, y0, x1, y1 = mapped_slot.box
-            # Crop before scaling so extreme product aspect ratios cannot
-            # allocate a huge off-canvas image. Bleed never widens the mask.
-            plate = ImageOps.fit(product, (x1 - x0, y1 - y0), method=Image.Resampling.LANCZOS)
-            page = template_page.copy()
-            page.paste(plate, (x0, y0), mapped_slot.alpha.crop(mapped_slot.box))
-            if source_size != output_size:
-                page = fit_contain(page, output_size)
-            result = page.convert("RGB")
+            result = _place_light_slot(template_page, product, mapped_slot, output_size)
         else:
             result = _place_cutout(template_page, product=product, detected=mapped_slot)
         # Apply the detail pass after product compositing so both the preserved
