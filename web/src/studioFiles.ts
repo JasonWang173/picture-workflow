@@ -131,7 +131,8 @@ async function readDroppedFolder(directory: FileSystemDirectoryEntry): Promise<S
 
 export async function droppedStudioInputs(data: DataTransfer, remaining: number, limits?: StudioLimits) {
   type Item = DataTransferItem & { getAsFileSystemHandle?: () => Promise<Folder | LocalFile | null> }
-  const files = Array.from(data.files)
+  const files = data.files.length ? Array.from(data.files)
+    : Array.from(data.items || []).filter(item => item.kind === 'file').map(item => item.getAsFile?.()).filter((f): f is File => !!f)
   if (isDesktopApp()) {
     const entries = await resolveDesktopDrop(files, supportedStudioExtensions)
     return collectDesktopInputs(entries, remaining, limits, files)

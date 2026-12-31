@@ -103,7 +103,7 @@ function createFileBridge({ trashItem, io = fs } = {}) {
   const dirs = new Map()
 
   async function inspect(value, directory, stat, { resolveCanonical = false, allowDriveRoot = false } = {}) {
-    const absolute = localPath(value, { allowDriveRoot })
+    const absolute = localPath(value, { allowDriveRoot: allowDriveRoot || resolveCanonical })
     stat ??= await io.lstat(absolute)
     if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())) {
       throw new Error('禁止访问符号链接或无效的文件类型')
@@ -133,7 +133,7 @@ function createFileBridge({ trashItem, io = fs } = {}) {
     const selected = new Map()
     const result = []
     async function visit(value, prefix, dropIndex, isDirectory, nested = false) {
-      const absolute = localPath(value)
+      const absolute = localPath(value, { allowDriveRoot: !nested })
       const stat = isDirectory === undefined ? await io.lstat(absolute) : undefined
       if (isDirectory ?? stat.isDirectory()) {
         const dir = await inspect(absolute, true, stat, { resolveCanonical: !nested })
@@ -158,6 +158,7 @@ function createFileBridge({ trashItem, io = fs } = {}) {
       }
       if (!accept(absolute) || selected.has(key(absolute))) return
       const entry = await inspect(absolute, false, stat, { resolveCanonical: !nested })
+      if (selected.has(key(entry.absolute))) return
       selected.set(key(entry.absolute), entry)
       const name = path.basename(entry.absolute)
       result.push({
@@ -390,19 +391,29 @@ function createFileBridge({ trashItem, io = fs } = {}) {
       const prior = await existing(target)
       if (prior && prior !== original?.absolute) throw new Error(conflict)
       let oldPath = original?.absolute
+      let oldEntry = original
       if (original) {
         const current = await inspect(oldPath, false)
         assertSame(current.stat, original.stat)
       }
       if (oldPath && key(target) === key(oldPath)) {
-        oldPath = await moveAside(oldPath, 'old', () => moveToVacant(tmp, target))
+        oldPath = await moveAside(oldPath, 'old', async backup => {
+          const movedOld = await inspect(backup, false)
+          if (movedOld.stat.size !== original.stat.size || movedOld.stat.mtimeMs !== original.stat.mtimeMs) {
+            throw new Error(modified)
+          }
+          oldEntry = movedOld
+          await moveToVacant(tmp, target)
+        })
       } else {
         await moveToVacant(tmp, target)
       }
       committed = true
       if (original) files.delete(key(original.absolute))
-      remember({ absolute: target, stat: staged.stat })
-      const retired = original ? await retire(original, oldPath, trash) : {}
+      const published = await inspect(target, false)
+      if (published.stat.size === staged.stat.size) remember(published)
+      else remember({ absolute: target, stat: staged.stat })
+      const retired = oldEntry ? await retire(oldEntry, oldPath, trash) : {}
       return { targetPath: target, ...retired }
     } finally {
       if (!committed) await io.unlink(tmp).catch(error => { if (error.code !== 'ENOENT') throw error })
@@ -444,7 +455,9 @@ function createFileBridge({ trashItem, io = fs } = {}) {
       if (await existing(target)) throw new Error(conflict)
       await moveToVacant(tmp, target)
       committed = true
-      remember({ absolute: target, stat: staged.stat })
+      const copied = await inspect(target, false)
+      if (copied.stat.size === staged.stat.size) remember(copied)
+      else remember({ absolute: target, stat: staged.stat })
       return { targetPath: target }
     } catch (error) {
       if (error.code !== 'EEXIST') createdTmp = true

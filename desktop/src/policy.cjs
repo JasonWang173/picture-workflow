@@ -25,9 +25,10 @@ function trustedSender(event, contents, origin) {
 
 function windowBounds(saved, displays, primary) {
   const { x, y, width, height } = saved
+  const dwmPad = 12
   if ([x, y, width, height].every(Number.isInteger) && width >= 1024 && height >= 680 &&
-      displays.some(({ workArea: area }) => x >= area.x && y >= area.y &&
-        x + width <= area.x + area.width && y + height <= area.y + area.height)) {
+      displays.some(({ workArea: area }) => x >= area.x - dwmPad && y >= area.y - dwmPad &&
+        x + width <= area.x + area.width + dwmPad && y + height <= area.y + area.height + dwmPad)) {
     return { x, y, width, height }
   }
   return { width: Math.min(1440, primary.width), height: Math.min(900, primary.height) }

@@ -109,7 +109,8 @@ export async function selectedMedia(listing: FolderListing, paths: string[]): Pr
 // the location of the picker, but does not itself authorize its parent.
 export async function droppedMedia(data: DataTransfer, root?: Folder) {
   type Item = DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemFileHandle | Folder | null> }
-  const files = Array.from(data.files)
+  const files = data.files.length ? Array.from(data.files)
+    : Array.from(data.items || []).filter(item => item.kind === 'file').map(item => item.getAsFile?.()).filter((f): f is File => !!f)
   if (isDesktopApp()) {
     const picked = await resolveDesktopDrop(files, mediaExtensions)
     return Promise.all(picked.map(meta => nativeInput(meta, files)))

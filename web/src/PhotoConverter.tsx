@@ -185,6 +185,12 @@ export function PhotoConverter({ account, onClose, criticalRef, workbenchBusy, o
       .catch(() => { if (alive.current) setError('转换器配置读取失败，请关闭后重试') })
     return () => { alive.current = false }
   }, [])
+  useEffect(() => {
+    if (!locked) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [locked])
 
   const addFiles = (incoming: File[]) => {
     if (locked || !incoming.length) return

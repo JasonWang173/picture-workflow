@@ -114,9 +114,13 @@ function setupNavigation(win, start, checkForUpdates, writes) {
       { label: '退出', role: 'quit' },
     ] },
     { label: '编辑', submenu: [
-      { role: 'undo', label: '撤销' }, { role: 'redo', label: '重做' }, { type: 'separator' },
-      { role: 'cut', label: '剪切' }, { role: 'copy', label: '复制' }, { role: 'paste', label: '粘贴' },
-      { role: 'selectAll', label: '全选' },
+      { role: 'undo', label: '撤销', registerAccelerator: false },
+      { role: 'redo', label: '重做', registerAccelerator: false },
+      { type: 'separator' },
+      { role: 'cut', label: '剪切', registerAccelerator: false },
+      { role: 'copy', label: '复制', registerAccelerator: false },
+      { role: 'paste', label: '粘贴', registerAccelerator: false },
+      { role: 'selectAll', label: '全选', registerAccelerator: false },
     ] },
     { label: '视图', submenu: [
       { label: '放大', role: 'zoomIn', accelerator: 'Ctrl+=' },
