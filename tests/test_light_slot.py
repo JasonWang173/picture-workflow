@@ -51,6 +51,64 @@ class LightSlotTest(unittest.TestCase):
                 self.assertEqual(int(actual[np.asarray(opening) == 255].max()), 0)
                 self.assertLessEqual(int(error.max()), 25)
 
+    @staticmethod
+    def jpeg_panel(radius, rule=0):
+        size = (640, 420)
+
+        def mask(pad):
+            high = Image.new("L", (2560, 1680))
+            ImageDraw.Draw(high).rounded_rectangle(
+                ((210 - pad) * 4, (45 - pad) * 4, (577 + pad) * 4 - 1, (385 + pad) * 4 - 1),
+                radius=(radius + pad) * 4, fill=255)
+            return high.resize(size, Image.Resampling.BOX)
+
+        # Multiple backing colours give different chroma bleed on each side.
+        page = Image.new("RGB", size, (218, 67, 28))
+        draw = ImageDraw.Draw(page)
+        draw.polygon(((0, 0), (400, 0), (0, 450)), fill=(247, 121, 42))
+        draw.polygon(((390, 0), (650, 0), (650, 300)), fill=(186, 8, 25))
+        draw.polygon(((390, 420), (650, 420), (650, 150)), fill=(214, 1, 12))
+        shadow = mask(rule + 8 if rule else 0).filter(ImageFilter.GaussianBlur(7)).point(lambda x: x // 4)
+        page.paste((12, 6, 4), (3, 4, 643, 424), shadow)
+        if rule:
+            page.paste("white", (0, 0, *size), mask(rule + 8))
+            page.paste((35, 35, 35), (0, 0, *size), mask(rule))
+        opening = mask(0)
+        page.paste((254, 254, 254), (0, 0, *size), opening)
+        if rule:
+            badge = (180, 170, 252, 224)
+            draw.ellipse(badge, fill=(22, 142, 211))
+            draw.rectangle((200, 181, 232, 200), fill="white")
+            ImageDraw.Draw(opening).ellipse(badge, fill=0)
+        return page, np.asarray(opening)
+
+    def test_jpeg_ringing_leaves_no_bright_components_or_interior_grey_holes(self):
+        for radius in (10, 26):
+            page, opening = self.jpeg_panel(radius)
+            for quality, sampling in ((85, 0), (85, 2), (88, 1), (90, 2), (92, 0), (92, 2)):
+                with self.subTest(radius=radius, quality=quality, subsampling=sampling):
+                    # Upload names need not reflect the actual decoder.
+                    page.save(self.template, format="JPEG", quality=quality, subsampling=sampling)
+                    with Image.open(self.template) as decoded:
+                        original = np.asarray(decoded.convert("RGB"))
+                    actual = np.asarray(self.compose())
+                    self.assertTrue(np.array_equal(actual[opening == 0], original[opening == 0]))
+                    # Count every pixel, including isolated holes missed by a percentile.
+                    self.assertLess(int(actual[opening > 0].min(axis=1).max()), 200)
+                    self.assertLess(int(actual[opening == 255].min(axis=1).max()), 64)
+
+    def test_jpeg_ring_does_not_cross_a_divider_or_white_lettered_badge(self):
+        for rule in (1, 2):
+            page, opening = self.jpeg_panel(26, rule)
+            for quality, sampling in ((85, 2), (88, 1), (92, 0)):
+                with self.subTest(rule=rule, quality=quality, subsampling=sampling):
+                    page.save(self.template, format="JPEG", quality=quality, subsampling=sampling)
+                    with Image.open(self.template) as decoded:
+                        original = np.asarray(decoded.convert("RGB"))
+                    actual = np.asarray(self.compose())
+                    self.assertTrue(np.array_equal(actual[opening == 0], original[opening == 0]))
+                    self.assertEqual(int(actual[90:340, 270:540].max()), 0)
+
     def test_three_pixel_mix_and_isolated_highlight_in_the_shadow(self):
         _, _, mask = self.rounded_panel("white")
         mask = mask.filter(ImageFilter.GaussianBlur(.7))

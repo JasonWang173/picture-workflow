@@ -56,7 +56,22 @@ def light_patch(page: Image.Image, slot: LightSlot, size: tuple[int, int]) -> Li
                       (width, height), scale < .98, (crop_x0, crop_y0, crop_x1, crop_y1), destination)
 
 
-def _fit_panel(flat: np.ndarray, pixels: np.ndarray, matte: np.ndarray, pad: int, search: int):
+def _bridge_jpeg_gaps(flat, pixels, matte, pad):
+    """Bridge one or two near-matte samples along the detected side normals."""
+    for turn in range(4):
+        band = np.rot90(flat, turn)[:, pad - 5:pad + 16]
+        colors = np.rot90(pixels, turn)[:, pad - 5:pad + 16, :3]
+        # Only join strict matches, never cross a contrasting separator.
+        for gap in (1, 2):
+            y, x = np.nonzero(band[:, :-(gap + 1)] & band[:, gap + 1:] & ~band[:, 1:-gap])
+            inside = x[:, None] + np.arange(1, gap + 1)
+            values = colors[y[:, None], inside]
+            delta = values - matte
+            noise = (np.max(abs(delta), axis=(1, 2)) < 16) & (np.max(np.abs(delta.mean(axis=2)), axis=1) <= 10)
+            band[y[noise, None], inside[noise]] = 255
+
+
+def _fit_panel(flat: np.ndarray, pixels: np.ndarray, matte: np.ndarray, pad: int, search: int, jpeg=False):
     """Find the first break in the matte going outwards, even inside a rim."""
     sides = []
     for turn in range(4):
@@ -82,26 +97,70 @@ def _fit_panel(flat: np.ndarray, pixels: np.ndarray, matte: np.ndarray, pad: int
     # from the corner. Fit the common radius without trusting a single corner.
     depth = min(panel.shape) // 8
     offsets = []
-    for corner in (panel, panel[::-1], panel[:, ::-1], panel[::-1, ::-1]):
-        breaks = np.flatnonzero(corner.diagonal()[:depth] == 0)
-        offsets.append(int(breaks[-1]) + 1 if breaks.size else 0)
+    colors = pixels[top:bottom, left:right, :3]
+    for sy, sx in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+        corner = panel[::sy, ::sx]
+        breaks = corner.diagonal()[:depth] == 0
+        # Ignore isolated near-matte JPEG ringing after entering the panel.
+        # A genuine separator still breaks the adjacent parallel scan lines.
+        if jpeg:
+            k = np.flatnonzero(breaks[2:]) + 2
+            shifts = np.arange(-2, 3)[:, None]
+            support = np.count_nonzero(corner[k + shifts, k - shifts], axis=0)
+            distance = np.max(abs(colors[::sy, ::sx][k, k] - matte), axis=1)
+            entered = (corner[k - 1, k - 1] | corner[k - 2, k - 2]) > 0
+            noise = (support >= 3) & (distance <= 24) & entered
+            breaks[k[noise]] = False
+        offsets.append(depth - int(np.argmax(breaks[::-1])) if breaks.any() else 0)
     offset = float(np.median(offsets))
     if offset >= depth - 1 or np.count_nonzero(abs(np.array(offsets) - offset) <= 1.5) < 3:
         return None
     return (left, top, right, bottom), round(offset / (1 - 2 ** -.5))
 
 
-def _recover_transition(pixels, matte, alpha, bounds, radius, bleed):
+def _repair_jpeg_holes(alpha, pixels, matte, y, x):
+    """Check only the inside edge within one subsampled JPEG block."""
+    diff = pixels[y, x, :3] - matte
+    # Chroma can ring further than luminance. Require both a close colour
+    # and a majority of neighbours already connected to the centre.
+    close = (np.max(abs(diff), axis=1) <= 36) & (abs(diff @ [.299, .587, .114]) <= 21)
+    for _ in range(2):
+        support = sum((alpha[y + j, x + i] > 0).astype(np.uint8)
+                      for i in (-2, 0, 2) for j in (-2, 0, 2) if i or j)
+        adjacent = alpha[y - 1, x] | alpha[y + 1, x] | alpha[y, x - 1] | alpha[y, x + 1]
+        holes = close & (support >= 5) & (adjacent > 0)
+        alpha[y[holes], x[holes]] = 255
+
+
+def _matte_projection(current, outside, matte):
+    direction = matte - outside
+    contrast = np.sum(direction ** 2, axis=1)
+    delta = current - outside
+    coverage = np.sum(delta * direction, axis=1) / np.maximum(contrast, 1)
+    residual = np.linalg.norm(delta - coverage[:, None] * direction, axis=1)
+    return contrast, coverage, residual
+
+
+def _recover_transition(pixels, matte, alpha, bounds, radius, bleed, jpeg=False):
     """Solve C = a*matte + (1-a)*outside on a narrow band of the fitted arc."""
     left, top, right, bottom = bounds
     shell = Image.new("L", (alpha.shape[1], alpha.shape[0]))
     draw = ImageDraw.Draw(shell)
-    for delta, value in ((3, 255), (-3, 0)):
+    rings = ((3, 1), (0, 2), (-3, 3), (-16, 0)) if jpeg else ((3, 1), (-3, 0))
+    for delta, value in rings:
         # Allow one pixel of rounding error on the arc, within the same
         # outer straight limits. The measured colours decide actual coverage.
         draw.rounded_rectangle((left - delta, top - delta, right - 1 + delta, bottom - 1 + delta),
-                               radius=max(0, radius + delta - (1 if value else 0)), fill=value)
-    ys, xs = np.nonzero((np.asarray(shell) > 0) & (alpha == 0))
+                               radius=max(0, radius + delta - (1 if delta > 0 else 0)), fill=value)
+    bands = np.asarray(shell)
+    ys, xs = np.nonzero((bands > 0) & (alpha == 0))
+    if jpeg:
+        interior = bands[ys, xs] >= 2
+        _repair_jpeg_holes(alpha, pixels, matte, ys[interior], xs[interior])
+        # The wider inside search never extends the three-pixel blend.
+        edge = (bands[ys, xs] < 3) & (alpha[ys, xs] == 0)
+        ys, xs = ys[edge], xs[edge]
+    del bands, shell
     if not len(xs):
         return
     # Closest point on the rounded rectangle's inner box gives its normal.
@@ -128,20 +187,41 @@ def _recover_transition(pixels, matte, alpha, bounds, radius, bleed):
     rim = np.max(abs(far - matte), axis=1) <= 12
     divider = rim & (np.max(abs(adjacent - matte), axis=1) > 60)
     outside[divider] = adjacent[divider]
-    direction = matte - outside
-    contrast = np.sum(direction ** 2, axis=1)
     current = pixels[ys, xs, :3].astype(np.float32)
-    delta = current - outside
-    coverage = np.sum(delta * direction, axis=1) / np.maximum(contrast, 1)
-    residual = np.linalg.norm(delta - coverage[:, None] * direction, axis=1)
+    contrast, coverage, residual = _matte_projection(current, outside, matte)
     inward = np.max(abs(sample(-1) - matte), axis=1)
     outward = np.max(abs(adjacent - matte), axis=1)
     distance = np.max(abs(current - matte), axis=1)
-    valid = ((alpha[coordinates(-4)] > 0) & (contrast >= 24 ** 2)
+    connected = alpha[coordinates(-4)] > 0
+    if jpeg:
+        path = ((inward <= 26) & (np.max(abs(sample(-2) - matte), axis=1) <= 24)
+                & (np.max(abs(sample(-3) - matte), axis=1) <= 24))
+        connected |= path & (np.max(abs(sample(-4) - matte), axis=1) <= 24) & (alpha[coordinates(-5)] > 0)
+    valid = (connected & (contrast >= 24 ** 2)
              & (coverage >= .08) & (coverage <= 1.02)
              & (residual <= 10 + .14 * np.sqrt(contrast))
              & (stable | divider | (distance <= 18) | ((distance <= 60) & (outward >= distance + 45)))
              & (inward <= distance + 8) & (outward >= distance - 8))
+    if jpeg:
+        along_x = np.bincount(xs[valid], minlength=alpha.shape[1])
+        along_y = np.bincount(ys[valid], minlength=alpha.shape[0])
+        straight = (((dy == 0) & (along_x[xs] >= .6 * (bottom - top)))
+                    | ((dx == 0) & (along_y[ys] >= .6 * (right - left))))
+        # A near tap can still be white. Retry against the far backing only
+        # along a continuous matte path. Require strong side support for a
+        # less certain blend on a changing shadow.
+        retry = (~valid | (~stable & (contrast < 80 ** 2))) & ~rim & path & connected
+        strength, blend, error = _matte_projection(current, far, matte)
+        light = (distance <= 60) & (blend >= .68)
+        gradient = straight & (outward >= distance + 24) & (blend >= .60)
+        retry &= ((strength >= 80 ** 2) & (blend <= 1.04)
+                  & (error <= 12 + .08 * np.sqrt(strength)) & (light | gradient))
+        outside[retry] = far[retry]
+        coverage[retry] = blend[retry]
+        valid |= retry
+        # Subsampling bleeds chroma into a shadow with little or no white
+        # coverage. Leave ambiguous low-coverage shadow samples untouched.
+        valid &= (coverage >= .25) | divider | (distance < 150) | straight
     # A bright decoration crossing the shadow can resemble an extra pixel
     # of coverage. Beyond a fitted side, require support along that side.
     for pos, start, end, span in ((xs, left, right, bottom - top), (ys, top, bottom, right - left)):
@@ -194,7 +274,10 @@ def prepare_light_slot(template: Image.Image, detected) -> tuple[Image.Image, Li
     tolerance = 6 if np.all(samples == matte) else 10
     lower, upper = (matte - tolerance).tolist(), (matte + tolerance).tolist()
     flat = cv2.inRange(pixels, (*lower, 255), (*upper, 255))
-    fitted = _fit_panel(flat, pixels, matte, pad, max(6, round(short * .04)))
+    jpeg = template.format == "JPEG"
+    if jpeg:
+        _bridge_jpeg_gaps(flat, pixels, matte, pad)
+    fitted = _fit_panel(flat, pixels, matte, pad, max(6, round(short * .04)), jpeg)
     if fitted is None:
         return None
     bounds, radius = fitted
@@ -211,7 +294,7 @@ def prepare_light_slot(template: Image.Image, detected) -> tuple[Image.Image, Li
     if area < .88 * (right - left) * (bottom - top):
         return None
     alpha = cv2.compare(flat, 128, cv2.CMP_EQ)
-    _recover_transition(pixels, matte, alpha, bounds, radius, bleed)
+    _recover_transition(pixels, matte, alpha, bounds, radius, bleed, jpeg)
     page = template.convert("RGB")
     page.paste(Image.fromarray(pixels), region[:2])
     opening = Image.new("L", template.size)

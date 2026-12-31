@@ -43,7 +43,10 @@ def _open_template(path: str | Path) -> Image.Image:
     """Open a template without flattening its native PNG transparency."""
     with Image.open(path) as image:
         _validate_input_image(image)
-        return image.convert("RGBA")
+        template = image.convert("RGBA")
+        # Keep the decoder's format for JPEG-specific panel calibration.
+        template.format = image.format
+        return template
 
 
 def _has_transparency(image: Image.Image) -> bool:
