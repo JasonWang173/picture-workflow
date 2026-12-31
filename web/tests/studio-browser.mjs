@@ -78,7 +78,7 @@ export async function runStudioBrowser(t, exercise, widths, withApp = false) {
   })
   const editorCode = result.output[0].code
   const cssFiles = Object.fromEntries(
-    ['styles', 'loginScreen', 'idleHistoryWall', 'naming', 'templateStudio', 'posterDesigner', 'posterBatch', 'styles/liquidGlass', 'namingGlass'].map(name => [
+    ['styles', 'loginScreen', 'idleHistoryWall', 'naming', 'templateStudio', 'posterDesigner', 'posterBatch', 'studioDraw', 'styles/liquidGlass', 'namingGlass'].map(name => [
       `/css/${name}.css`,
       readFileSync(fileURLToPath(new URL(`../src/${name}.css`, import.meta.url)), 'utf8'),
     ]),

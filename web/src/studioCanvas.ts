@@ -9,6 +9,7 @@
 import {
   ANCHOR_COORDS,
   orderedLayers,
+  hasCutout,
   clamp,
   round2,
   type AnchorPoint,
@@ -17,6 +18,8 @@ import {
   type TextLayer,
   type WatermarkLayer,
 } from './studioRecipe'
+
+import { drawShapeLayer } from './studioShapes'
 
 export interface StudioFontInfo {
   id: string
@@ -38,7 +41,7 @@ export interface CanvasHitBox {
   naturalWidth?: number
   naturalHeight?: number
   locked?: boolean
-  kind: 'watermark' | 'text'
+  kind: 'watermark' | 'text' | 'shape'
   id: string
   x: number
   y: number
@@ -254,7 +257,7 @@ export function inverseAnchorOffset(
   kind: CanvasHitBox['kind'] = 'text',
 ): { offset_x_pct: number; offset_y_pct: number } {
   const [ax, ay] = ANCHOR_COORDS[anchor]
-  const { width, height } = rotation ? computeRotatedBounds(elemW, elemH, rotation) : { width: elemW, height: elemH }
+  const { width, height } = rotation && kind !== 'shape' ? computeRotatedBounds(elemW, elemH, rotation) : { width: elemW, height: elemH }
   // Watermark hit boxes are centered on the stamp, while text origins are rounded.
   const gap = (delta: number) => kind === 'watermark' ? delta / 2 : roundPx(delta / 2)
   const x = targetX - gap(width - elemW)
@@ -829,6 +832,21 @@ export interface RenderPreviewResult {
   renderScale: number
 }
 
+// Rendering is synchronous. Share a bounded scratch surface across previews and
+// thumbnails, never a cached image of the previous source or edited layers.
+let cutoutSurface: HTMLCanvasElement | undefined
+function previewContext(canvas: HTMLCanvasElement, cutout: boolean) {
+  // At 100–150% a large photo already occupies the full display surface.
+  // Composite in-place there instead of retaining a second full-size bitmap.
+  if (!cutout || canvas.width * canvas.height > 4096 * 4096 || typeof document === 'undefined') {
+    return canvas.getContext('2d')
+  }
+  const surface = cutoutSurface ??= document.createElement('canvas')
+  if (surface.width !== canvas.width) surface.width = canvas.width
+  if (surface.height !== canvas.height) surface.height = canvas.height
+  return surface.getContext('2d') ?? canvas.getContext('2d')
+}
+
 export function renderStudioPreviewCanvas(options: RenderPreviewOptions): RenderPreviewResult {
   const {
     canvas,
@@ -877,12 +895,17 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   if (canvas.width !== pixelW) canvas.width = pixelW
   if (canvas.height !== pixelH) canvas.height = pixelH
 
-  const ctx = canvas.getContext('2d')
+  const cutout = hasCutout(recipe)
+  const ctx = previewContext(canvas, cutout)
   const hitBoxes: CanvasHitBox[] = []
   if (!ctx) return { placement, hitBoxes, renderScale }
 
+  if (cutout) {
+    ctx.resetTransform()
+    ctx.clearRect(0, 0, pixelW, pixelH)
+  }
   ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0)
-  ctx.clearRect(0, 0, canvasW, canvasH)
+  if (!cutout) ctx.clearRect(0, 0, canvasW, canvasH)
 
   if (blank) {
     if (blank.background !== 'transparent') {
@@ -903,7 +926,7 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
     const bg = rc.background_color
     const format = recipe.compression.output_format
     const transparentPadding = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain' && bg === 'transparent'
-    const supportsAlpha = format === 'png' || format === 'webp' || (format === 'original' && (options.sourceType !== 'image/jpeg' || (transparentPadding && !recipe.compression.preserve_format)))
+    const supportsAlpha = cutout || format === 'png' || format === 'webp' || (format === 'original' && (options.sourceType !== 'image/jpeg' || (transparentPadding && !recipe.compression.preserve_format)))
     if (!supportsAlpha || (placement.mode === 'contain' && bg !== 'transparent')) {
       ctx.fillStyle = bg === 'transparent' ? '#FFFFFF' : bg
       ctx.fillRect(0, 0, canvasW, canvasH)
@@ -916,11 +939,20 @@ export function renderStudioPreviewCanvas(options: RenderPreviewOptions): Render
   const fallbackFont = (defaultFontId ? fontById.get(defaultFontId) : undefined) || fonts[0]
   for (const entry of orderedLayers(recipe)) {
     if (entry.kind === 'texts') drawTextLayers(ctx, canvasW, canvasH, [entry.layer], fontById, fallbackFont, hitBoxes)
+    else if (entry.kind === 'shapes') drawShapeLayer(ctx, canvasW, canvasH, entry.layer, fontById, fallbackFont, hitBoxes)
     else drawWatermarkLayers(ctx, canvasW, canvasH, [entry.layer], logoImages, hitBoxes)
   }
 
   // Selection handles are separate DOM elements and never become output pixels.
   if (showGuides) drawSafeGuides(ctx, canvasW, canvasH, renderScale)
+  if (cutout && ctx.canvas !== canvas) {
+    const target = canvas.getContext('2d')
+    if (target) {
+      target.resetTransform()
+      target.clearRect(0, 0, pixelW, pixelH)
+      target.drawImage(ctx.canvas, 0, 0)
+    }
+  }
 
   return { placement, hitBoxes, renderScale }
 }

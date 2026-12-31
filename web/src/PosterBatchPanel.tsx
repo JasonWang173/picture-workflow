@@ -91,7 +91,7 @@ export function PosterBatchPanel({ page, logos, presets, draft, stickers, replac
     <section>
       <h4>当前母版</h4>
       <small>{page.width}×{page.height} · {page.backgroundImage ? '背景图' : page.background === 'transparent' ? '透明底' : page.background}
-        {' · '}{page.watermarks.length} 图 / {page.texts.length} 文字</small>
+        {' · '}{page.watermarks.length} 图 / {page.texts.length} 文字{page.shapes.length > 0 && ' / ' + page.shapes.length + ' 图形'}</small>
       <select aria-label="选择海报预设" value="" onChange={e => {
         const preset = presets.find(p => p.id === e.target.value)
         if (preset) choosePreset(preset)

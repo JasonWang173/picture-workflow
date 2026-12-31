@@ -5,6 +5,7 @@ import {
 import { ANCHOR_GRID, clamp, type TextLayer, type TextOverride } from './studioRecipe'
 import { STROKE_STEPS_PER_EM, textStrokeRadius, type StudioFontInfo } from './studioCanvas'
 import { FontStatus, StudioFontLibrary } from './StudioFontLibrary'
+import { SaveTextSnippet } from './StudioTextLibrary'
 import { fontName, type FontState } from './studioFonts'
 
 import { currentStylesKey, getStyles, readStyle, type SavedStyle } from './studioStyles'
@@ -180,6 +181,7 @@ export function StudioTextPanel({ layer, fonts, defaultFontId, fontState, retryF
         <section className="studio-style-block">
           <textarea className="studio-textarea" aria-label="文字内容" placeholder="输入文字，可换行" maxLength={500}
             value={layer.content} onChange={(e) => update({ content: e.target.value })} />
+          <SaveTextSnippet layer={{ ...layer, font_id: layer.font_id || defaultFontId, stroke_size: strokeSize }} />
           <div className="studio-font-row">
             <button ref={fontButton} className="studio-font-trigger" type="button" aria-label="打开字体库"
               title={currentFont ? fontName(currentFont) : '选择字体'} onClick={() => setLibraryOpen(true)}>

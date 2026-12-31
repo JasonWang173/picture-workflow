@@ -1,5 +1,5 @@
 import { computeRotatedBounds, inverseAnchorOffset, resolveWatermarkSize, snapLayer, type CanvasHitBox } from './studioCanvas'
-import { clamp, createDefaultText, createDefaultWatermark, round2, type WatermarkLayer } from './studioRecipe'
+import { clamp, nextLayerZ, createDefaultText, createDefaultWatermark, round2, type WatermarkLayer } from './studioRecipe'
 import { duplicatePosterPage, POSTER_MAX_IMAGES, POSTER_MAX_TEXTS, type PosterDocument, type PosterPage } from './posterDesigner.ts'
 
 export type BatchFitMode = 'contain' | 'width'
@@ -121,7 +121,7 @@ function checkCount(count: number) {
 }
 
 function topIndex(page: PosterPage) {
-  return Math.max(0, ...page.watermarks.map(w => w.z_index ?? 0), ...page.texts.map(t => t.z_index ?? 1000)) + 10
+  return nextLayerZ(page)
 }
 
 function copyMaster(master: PosterPage, batchGroupId: string, slot: PosterBatchSlot, name: string) {

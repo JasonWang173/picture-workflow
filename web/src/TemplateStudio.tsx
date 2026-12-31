@@ -1,10 +1,11 @@
 import './templateStudio.css'
+import './studioDraw.css'
 import { apiFetch, type Account } from './authEvents'
 import { isDesktopApp } from './desktopBridge'
 import {
   ArrowLeft, BookmarkPlus, Crop, Download, FileOutput, FolderOpen,
   Grid2X2, History, ImagePlus, Images, Layers3, Minimize2, PanelRight, Redo2,
-  ScanLine, SplitSquareHorizontal, Stamp, Trash2, Type, Undo2, ZoomIn, ZoomOut,
+  ScanLine, Shapes, SplitSquareHorizontal, Stamp, Trash2, Type, Undo2, ZoomIn, ZoomOut,
 } from 'lucide-react'
 import {
   droppedStudioInputs, fileError, originalFormat, overwriteIssue, overwriteStudioOriginals,
@@ -16,6 +17,10 @@ import { StudioResults } from './StudioResults'
 import { StudioRecent } from './StudioRecent'
 import PosterDesigner from './PosterDesigner.tsx'
 import { StudioHandles } from './StudioHandles'
+import { StudioTextLibrary } from './StudioTextLibrary'
+import { StudioShapePanel } from './StudioShapePanel'
+import { useStudioDrawing } from './StudioDrawingCanvas'
+import { MAX_SHAPES } from './studioShapes'
 import { isTextEntryElement, transformLayer, watermarkHeight, type LayerHandle, type Layer } from './studioTransform'
 import { StudioWatermarkPanel } from './StudioWatermarkPanel'
 import { CropFrame, CropPanel } from './StudioCrop'
@@ -71,7 +76,7 @@ import {
   editStudio,
   applyStudioRecipe,
   copyImageSettings,
-  moveStudioLayer,
+  moveStudioLayer, stackFor, layerStacks, nextLayerZ, fontLayers, renderedFormat, type LayerStack,
   removeStudioLayer,
   type StudioEditState,
   pushHistory,
@@ -129,7 +134,7 @@ import {
 
 const tools = [
   ['recipes', '配方', Layers3], ['resize_crop', '裁剪', Crop], ['texts', '文字', Type],
-  ['watermarks', '水印', Stamp], ['layers', '图层', Grid2X2], ['compression', '文件', FileOutput],
+  ['shapes', '画图', Shapes], ['watermarks', '水印', Stamp], ['layers', '图层', Grid2X2], ['compression', '文件', FileOutput],
 ] as const
 type CategoryTab = typeof tools[number][0]
 type WriteReceipt = { stage: WriteStage; original: string; target: string; warning?: string }
@@ -222,7 +227,7 @@ export default function TemplateStudio({
   const [inlineEdit, setInlineEdit] = useState<{ id: string; value: string; start: typeof history } | null>(null)
   const [activeWmId, setActiveWmId] = useState<string | null>(null)
   const [activeTxtId, setActiveTxtId] = useState<string | null>(null)
-  const [selectedCanvasLayer, setSelectedCanvasLayer] = useState<{ kind: 'watermark' | 'text'; id: string } | null>(null)
+  const [selectedCanvasLayer, setSelectedCanvasLayer] = useState<{ kind: CanvasHitBox['kind']; id: string } | null>(null)
   const [copyOpen, setCopyOpen] = useState(false)
   const [snapping, setSnapping] = useState(true)
   const [guides, setGuides] = useState<{ x?: number; y?: number }>({})
@@ -334,7 +339,7 @@ export default function TemplateStudio({
   const hitBoxesRef = useRef<CanvasHitBox[]>([])
   const placementRef = useRef<ImagePlacement | null>(null)
   const dragStateRef = useRef<{
-    kind: 'watermark' | 'text' | 'crop'
+    kind: CanvasHitBox['kind'] | 'crop'
     id?: string
     anchor?: AnchorPoint
     handle?: LayerHandle
@@ -507,15 +512,14 @@ export default function TemplateStudio({
   }, [])
   useEffect(() => {
     if (!open) return
-    for (const layer of effectiveRecipe.texts) {
-      if (!layer.enabled) continue
+    for (const layer of fontLayers(effectiveRecipe)) {
       const info = fonts.find(font => font.id === layer.font_id) || fonts.find(font => font.id === defaultFontId)
       if (!info || requestedFonts.current.has(info.id)) continue
       loadFont(info)
     }
-  }, [open, effectiveRecipe.texts, fonts, defaultFontId, loadFont])
+  }, [open, effectiveRecipe, fonts, defaultFontId, loadFont])
   const failedFont = fonts.find(font => fontStates[font.id] === 'failed'
-    && effectiveRecipe.texts.some(layer => layer.enabled && (layer.font_id || defaultFontId) === font.id))
+    && fontLayers(effectiveRecipe).some(layer => (layer.font_id || defaultFontId) === font.id))
 
   // Ensure any referenced public logo image is loaded for canvas compositing
   useEffect(() => {
@@ -617,7 +621,7 @@ export default function TemplateStudio({
     })
     const clipped = result.hitBoxes.find(box => box.overflow)
     setCanvasWarning(clipped
-      ? (clipped.kind === 'text' ? '文字' : '水印') + '可能超出画布，请调整大小或位置，使用成品预览检查边缘。'
+      ? (clipped.kind === 'text' ? '文字' : clipped.kind === 'shape' ? '图形' : '水印') + '可能超出画布，请调整大小或位置，使用成品预览检查边缘。'
       : zoomPct !== 'fit' && result.renderScale < Math.min(1, zoomPct / 100) ? '大图编辑预览已缩小，可用成品预览核对原像素。' : '')
     setLayerBox(result.hitBoxes.find((box) => box.kind === selectedCanvasLayer?.kind && box.id === selectedCanvasLayer.id) ?? null)
     hitBoxesRef.current = result.hitBoxes
@@ -672,8 +676,8 @@ export default function TemplateStudio({
     commitEdit(prev => edit(prev, { texts: { [id]: patch } }), combine)
   }
 
-  const canAdd = (kind: 'texts' | 'watermarks') => {
-    const limit = kind === 'texts' ? 24 : 16
+  const canAdd = (kind: LayerStack) => {
+    const limit = kind === 'shapes' ? MAX_SHAPES : kind === 'texts' ? 24 : 16
     const shared = baseRecipe[kind].length
     if (perImageMode) return effectiveRecipe[kind].length < limit
     return shared < limit && queue.every(item =>
@@ -685,6 +689,8 @@ export default function TemplateStudio({
       return
     }
     const { id, ...values } = wm
+    // Place new content above a cutout without changing legacy photo-only stacks.
+    if (effectiveRecipe.shapes.length) values.z_index = nextLayerZ(effectiveRecipe)
     commitEdit(prev => edit(prev, { watermarks: { [id]: { ...values, added: true } } }))
     setActiveWmId(id)
     setHandlesHidden(false)
@@ -700,6 +706,15 @@ export default function TemplateStudio({
     setSelectedCanvasLayer({ kind: 'watermark', id })
     setShowOriginal(false)
     setBatchViewOpen(false)
+  }
+
+  const selectShape = (id: string | null) => {
+    setSelectedCanvasLayer(id ? { kind: 'shape', id } : null)
+    setDrawerOpen(true)
+    setHandlesHidden(false)
+    setShowOriginal(false)
+    setBatchViewOpen(false)
+    preview.close()
   }
 
   const selectText = (id: string) => {
@@ -721,6 +736,7 @@ export default function TemplateStudio({
       font_id: regular?.id || defaultFontId || 'noto-sans-sc-regular',
       offset_y_pct: (effectiveRecipe.texts.length % 4) * 12,
       ...style,
+      ...(effectiveRecipe.shapes.length && { z_index: nextLayerZ(effectiveRecipe) }),
     })
     const { id, ...values } = layer
     commitEdit(prev => edit(prev, { texts: { [id]: { ...values, added: true } } }))
@@ -740,7 +756,7 @@ export default function TemplateStudio({
   const removeSelected = useCallback(() => {
     if (!selectedCanvasLayer) return
     const { kind, id } = selectedCanvasLayer
-    const group = kind === 'text' ? 'texts' : 'watermarks'
+    const group = stackFor[kind]
     const layer = effectiveRecipe[group].find(item => item.id === id)
     if (!layer || layer.locked) return
     commitEdit(prev => removeStudioLayer(prev, selectedUid, perImageMode, group, id))
@@ -950,12 +966,12 @@ export default function TemplateStudio({
       }
     } else {
       setHandlesHidden(true)
-      if (selectedCanvasLayer?.kind === 'watermark') setSelectedCanvasLayer(null)
+      if (selectedCanvasLayer?.kind !== 'text') setSelectedCanvasLayer(null)
     }
   }
 
   const startLayerTransform = (event: ReactPointerEvent<HTMLButtonElement>, handle: LayerHandle) => {
-    const layer = layerBox?.kind === 'text' ? activeTxt : activeWm
+    const layer = layerBox?.kind === 'text' ? activeTxt : layerBox?.kind === 'shape' ? activeShape : activeWm
     if (!layerBox || !layer || layer.locked || !canvasRef.current || !event.isPrimary || event.button !== 0) return
     event.preventDefault()
     const pt = pointerToLogical(event)
@@ -993,7 +1009,7 @@ export default function TemplateStudio({
         shift: event.shiftKey, fonts, defaultFontId })
       const changes: ImageOverride = drag.kind === 'watermark'
         ? { watermarks: { [drag.id]: { mode: 'single', ...patch } } }
-        : { texts: { [drag.id]: patch } }
+        : { [stackFor[drag.original.box.kind]]: { [drag.id]: patch } }
       setHistory(h => replaceHistoryPresent(h, edit(h.present, changes)))
       return
     }
@@ -1026,7 +1042,7 @@ export default function TemplateStudio({
         drag.rotation,
         drag.kind,
       )
-      const key = drag.kind === 'watermark' ? 'watermarks' : 'texts'
+      const key = stackFor[drag.kind]
       const patch = { [key]: { [drag.id]: {
         ...(key === 'watermarks' && { mode: 'single' }), anchor: drag.anchor, ...nextOffsets,
       } } }
@@ -1042,6 +1058,7 @@ export default function TemplateStudio({
       if (!drag.handle && drag.id && event.type !== 'pointercancel') {
         if (drag.kind === 'text') selectText(drag.id)
         if (drag.kind === 'watermark') selectWatermark(drag.id)
+        if (drag.kind === 'shape') selectShape(drag.id)
       }
       try {
         event.currentTarget.releasePointerCapture(event.pointerId)
@@ -1149,9 +1166,9 @@ export default function TemplateStudio({
     const target = perImageMode ? selectedUid : null
     if (!target && overrideCount && !window.confirm('套用配方会重置这批图片的单图微调，可以撤销。继续套用吗？')) return
     if (target) {
-      for (const kind of ['texts', 'watermarks'] as const) {
+      for (const kind of layerStacks) {
         const ids = new Set([...baseRecipe[kind], ...normalized[kind]].map(layer => layer.id))
-        if (ids.size > (kind === 'texts' ? 24 : 16)) {
+        if (ids.size > (kind === 'watermarks' ? 16 : 24)) {
           setError('本图与配方的图层总数超过限制，请先精简图层。')
           return
         }
@@ -1679,15 +1696,15 @@ export default function TemplateStudio({
     saveAllOpen, namingQueue.length, batchStatus?.expected_count])
   const targetFor = useCallback((source: StudioQueueImage, index: number) =>
     targetName(source.file.name, index, {
-      ...namingRule, format: editState.overrides[source.uid]?.compression?.output_format ?? namingRule.format,
-    }), [namingRule, editState.overrides])
+      ...namingRule, format: renderedFormat(baseRecipe, editState.overrides[source.uid]),
+    }), [namingRule, baseRecipe, editState.overrides])
   const batchNames = useMemo(() => {
     const names = new Map<number, string>()
     for (const item of batchStatus?.items ?? []) {
       const source = queueByUid.get(batchLaunchItemsRef.current.get(item.index) ?? '')
       const rendered = renderedStates.current.get(item.index)
       if (source) names.set(item.index, rendered ? targetName(source.file.name, item.index, {
-        ...namingRule, format: rendered.override?.compression?.output_format ?? rendered.recipe.compression.output_format,
+        ...namingRule, format: renderedFormat(rendered.recipe, rendered.override),
       }) : targetFor(source, item.index))
     }
     return names
@@ -1802,6 +1819,7 @@ export default function TemplateStudio({
   const chooseTool = (tab: CategoryTab) => {
     setDrawerOpen(true)
     setCategory(tab)
+    if (tab === 'shapes') { setShowOriginal(false); preview.close() }
     setBatchViewOpen(false)
     setSelectedCanvasLayer(null)
     if (tab === 'resize_crop') {
@@ -1834,6 +1852,17 @@ export default function TemplateStudio({
   const canvasStyle = { width: Math.max(1, Math.floor(imageW * zoom)), height: Math.max(1, Math.floor(imageH * zoom)) }
   const inspecting = activeTxt && selectedCanvasLayer?.kind === 'text' && activeTxt.id === selectedCanvasLayer.id && !batchViewOpen
   const inspectingWm = activeWm && selectedCanvasLayer?.kind === 'watermark' && activeWm.id === selectedCanvasLayer.id && !batchViewOpen
+  const activeShape = selectedCanvasLayer?.kind === 'shape'
+    ? effectiveRecipe.shapes.find(s => s.id === selectedCanvasLayer.id) : undefined
+  const inspectingShape = batchViewOpen ? undefined : activeShape
+  const inspectingLayer = inspecting || inspectingWm || !!inspectingShape
+  const canDraw = canAdd('shapes')
+  const drawing = useStudioDrawing({
+    active: open && category === 'shapes' && !batchViewOpen && !serverPreview && !showOriginal,
+    target: loadedImage ? selectedItem?.uid : undefined, recipe: effectiveRecipe, width: canvasW, height: canvasH,
+    canAdd: canDraw, select: selectShape,
+    insert: ({ id, ...shape }) => commitEdit(prev => edit(prev, { shapes: { [id]: { ...shape, added: true } } })),
+  })
   const openImageWatermark = (id: string | null = null) => {
     replaceWatermarkId.current = id
     tempWmUploadRef.current?.click()
@@ -1846,13 +1875,15 @@ export default function TemplateStudio({
 
   const namingIndex = Math.max(0, namingQueue.findIndex(item => item.uid === selectedUid))
   const sample = namingQueue[namingIndex]
-  const { resize_crop: sampleCrop, compression: sampleOutput } = sample && sample !== selectedItem
+  const sampleRecipe = sample && sample !== selectedItem
     ? mergeRecipeOverride(baseRecipe, editState.overrides[sample.uid]) : effectiveRecipe
+  const { resize_crop: sampleCrop } = sampleRecipe
+  const requestedFormat = renderedFormat(sampleRecipe)
   const padded = sampleCrop.enabled && sampleCrop.mode !== 'original' && sampleCrop.fit === 'contain'
     && sampleCrop.background_color === 'transparent'
   const sampleFormat = (sample === selectedItem && measured ? measured.format
-    : sampleOutput.output_format === 'original' && sample ? outputFileFormat(sample.name) ?? 'original'
-      : sampleOutput.output_format) as StudioRecipe['compression']['output_format']
+    : requestedFormat === 'original' && sample ? outputFileFormat(sample.name) ?? 'original'
+      : requestedFormat) as StudioRecipe['compression']['output_format']
   const filenamePreview = overwriteMode ? accessTargets[0]?.targetName : previewStudioFilename(
     sample?.name || '示例.jpg', namingIndex + 1, namingQueue.length, namePrefix, namingMode, sequenceStart,
     sampleFormat, padded,
@@ -2038,7 +2069,7 @@ export default function TemplateStudio({
       </div>}
 
       {/* ---------------- Main Body ---------------- */}
-      <div className={`studio-body ${batchViewOpen && batchStatus ? 'is-review' : ''} ${drawerOpen ? '' : 'is-collapsed'} ${inspecting || inspectingWm ? 'has-inspector' : ''}`}>
+      <div className={`studio-body ${batchViewOpen && batchStatus ? 'is-review' : ''} ${drawerOpen ? '' : 'is-collapsed'} ${category === 'shapes' ? 'is-drawing' : ''} ${inspectingLayer ? 'has-inspector' : ''}`}>
         <nav className="studio-rail" aria-label="模板工坊功能分类">
           {tools.map(([tab, label, Icon]) => (
             <button key={tab} type="button"
@@ -2055,9 +2086,10 @@ export default function TemplateStudio({
           onFocusCapture={e => { drawerFocus.current = e.target }}>
           {perImageMode && category === 'recipes' &&
             <div className="studio-warning-box">套用仅影响当前图，存为配方仍保存批量设置。</div>}
+          {category === 'shapes' && drawing.panel}
           {category === 'layers' && <StudioLayers recipe={effectiveRecipe} override={currentOverride} local={perImageMode}
             snap={snapping} toggle={() => setSnapping(v => !v)}
-            select={(kind, id) => kind === 'texts' ? selectText(id) : selectWatermark(id)}
+            select={(kind, id) => kind === 'texts' ? selectText(id) : kind === 'shapes' ? selectShape(id) : selectWatermark(id)}
             lock={(kind, id, locked) => commitEdit(prev => edit(prev, { [kind]: { [id]: { locked } } }))}
             toggleVisible={(kind, id, enabled) => commitEdit(prev => edit(prev, { [kind]: { [id]: { enabled } } }))}
             remove={(kind, id) => commitEdit(prev => removeStudioLayer(prev, selectedUid, perImageMode, kind, id))}
@@ -2191,6 +2223,9 @@ export default function TemplateStudio({
               <button type="button" className="studio-btn studio-btn-ghost" onClick={() => chooseTool('layers')}>管理图层</button>
               <small>双击画布上的文字可直接编辑。</small>
             </div>
+            <StudioTextLibrary selected={activeTxt} fonts={fonts} disabled={!canAdd('texts')}
+              add={item => addText({ ...item, z_index: nextLayerZ(effectiveRecipe) })}
+              fill={content => { if (activeTxt) updateTextLayer(activeTxt.id, { content }) }} />
           </section>}
           {category === 'compression' && (
             <div className="studio-file-tools">
@@ -2206,6 +2241,7 @@ export default function TemplateStudio({
 
         {/* ---------------- Center Live Stage ---------------- */}
         <section className="studio-stage-wrap" aria-label="实时预览画布">
+          {drawing.hint}
           {/* Canvas / Batch Progress Area */}
           <div
             ref={canvasArea}
@@ -2398,13 +2434,14 @@ export default function TemplateStudio({
                     }}
                   />
                 )}
-                {(inspecting || inspectingWm) && !handlesHidden && !showOriginal && !serverPreview && layerBox && !layerBox.locked && layerBox.id === selectedCanvasLayer?.id && (
+                {drawing.overlay}
+                {inspectingLayer && !handlesHidden && !showOriginal && !serverPreview && layerBox && !layerBox.locked && layerBox.id === selectedCanvasLayer?.id && (
                   <div className="studio-text-selection" style={{
                     left: `${100 * layerBox.x / canvasW}%`, top: `${100 * layerBox.y / canvasH}%`,
                     width: `${100 * layerBox.w / canvasW}%`, height: `${100 * layerBox.h / canvasH}%`,
                     transform: `rotate(${layerBox.rotation ?? 0}deg)`,
                   }}>
-                    <StudioHandles box={layerBox} scale={zoom} label={inspectingWm ? '水印' : '文字'}
+                    <StudioHandles box={layerBox} scale={zoom} label={inspectingWm ? '水印' : inspectingShape ? '图形' : '文字'}
                       start={startLayerTransform} />
                   </div>
                 )}
@@ -2530,15 +2567,25 @@ export default function TemplateStudio({
             </div>
           )}
         </section>
-        {((inspecting && activeTxt.locked) || (inspectingWm && activeWm.locked)) &&
+        {((inspecting && activeTxt.locked) || (inspectingWm && activeWm.locked) || inspectingShape?.locked) &&
           <aside className="studio-inspector studio-locked">
             <strong>图层已锁定</strong>
             <button type="button" className="studio-btn" onClick={() => {
               if (inspecting) commitEdit(prev => edit(prev, { texts: { [activeTxt.id]: { locked: false } } }))
+              if (inspectingShape) commitEdit(prev => edit(prev, { shapes: { [inspectingShape.id]: { locked: false } } }))
               if (inspectingWm) commitEdit(prev => edit(prev, { watermarks: { [activeWm.id]: { locked: false } } }))
             }}>解锁图层</button>
             <button type="button" className="studio-btn" onClick={closeInspector}>返回</button>
           </aside>}
+        {inspectingShape && !inspectingShape.locked &&
+          <StudioShapePanel key={inspectingShape.id} layer={inspectingShape} width={canvasW} height={canvasH}
+            fonts={fonts} close={closeInspector} remove={removeSelected}
+            update={(patch, merge) => {
+              setHandlesHidden(false)
+              commitEdit(prev => edit(prev, { shapes: { [inspectingShape.id]: patch } }), merge)
+            }}
+            move={step => commitEdit(prev => moveStudioLayer(prev, selectedUid, perImageMode, 'shapes', inspectingShape.id, step))}
+            duplicate={canDraw ? () => drawing.duplicate(inspectingShape) : undefined} />}
         {inspectingWm && !activeWm.locked && (
           <StudioWatermarkPanel layer={activeWm} missing={activeWmMissingLogo} remove={removeSelected}
             heightPct={watermarkHeight(activeWm, logoImagesRef.current, canvasW, canvasH)}
@@ -2783,7 +2830,9 @@ export default function TemplateStudio({
                   {directHandoff && !preflight.issues.length
                     ? <strong>已就绪 · 共 {preflight.usable} 张 · 高清直出</strong>
                     : <strong>可处理 {preflight.usable} 张{preflight.issues.length ? ` · 需调整 ${preflight.issues.length} 张` : ' · 预检通过，体积以实际成品为准'}</strong>}
-                  {!directHandoff && !!preflight.opaquePngCount && <div className="studio-png-suggestion">
+                  {!directHandoff && preflight.hasCutout && !preflight.flattenCount &&
+                    <small>已启用透明挖空，选择「原图格式」时会自动保留为 PNG。</small>}
+                  {!directHandoff && !preflight.hasCutout && !!preflight.opaquePngCount && <div className="studio-png-suggestion">
                     <span>检测到 {preflight.opaquePngCount} 张不含透明通道的 PNG，改用高质量 JPG 渲染和传输更快，可避免 PNG 降色。
                       {preflight.opaquePngCount < preflight.usable && <small>整批切换也会填实其他图片的透明区域。</small>}
                     </span>
@@ -2792,7 +2841,7 @@ export default function TemplateStudio({
                       整批切换为 JPG</button>
                   </div>}
                   {!!preflight.flattenCount && <div className="studio-warning-box">
-                    {preflight.flattenCount} 张图片可能包含透明区域。当前 JPG 会填实底，用于叠加的海报模板建议选 PNG。
+                    {preflight.hasCutout && '包含透明挖空图形。'}{preflight.flattenCount} 张图片可能包含透明区域。当前 JPG 会填实底，用于叠加的海报模板建议选 PNG。
                     <button type="button" className="studio-btn" onClick={() => changeFormat('png')}>
                       {perImageMode ? '本图' : '整批'}切换为 PNG</button>
                   </div>}

@@ -1,13 +1,15 @@
-import { ChevronDown, ChevronUp, LockKeyhole, LockKeyholeOpen, Eye, EyeOff, Stamp, Trash2, Type, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, LockKeyhole, LockKeyholeOpen, Eye, EyeOff, Shapes, Stamp, Trash2, Type, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import {
-  orderedLayers, type ImageOverride, type StudioRecipe,
+  orderedLayers, type LayerStack as Stack, type ImageOverride, type StudioRecipe,
 } from './studioRecipe'
 
+import { shapeName } from './studioShapes'
+
 type Group = keyof ImageOverride
-type Stack = 'texts' | 'watermarks'
+
 type ImageRef = { uid: string; url: string; name: string }
-const categories = [['resize_crop', '裁剪与尺寸'], ['texts', '文字'], ['watermarks', '图片水印'], ['compression', '压缩与格式']] as const
+const categories = [['resize_crop', '裁剪与尺寸'], ['texts', '文字'], ['shapes', '图形'], ['watermarks', '图片水印'], ['compression', '压缩与格式']] as const
 
 export function StudioLayers({ recipe, override, local, poster, snap, toggle, select, lock, move, toggleVisible, remove }: {
   recipe: StudioRecipe; override?: ImageOverride; local: boolean; poster?: boolean; snap: boolean; toggle: () => void
@@ -23,14 +25,15 @@ export function StudioLayers({ recipe, override, local, poster, snap, toggle, se
       <label><input type="checkbox" checked={snap} onChange={toggle} />自动吸附</label></div>
     <small>上方图层在前。拖动时按住 Alt 可暂停对齐。</small>
     {!poster && <small>{local ? '排序只对本张生效。' : '排序应用到全部图片。编辑仅本张的图层会将该层应用到整批。'}</small>}
-    {layers.length === 0 && <p>添加文字或水印后，可以在这里调整顺序和锁定图层。</p>}
+    {layers.length === 0 && <p>添加文字、图形或水印后，可以在这里调整顺序和锁定图层。</p>}
     {layers.map((entry, i) => {
       const { kind, layer } = entry
       const id = layer.id
       const changes = override?.[kind]?.[id]
       const label = entry.kind === 'texts' ? entry.layer.content || '空文字' :
+        entry.kind === 'shapes' ? shapeName(entry.layer) :
         (poster && entry.layer.source_type === 'temp' ? '图片 ' : '水印 ') + (recipe.watermarks.indexOf(entry.layer) + 1)
-      const Icon = kind === 'texts' ? Type : Stamp
+      const Icon = kind === 'texts' ? Type : kind === 'shapes' ? Shapes : Stamp
       return <div className="studio-stack-row" key={kind + id}>
         <button type="button" onClick={() => select(kind, id)} title={label}>
           <Icon size={15}/><span>{label}</span>

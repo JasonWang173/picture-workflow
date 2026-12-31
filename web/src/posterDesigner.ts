@@ -1,4 +1,5 @@
 import { apiFetch } from './authEvents'
+import { MAX_SHAPES, type ShapeLayer } from './studioShapes'
 import type { PosterBatchSlot } from './posterBatch'
 import type { PosterPresetRecord } from './studioRequest'
 import { validateCanvasDimensions, type BlankCanvasSpec } from './studioCanvas'
@@ -36,6 +37,7 @@ export interface PosterPage extends BlankCanvasSpec {
   batchTargetLayerId?: string
   presetId?: string
   presetUpdatedAt?: string
+  shapes: ShapeLayer[]
   texts: TextLayer[]
   watermarks: WatermarkLayer[]
 }
@@ -53,6 +55,7 @@ function checkCanvas({ width, height, background }: BlankCanvasSpec) {
 
 function checkPage(page: PosterPage) {
   checkCanvas(page)
+  if (page.shapes?.length > MAX_SHAPES) throw new Error('每页最多 24 个图形')
   if (page.texts.length > POSTER_MAX_TEXTS || page.watermarks.length > POSTER_MAX_IMAGES) {
     throw new Error('每页最多 24 个文字和 16 个图片或水印图层')
   }
@@ -63,10 +66,10 @@ export function createPosterPage(options: Partial<BlankCanvasSpec> & { index?: n
   checkCanvas({ width, height, background })
   return { id: crypto.randomUUID(), name: '海报设计-' + String(index).padStart(2, '0'),
     ...(options.backgroundImage && { backgroundImage: { ...options.backgroundImage } }),
-    width, height, background, texts: [], watermarks: [] }
+    width, height, background, texts: [], watermarks: [], shapes: [] }
 }
 
-function copyLayers<T extends TextLayer | WatermarkLayer>(layers: T[]) {
+function copyLayers<T extends TextLayer | WatermarkLayer | ShapeLayer>(layers: T[]) {
   return structuredClone(layers).map(layer => ({ ...layer, id: crypto.randomUUID() }))
 }
 
@@ -75,7 +78,7 @@ export function createPageFromPreset(preset: PosterPresetRecord, index: number):
   const page = createPosterPage({ width, height, background, index })
   return { ...page, presetId: preset.id, presetUpdatedAt: preset.updated_at,
     ...(preset.batch_slot && { batchSlot: { ...preset.batch_slot } }),
-    texts: copyLayers(preset.texts), watermarks: copyLayers(preset.watermarks) }
+    shapes: copyLayers(preset.shapes ?? []), texts: copyLayers(preset.texts), watermarks: copyLayers(preset.watermarks) }
 }
 
 export function applyPresetToPage(page: PosterPage, preset: PosterPresetRecord): PosterPage {
@@ -93,7 +96,7 @@ export function duplicatePosterPage(page: PosterPage): PosterPage {
   return { ...original, id: crypto.randomUUID(), name: page.name + ' 副本',
     ...(page.batchSlot && { batchSlot: { ...page.batchSlot } }),
     ...(page.backgroundImage && { backgroundImage: { ...page.backgroundImage } }),
-    texts: copyLayers(page.texts), watermarks: copyLayers(page.watermarks) }
+    shapes: copyLayers(page.shapes ?? []), texts: copyLayers(page.texts), watermarks: copyLayers(page.watermarks) }
 }
 
 export function insertPosterPage(pages: PosterPage[], after: string, page: PosterPage): PosterDocument {
@@ -133,7 +136,7 @@ function posterRecipe(): StudioRecipe {
 }
 
 export function pageToStudioRecipe(page: PosterPage): StudioRecipe {
-  return { ...posterRecipe(), texts: page.texts, watermarks: page.watermarks }
+  return { ...posterRecipe(), shapes: page.shapes ?? [], texts: page.texts, watermarks: page.watermarks }
 }
 
 export async function createBlankCanvasPng(width: number, height: number, background: PosterBackground, filename: string) {
@@ -160,6 +163,8 @@ export async function createBlankCanvasPng(width: number, height: number, backgr
 export function posterOverride(page: PosterPage, defaultFontId = ''): ImageOverride {
   checkPage(page)
   return {
+    ...(page.shapes?.length && { shapes: Object.fromEntries(page.shapes.map(({ id, ...layer }) =>
+      [id, { ...layer, ...(layer.category === 'callout' && { callout_font_id: layer.callout_font_id || defaultFontId }), added: true }])) }),
     texts: Object.fromEntries(page.texts.map(({ id, ...layer }) =>
       [id, { ...layer, font_id: layer.font_id || defaultFontId, added: true }])),
     watermarks: Object.fromEntries(page.watermarks.map(({ id, ...layer }) => [id, { ...layer, added: true }])),

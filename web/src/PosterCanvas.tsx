@@ -4,9 +4,9 @@ import {
   computeAnchorPosition, hitTestCanvas, inverseAnchorOffset, renderStudioPreviewCanvas, resolveWatermarkSize, snapLayer,
   type CanvasHitBox, type StudioFontInfo,
 } from './studioCanvas'
-import { clamp, type TextLayer, type WatermarkLayer } from './studioRecipe'
+import { clamp, hasCutout } from './studioRecipe'
 import { StudioHandles } from './StudioHandles'
-import { handles, transformLayer, type LayerHandle, type Layer } from './studioTransform'
+import { handles, transformLayer, type LayerHandle, type Layer, type LayerPatch } from './studioTransform'
 import {
   fitStickerToSlot, moveBatchSlot, resizeBatchSlot, slotFromHitBox, type BatchSlotHandle, type PosterBatchSlot,
 } from './posterBatch'
@@ -30,7 +30,7 @@ export const PosterThumbnail = memo(function PosterThumbnail({ page, resources, 
     renderStudioPreviewCanvas({ canvas: ref.current!, source: null, blankCanvas: page, backdropImage,
       recipe: pageToStudioRecipe(page), ...resources, maxRenderEdge: 280 })
   }, [page, resources, backdropImage])
-  return <canvas className={page.background === 'transparent' ? 'poster-checker' : ''} data-checker={checkerTone} ref={ref} />
+  return <canvas className={page.background === 'transparent' || hasCutout(page) ? 'poster-checker' : ''} data-checker={checkerTone} ref={ref} />
 })
 
 // Check the visible crop in tiles so a small transparent edge isn't lost to downsampling.
@@ -103,14 +103,16 @@ type Drag = { pointer: number; x: number; y: number; moved: boolean } & (
 
 export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, checkerTone, chooseChecker,
   selected, selectedBox, hitBoxes, batchSlotOverlay, batchTargetId, onChangeBatchSlot, batchPreviewSticker,
-  select, change, snap, actions, pageNumber, count }: {
+  select, change, snap, actions, pageNumber, count, drawingOverlay, drawingHint }: {
+  drawingOverlay?: ReactNode
+  drawingHint?: ReactNode
   batchSlotOverlay?: PosterBatchSlot | null
   batchTargetId?: string
   onChangeBatchSlot?: (slot: PosterBatchSlot, merge: boolean) => void
   batchPreviewSticker?: PreviewSticker | null
   hitBoxes?: RefObject<CanvasHitBox[]>
   page: PosterPage; resources: PosterResources; selected: string | null; select: (id: string | null) => void
-  change: (id: string, patch: Partial<TextLayer & WatermarkLayer>, merge: boolean) => void
+  change: (id: string, patch: LayerPatch, merge: boolean) => void
   selectedBox: RefObject<CanvasHitBox | null>
   backdropImage?: HTMLImageElement; toggleBackdrop?: () => void
   checkerTone: CheckerTone; chooseChecker: (tone: CheckerTone) => void
@@ -128,9 +130,10 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
   const hud = useRef<HTMLDivElement>(null)
   const drag = useRef<Drag | null>(null)
   const { width, height } = page
-  const transparent = page.background === 'transparent'
-  const showChecker = useMemo(() => transparent && (!backdropImage || !coversBackground(backdropImage, width, height)),
-    [transparent, backdropImage, width, height])
+  const cutout = hasCutout(page)
+  const transparent = page.background === 'transparent' || cutout
+  const showChecker = useMemo(() => cutout || (transparent && (!backdropImage || !coversBackground(backdropImage, width, height))),
+    [cutout, transparent, backdropImage, width, height])
   const fit = Math.max(0.01, Math.min((area.width - 100) / width, (area.height - 84) / height))
   const scale = zoom ?? fit
   const edge = Math.min(4096, Math.max(1000, Math.ceil(Math.max(width, height) * scale * window.devicePixelRatio)))
@@ -175,7 +178,7 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
       recipe: pageToStudioRecipe(page), ...resources, maxRenderEdge: edge })
     if (hitBoxes) hitBoxes.current = result.hitBoxes
     setBoxes(result.hitBoxes)
-  }, [width, height, page.background, page.backgroundImage, page.texts, page.watermarks, resources, edge, backdropImage, hitBoxes])
+  }, [width, height, page.background, page.backgroundImage, page.texts, page.watermarks, page.shapes, resources, edge, backdropImage, hitBoxes])
 
   useLayoutEffect(() => {
     if (!editable && drag.current && 'slot' in drag.current) {
@@ -211,7 +214,7 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
     setHoveredId(null)
     select(hit?.id ?? null)
     if (!hit || hit.locked) return
-    const layer = [...page.texts, ...page.watermarks].find(l => l.id === hit.id)!
+    const layer = [...page.texts, ...page.watermarks, ...page.shapes].find(l => l.id === hit.id)!
     e.preventDefault()
     canvas.current!.focus({ preventScroll: true })
     canvas.current!.setPointerCapture(e.pointerId)
@@ -256,7 +259,7 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
     }
     const { box: b, handle } = d
     const angle = b.rotation ?? 0
-    let patch: Partial<TextLayer & WatermarkLayer>
+    let patch: LayerPatch
     if (!handle) {
       const moving = { ...b, x: b.x + dx, y: b.y + dy }
       const aligned = snap && !e.altKey ? snapLayer(moving, boxes, width, height, 5 / scale) : { ...moving, guides: {} }
@@ -314,6 +317,7 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
                   field?.select()
                 })
               }} />
+            {drawingOverlay}
             {hovered && hovered.id !== selected && !feedback &&
               <div className="poster-hover-box" aria-hidden="true" style={outlineStyle(hovered, scale)} />}
             {slot && slotBox && <div ref={slotFrame}
@@ -356,6 +360,7 @@ export function PosterCanvas({ page, resources, backdropImage, toggleBackdrop, c
         </div>
       </div>
     </div>
+    {drawingHint}
     {label && <div className="poster-drag-hud" ref={hud} data-centered={label.centered}>{label.text}</div>}
     <footer className="poster-zoom">
       <span>第 {pageNumber} / {count} 页</span><span>{width} × {height} px</span>

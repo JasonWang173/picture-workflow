@@ -5,6 +5,9 @@
  * Strictly mirrors `food_compositor/studio_engine.py` field-for-field.
  */
 
+import { createDefaultShape, type ShapeLayer } from './studioShapes'
+export type { ShapeLayer } from './studioShapes'
+
 export const RECIPE_VERSION = 1 as const
 
 export type ResizeCropMode = 'preset' | 'custom' | 'ratio' | 'percent' | 'original'
@@ -189,12 +192,14 @@ export interface StudioRecipe {
   version: 1
   resize_crop: ResizeCropConfig
   watermarks: WatermarkLayer[]
+  shapes: ShapeLayer[]
   texts: TextLayer[]
   compression: CompressionConfig
 }
 
 export type ResizeCropOverride = Partial<ResizeCropConfig>
 export type WatermarkOverride = Partial<Omit<WatermarkLayer, 'id'>> & { added?: true }
+export type ShapeOverride = Partial<Omit<ShapeLayer, 'id'>> & { added?: true; _deleted?: true }
 export type TextOverride = Partial<Omit<TextLayer, 'id'>> & { added?: true }
 
 export interface ImageOverride {
@@ -202,6 +207,30 @@ export interface ImageOverride {
   compression?: Partial<CompressionConfig>
   watermarks?: Record<string, WatermarkOverride>
   texts?: Record<string, TextOverride>
+  shapes?: Record<string, ShapeOverride>
+}
+
+export const layerStacks = ['watermarks', 'shapes', 'texts'] as const
+export type LayerStack = typeof layerStacks[number]
+const stackZ = { watermarks: 0, shapes: 500, texts: 1000 }
+export const stackFor = { text: 'texts', watermark: 'watermarks', shape: 'shapes' } as const
+
+export function hasCutout(recipe: Pick<StudioRecipe, 'shapes'>) {
+  return !!recipe.shapes?.some(s => s.enabled && s.opacity > 0 && s.category === 'shape' && s.fill_mode === 'cutout')
+}
+
+export function renderedFormat(recipe: StudioRecipe, override?: ImageOverride) {
+  const format = override?.compression?.output_format ?? recipe.compression.output_format
+  const effective = override?.shapes ? mergeRecipeOverride(recipe, override) : recipe
+  return format === 'original' && hasCutout(effective) ? 'png' : format
+}
+
+export function fontLayers(recipe: Pick<StudioRecipe, 'texts' | 'shapes'>) {
+  return [
+    ...recipe.texts.filter(t => t.enabled && t.content.trim() && t.opacity > 0),
+    ...(recipe.shapes ?? []).filter(s => s.enabled && s.category === 'callout' && s.opacity > 0)
+      .map(s => ({ font_id: s.callout_font_id ?? '', content: s.callout_text ?? '' })),
+  ]
 }
 
 export function clamp(value: number, low: number, high: number): number {
@@ -234,6 +263,7 @@ export function createDefaultRecipe(): StudioRecipe {
       flip_vertical: false,
     },
     watermarks: [],
+    shapes: [],
     texts: [],
     compression: {
       enabled: true,
@@ -335,6 +365,8 @@ export function normalizeRecipe(raw?: Partial<StudioRecipe> | null): StudioRecip
     version: RECIPE_VERSION,
     resize_crop: { ...base.resize_crop, ...rc },
     watermarks,
+    shapes: Array.isArray(raw.shapes) ? raw.shapes.map((s, i) =>
+      createDefaultShape(s.variant, { ...s, id: s.id || 'shape-' + (i + 1) })) : [],
     texts,
     compression: {
       enabled: comp.enabled ?? base.compression.enabled,
@@ -354,6 +386,7 @@ export function cloneRecipe(recipe: StudioRecipe): StudioRecipe {
     resize_crop: { ...recipe.resize_crop },
     watermarks: recipe.watermarks.map((w) => ({ ...w })),
     texts: recipe.texts.map((t) => ({ ...t })),
+    shapes: recipe.shapes?.length ? structuredClone(recipe.shapes) : [],
     compression: { ...recipe.compression },
   }
 }
@@ -383,6 +416,10 @@ export function pruneEmptyOverride(override?: ImageOverride | null): ImageOverri
       if (patch && Object.keys(patch).length > 0) cleanTxt[id] = { ...patch }
     }
     if (Object.keys(cleanTxt).length > 0) out.texts = cleanTxt
+  }
+  if (override.shapes) {
+    const shapes = Object.fromEntries(Object.entries(override.shapes).filter(([, p]) => p && Object.keys(p).length))
+    if (Object.keys(shapes).length) out.shapes = shapes
   }
   return Object.keys(out).length > 0 ? out : undefined
 }
@@ -415,6 +452,8 @@ export function mergeRecipeOverride(recipe: StudioRecipe, override?: ImageOverri
   }
   merged.watermarks = applyLayers(merged.watermarks, clean.watermarks, createDefaultWatermark)
   merged.texts = applyLayers(merged.texts, clean.texts, createDefaultText)
+  merged.shapes = applyLayers(merged.shapes, clean.shapes, s => createDefaultShape(s.variant ?? 'rect', s))
+    .filter(s => !clean.shapes?.[s.id]?._deleted)
   return merged
 }
 
@@ -456,7 +495,11 @@ function differences<T extends object>(base: T, values?: Partial<T>, touched?: o
   if (values) for (const key of Object.keys(values) as (keyof T)[]) {
     if (key === 'scale_y_pct' && values[key] == null && base[key] == null) continue
     if ((key === 'stretch_x' || key === 'stretch_y') && (values[key] ?? 1) === (base[key] ?? 1)) continue
-    if ((!touched || !(key in touched)) && values[key] !== base[key]) result[key] = values[key]
+    if (touched && key in touched || values[key] === base[key]) continue
+    // Per-image overrides should not pin an unchanged gradient, corners or pen
+    // path just because the recipe came back from the server as fresh objects.
+    if (typeof base[key] === 'object' && JSON.stringify(values[key]) === JSON.stringify(base[key])) continue
+    result[key] = values[key]
   }
   return result
 }
@@ -467,11 +510,11 @@ function relativeOverride(recipe: StudioRecipe, value?: ImageOverride, touched?:
     resize_crop: differences(recipe.resize_crop, value.resize_crop, touched?.resize_crop),
     compression: differences(recipe.compression, value.compression, touched?.compression),
   }
-  for (const kind of ['texts', 'watermarks'] as const) {
+  for (const kind of layerStacks) {
     if (!value[kind]) continue
-    const layers: Record<string, TextOverride | WatermarkOverride> = {}
+    const layers: Record<string, TextOverride | WatermarkOverride | ShapeOverride> = {}
     for (const [id, patch] of Object.entries(value[kind])) {
-      const shared = recipe[kind].find(layer => layer.id === id)
+      const shared = recipe[kind]?.find(layer => layer.id === id)
       if (!shared) {
         if (patch.added) layers[id] = patch
         continue
@@ -479,7 +522,7 @@ function relativeOverride(recipe: StudioRecipe, value?: ImageOverride, touched?:
       // A previously local layer can become shared. Its copies are now
       // sparse overrides of that identity, never a second layer with the same ID.
       const { added, ...fields } = patch
-      layers[id] = differences({ locked: false, z_index: kind === 'texts' ? 1000 : 0, ...shared },
+      layers[id] = differences({ locked: false, z_index: stackZ[kind], ...shared },
         fields, touched?.[kind]?.[id])
     }
     next[kind] = layers
@@ -495,7 +538,7 @@ export function editStudio(
     return setOverride(state, uid, relativeOverride(state.recipe, patchImageOverride(current, patch)))
   }
   const shared = { ...patch }
-  for (const kind of ['texts', 'watermarks'] as const) {
+  for (const kind of layerStacks) {
     for (const [id, changes] of Object.entries(patch[kind] || {})) {
       const source = current?.[kind]?.[id]
       if (source?.added) shared[kind] = { ...shared[kind], [id]: { ...source, ...changes } }
@@ -515,13 +558,14 @@ export function applyStudioRecipe(state: StudioEditState, uid: string | null, re
   recipeId: string, recipeVersion: string): StudioEditState {
   if (!uid) return { recipe, recipeId, recipeVersion, overrides: {} }
   const override: ImageOverride = { resize_crop: recipe.resize_crop, compression: recipe.compression }
-  for (const kind of ['texts', 'watermarks'] as const) {
-    const layers: Record<string, TextOverride | WatermarkOverride> = {}
-    for (const layer of state.recipe[kind]) layers[layer.id] = { enabled: false }
-    for (const { id, ...fields } of recipe[kind]) {
-      const exists = state.recipe[kind].some(layer => layer.id === id)
-      const defaults = kind === 'texts' ? { stretch_x: 1, stretch_y: 1 } : { scale_y_pct: null }
-      layers[id] = { locked: false, z_index: kind === 'texts' ? 1000 : 0,
+  for (const kind of layerStacks) {
+    const layers: Record<string, TextOverride | WatermarkOverride | ShapeOverride> = {}
+    for (const layer of state.recipe[kind] ?? []) layers[layer.id] = { enabled: false }
+    for (const { id, ...fields } of recipe[kind] ?? []) {
+      const exists = state.recipe[kind]?.some(layer => layer.id === id)
+      const defaults = kind === 'texts' ? { stretch_x: 1, stretch_y: 1 }
+        : kind === 'shapes' ? { corner_radii_pct: null, flip_x: false, flip_y: false, lock_aspect: false } : { scale_y_pct: null }
+      layers[id] = { locked: false, z_index: stackZ[kind],
         ...(exists && defaults), ...fields, ...(!exists && { added: true }) }
     }
     override[kind] = layers
@@ -530,32 +574,37 @@ export function applyStudioRecipe(state: StudioEditState, uid: string | null, re
   // only if that order differs from the chosen recipe's stacking order.
   const desired = orderedLayers(recipe)
   const merged = orderedLayers(mergeRecipeOverride(state.recipe, override))
-    .filter(({ kind, layer }) => recipe[kind].some(item => item.id === layer.id))
+    .filter(({ kind, layer }) => recipe[kind]?.some(item => item.id === layer.id))
   if (desired.some(({ kind, layer }, i) => merged[i]?.kind !== kind || merged[i].layer.id !== layer.id)) {
     desired.forEach(({ kind, layer }, i) => { override[kind]![layer.id].z_index = (i + 1) * 10 })
   }
   return setOverride(state, uid, relativeOverride(state.recipe, override))
 }
 
+export function nextLayerZ(recipe: Pick<StudioRecipe, LayerStack>) {
+  return Math.max(0, ...layerStacks.flatMap(kind => (recipe[kind] ?? []).map(layer => layer.z_index ?? stackZ[kind]))) + 10
+}
+
 export function orderedLayers(recipe: StudioRecipe) {
   const layers = [
     ...recipe.watermarks.map(layer => ({ kind: 'watermarks' as const, layer })),
+    ...(recipe.shapes ?? []).map(layer => ({ kind: 'shapes' as const, layer })),
     ...recipe.texts.map(layer => ({ kind: 'texts' as const, layer })),
   ]
-  const z = ({ layer, kind }: typeof layers[number]) => layer.z_index ?? (kind === 'texts' ? 1000 : 0)
+  const z = ({ layer, kind }: typeof layers[number]) => layer.z_index ?? stackZ[kind]
   return layers.sort((a, b) => z(a) - z(b))
 }
 
 export function moveStudioLayer(state: StudioEditState, uid: string | null, local: boolean,
-  kind: 'texts' | 'watermarks', id: string, step: 1 | -1) {
+  kind: LayerStack, id: string, step: 1 | -1) {
   const current = uid ? state.overrides[uid] : undefined
   const layers = orderedLayers(mergeRecipeOverride(state.recipe, current))
   const at = layers.findIndex(entry => entry.kind === kind && entry.layer.id === id)
   if (at < 0 || layers[at].layer.locked || !layers[at + step]) return state
   const [moving] = layers.splice(at, 1)
   layers.splice(at + step, 0, moving)
-  const patch: ImageOverride = { texts: {}, watermarks: {} }
-  const extras: ImageOverride = { texts: {}, watermarks: {} }
+  const patch: ImageOverride = { texts: {}, watermarks: {}, shapes: {} }
+  const extras: ImageOverride = { texts: {}, watermarks: {}, shapes: {} }
   layers.forEach((entry, i) => {
     // Sorting a shared layer must not promote unrelated local-only layers.
     const extra = !local && entry !== moving && current?.[entry.kind]?.[entry.layer.id]?.added
@@ -586,7 +635,7 @@ export function copyImageSettings(state: StudioEditState, source: string, target
 }
 
 export function removeStudioLayer(
-  state: StudioEditState, uid: string | null, local: boolean, kind: 'texts' | 'watermarks', id: string,
+  state: StudioEditState, uid: string | null, local: boolean, kind: LayerStack, id: string,
 ): StudioEditState {
   const current = uid ? state.overrides[uid] : undefined
   const single = local && current?.[kind]?.[id]?.added
@@ -617,6 +666,7 @@ export function patchImageOverride(
     resize_crop: current?.resize_crop ? { ...current.resize_crop } : undefined,
     watermarks: current?.watermarks ? { ...current.watermarks } : undefined,
     texts: current?.texts ? { ...current.texts } : undefined,
+    shapes: current?.shapes ? { ...current.shapes } : undefined,
   }
   if (patch.compression) next.compression = { ...current?.compression, ...patch.compression }
   if (patch.resize_crop) {
@@ -632,6 +682,12 @@ export function patchImageOverride(
     next.texts = { ...(next.texts || {}) }
     for (const [id, txtPatch] of Object.entries(patch.texts)) {
       next.texts[id] = { ...(next.texts[id] || {}), ...txtPatch }
+    }
+  }
+  if (patch.shapes) {
+    next.shapes ??= {}
+    for (const [id, changes] of Object.entries(patch.shapes)) {
+      next.shapes[id] = { ...next.shapes[id], ...changes }
     }
   }
   return pruneEmptyOverride(next)
@@ -651,6 +707,7 @@ export function countEnabledFeatures(recipe: StudioRecipe): number {
   if (isGeometryActive(recipe.resize_crop)) count += 1
   if (recipe.watermarks.some((w) => w.enabled && (w.logo_id || w.asset_key))) count += 1
   if (recipe.texts.some((t) => t.enabled && t.content.trim().length > 0)) count += 1
+  if (recipe.shapes?.some(s => s.enabled)) count += 1
   if (recipe.compression.enabled) count += 1
   return count
 }
@@ -675,6 +732,8 @@ export function summarizeRecipeFeatures(recipe: StudioRecipe): {
   if (isGeometryActive(recipe.resize_crop)) featureLabels.push('裁剪/尺寸/旋转')
   const activeWm = recipe.watermarks.filter((w) => w.enabled && (w.logo_id || w.asset_key)).length
   if (activeWm > 0) featureLabels.push(`水印 ×${activeWm}`)
+  const activeShapes = recipe.shapes?.filter(s => s.enabled).length
+  if (activeShapes) featureLabels.push('图形 ×' + activeShapes)
   const activeTxt = recipe.texts.filter((t) => t.enabled && t.content.trim().length > 0).length
   if (activeTxt > 0) featureLabels.push(`文字 ×${activeTxt}`)
   const comp = recipe.compression

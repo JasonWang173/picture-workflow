@@ -135,6 +135,55 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_SNIPPET_STYLE_KEYS = (
+    "font_id", "font_size_pct", "font_size_base", "color", "opacity", "align", "line_height",
+    "stroke_enabled", "stroke_color", "stroke_size", "bg_enabled", "bg_color", "bg_opacity",
+    "bg_padding_x_pct", "bg_padding_y_pct", "bg_radius_pct", "shadow_enabled", "shadow_color",
+    "shadow_opacity", "shadow_offset_x_pct", "shadow_offset_y_pct", "shadow_blur_pct",
+)
+_SNIPPET_SEEDS = (
+    ("促销主标", "免费领券\n立享优惠", "促销", {"font_size_pct": 12, "color": "#FFDD37", "stroke_size": 12}),
+    ("平台规则", "具体活动规则详见美团/美团外卖APP，红包数量有限，先到先得", "活动规则",
+     {"font_id": "noto-sans-sc-regular", "font_size_pct": 3.2, "stroke_size": 4}),
+    ("促销角标", "限时特惠", "促销", {"font_size_pct": 6, "stroke_enabled": False, "bg_enabled": True,
+                                "bg_color": "#E73749", "bg_radius_pct": 5, "bg_opacity": 1}),
+    ("价格标签", "尝鲜价 ¥19.9", "价格", {"font_size_pct": 9, "color": "#FFF13B", "stroke_size": 10}),
+    ("优惠利益点", "满28减13", "促销", {"font_size_pct": 10, "color": "#E73749", "stroke_color": "#FFFFFF"}),
+    ("引流口号", "进店领大额神券", "引流", {"font_size_pct": 8}),
+)
+
+
+def _snippet_values(data: dict[str, Any]) -> tuple[str, str, str, str]:
+    title, content, category = data.get("title"), data.get("content"), data.get("category", "常用文案")
+    for field, label, limit in ((title, "标题", 80), (content, "文案", 500), (category, "分类", 32)):
+        if not isinstance(field, str) or not field.strip() or len(field) > limit:
+            raise ValueError(f"{label}不能为空且不能超过 {limit} 个字符")
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff]", field):
+            raise ValueError(f"{label}含有无效字符")
+    style = data.get("style", {})
+    if not isinstance(style, dict):
+        raise ValueError("文字样式必须是对象")
+    font_id = style.get("font_id", "")
+    if not isinstance(font_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{0,64}", font_id):
+        raise ValueError("字体标识无效")
+    # No layer identity, placement, tiling, scope or lock state can cross into the library.
+    visual = {key: style[key] for key in _SNIPPET_STYLE_KEYS if key in style}
+    visual.setdefault("stroke_size", 5)
+    try:
+        layer = validate_recipe({"texts": [{**visual, "id": "snippet", "content": content}]})["texts"][0]
+    except OverflowError:
+        raise ValueError("文字样式数值超出范围") from None
+    normalized = {key: layer[key] for key in _SNIPPET_STYLE_KEYS}
+    return title.strip(), content, category.strip(), json.dumps(normalized, ensure_ascii=False)
+
+
+def _next_version(previous: str) -> str:
+    stamp = datetime.fromisoformat(previous.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return max(datetime.now(timezone.utc), stamp + timedelta(microseconds=1)).isoformat()
+
+
 def _slugify(value: str) -> str:
     slug = _SAFE_SLUG_RE.sub("-", value.lower()).strip("-")
     return slug[:56] or "font"
@@ -329,6 +378,36 @@ class StudioStore:
                     "INSERT OR IGNORE INTO studio_schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                     (4, "004_poster_preset_batch_slot", _utc_now()),
                 )
+                # Version 4 belongs to batch_slot_json in deployed databases.
+                if "shapes_json" not in columns:
+                    conn.execute("ALTER TABLE studio_poster_presets ADD COLUMN shapes_json TEXT NOT NULL DEFAULT '[]'")
+                if not conn.execute("SELECT 1 FROM studio_schema_migrations WHERE version = 5").fetchone():
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS studio_text_snippets (
+                            id TEXT PRIMARY KEY,
+                            title TEXT NOT NULL,
+                            content TEXT NOT NULL,
+                            category TEXT NOT NULL DEFAULT '常用文案',
+                            style_json TEXT NOT NULL,
+                            usage_count INTEGER NOT NULL DEFAULT 0,
+                            created_by TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                    """)
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_studio_text_snippets_cat_updated "
+                                 "ON studio_text_snippets(category, updated_at DESC)")
+                    if not conn.execute("SELECT 1 FROM studio_text_snippets LIMIT 1").fetchone():
+                        for title, content, category, style in _SNIPPET_SEEDS:
+                            self._insert_snippet(conn, "system", {
+                                "title": title, "content": content, "category": category,
+                                "style": {"font_id": "noto-sans-sc-bold", "stroke_enabled": True,
+                                          "stroke_size": 8, **style},
+                            })
+                    conn.execute(
+                        "INSERT INTO studio_schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                        (5, "005_text_snippets_and_poster_shapes", _utc_now()),
+                    )
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -840,13 +919,84 @@ class StudioStore:
                     LOGGER.warning("删除 OSS Logo 失败：%s", oss_key, exc_info=True)
         return True
 
+    # Team text library. All writers acquire the lock before checking capacity or version.
+    @staticmethod
+    def _snippet_record(row: sqlite3.Row) -> dict[str, Any]:
+        record = dict(row)
+        record["style"] = json.loads(record.pop("style_json"))
+        return record
+
+    @staticmethod
+    def _insert_snippet(conn: sqlite3.Connection, created_by: str, fields: dict[str, Any]) -> str:
+        snippet_id, now = uuid.uuid4().hex[:16], _utc_now()
+        conn.execute("""
+            INSERT INTO studio_text_snippets
+                (id, title, content, category, style_json, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (snippet_id, *_snippet_values(fields), created_by.strip()[:64], now, now))
+        return snippet_id
+
+    def list_text_snippets(self, category: str | None = None, query: str | None = None) -> list[dict[str, Any]]:
+        category, query = (category or "").strip(), (query or "").strip()
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT * FROM studio_text_snippets
+                WHERE (? = '' OR category = ?)
+                  AND (? = '' OR instr(lower(title || ' ' || content || ' ' || category), lower(?)) > 0)
+                ORDER BY updated_at DESC, rowid DESC
+            """, (category, category, query, query))
+            return [self._snippet_record(row) for row in rows]
+
+    def create_text_snippet(self, *, created_by: str = "", **fields: Any) -> dict[str, Any]:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT COUNT(*) FROM studio_text_snippets").fetchone()[0] >= 500:
+                raise ValueError("团队文字库最多保存 500 条，请先删除不常用的文案")
+            snippet_id = self._insert_snippet(conn, created_by, fields)
+            row = conn.execute("SELECT * FROM studio_text_snippets WHERE id = ?", (snippet_id,)).fetchone()
+            return self._snippet_record(row)
+
+    def update_text_snippet(self, snippet_id: str, *, expected_updated_at: str,
+                            **fields: Any) -> dict[str, Any] | None:
+        if not isinstance(expected_updated_at, str) or not expected_updated_at.strip():
+            raise ValueError("请提供文字库版本 expected_updated_at")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM studio_text_snippets WHERE id = ?", (snippet_id,)).fetchone()
+            if not row:
+                return None
+            if row["updated_at"] != expected_updated_at:
+                raise RecipeConflictError("这条文案已被其他人修改，请刷新后重试")
+            values = _snippet_values({**self._snippet_record(row), **fields})
+            conn.execute("""
+                UPDATE studio_text_snippets SET title = ?, content = ?, category = ?, style_json = ?, updated_at = ?
+                WHERE id = ?
+            """, (*values, _next_version(row["updated_at"]), snippet_id))
+            updated = conn.execute("SELECT * FROM studio_text_snippets WHERE id = ?", (snippet_id,)).fetchone()
+            return self._snippet_record(updated)
+
+    def delete_text_snippet(self, snippet_id: str, *, expected_updated_at: str | None = None) -> bool:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if expected_updated_at is not None:
+                row = conn.execute("SELECT updated_at FROM studio_text_snippets WHERE id = ?", (snippet_id,)).fetchone()
+                if row and row["updated_at"] != expected_updated_at:
+                    raise RecipeConflictError("这条文案已被其他人修改，请刷新后重新确认删除")
+            return conn.execute("DELETE FROM studio_text_snippets WHERE id = ?", (snippet_id,)).rowcount > 0
+
+    def increment_text_snippet_usage(self, snippet_id: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE studio_text_snippets SET usage_count = usage_count + 1 WHERE id = ?", (snippet_id,)
+            ).rowcount > 0
+
     # Poster presets store editable layers, never browser-local files or preview images.
     @staticmethod
     def _poster_record(row: sqlite3.Row) -> dict[str, Any]:
         record = dict(row)
         slot_json = record.pop("batch_slot_json")
         record["batch_slot"] = json.loads(slot_json) if slot_json else None
-        for key in ("watermarks", "texts"):
+        for key in ("watermarks", "texts", "shapes"):
             record[key] = json.loads(record.pop(key + "_json"))
         return record
 
@@ -867,9 +1017,9 @@ class StudioStore:
             if not isinstance(background, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", background):
                 raise ValueError("画布背景必须是透明底或六位十六进制颜色")
             background = background.upper()
-        layers = {key: data.get(key, []) for key in ("watermarks", "texts")}
+        layers = {key: data.get(key, []) for key in ("watermarks", "texts", "shapes")}
         if not all(isinstance(items, list) for items in layers.values()):
-            raise ValueError("图片与文字图层必须是数组")
+            raise ValueError("图片、文字与图形图层必须是数组")
         recipe = validate_recipe(layers)
         ids = set()
         for wm in recipe["watermarks"]:
@@ -884,6 +1034,7 @@ class StudioStore:
         return (name.strip(), description.strip(), width, height, background,
                 json.dumps(recipe["watermarks"], ensure_ascii=False),
                 json.dumps(recipe["texts"], ensure_ascii=False),
+                json.dumps(recipe["shapes"], ensure_ascii=False),
                 json.dumps(slot) if slot is not None else None)
 
     def list_poster_presets(self) -> list[dict[str, Any]]:
@@ -904,8 +1055,8 @@ class StudioStore:
             preset_id, now = uuid.uuid4().hex[:16], _utc_now()
             conn.execute("""
                 INSERT INTO studio_poster_presets
-                    (id, name, description, width, height, background, watermarks_json, texts_json,
-                     batch_slot_json, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, name, description, width, height, background, watermarks_json, texts_json, shapes_json,
+                     batch_slot_json, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (preset_id, *values, created_by.strip()[:64], now, now))
             row = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
             return self._poster_record(row)
@@ -920,15 +1071,10 @@ class StudioStore:
             if expected_updated_at is not None and expected_updated_at != row["updated_at"]:
                 raise RecipeConflictError("预设已被其他人修改，请刷新后重新套用或另存为新预设")
             values = self._poster_values(conn, {**self._poster_record(row), **fields})
-            previous = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
-            if previous.tzinfo is None:
-                previous = previous.replace(tzinfo=timezone.utc)
-            next_version = previous + timedelta(microseconds=1)
-            now = max(datetime.now(timezone.utc), next_version)
             conn.execute("""
                 UPDATE studio_poster_presets SET name = ?, description = ?, width = ?, height = ?, background = ?,
-                    watermarks_json = ?, texts_json = ?, batch_slot_json = ?, updated_at = ? WHERE id = ?
-            """, (*values, now.isoformat(), preset_id))
+                    watermarks_json = ?, texts_json = ?, shapes_json = ?, batch_slot_json = ?, updated_at = ? WHERE id = ?
+            """, (*values, _next_version(row["updated_at"]), preset_id))
             updated = conn.execute("SELECT * FROM studio_poster_presets WHERE id = ?", (preset_id,)).fetchone()
             return self._poster_record(updated)
 

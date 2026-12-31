@@ -2,12 +2,12 @@ import {
   inverseAnchorOffset, measureStudioText, resolveWatermarkSize,
   type CanvasHitBox, type StudioFontInfo,
 } from './studioCanvas'
-import { clamp, round2, type TextLayer, type WatermarkLayer } from './studioRecipe'
+import { clamp, round2, type ShapeLayer, type TextLayer, type WatermarkLayer } from './studioRecipe'
 
 export const handles = ['nw', 'ne', 'sw', 'se', 'n', 's', 'w', 'e', 'rotate'] as const
 export type LayerHandle = typeof handles[number]
-export type Layer = TextLayer | WatermarkLayer
-export type LayerPatch = Partial<TextLayer & WatermarkLayer>
+export type Layer = TextLayer | WatermarkLayer | ShapeLayer
+export type LayerPatch = Partial<TextLayer & WatermarkLayer & ShapeLayer>
 
 const controlTypes = new Set(['range', 'checkbox', 'radio', 'color', 'button', 'submit', 'reset', 'file'])
 export function isTextEntryElement(target: EventTarget | null) {
@@ -42,7 +42,8 @@ export function transformLayer({ box: b, layer, handle, width, height, startX, s
   const angle = b.rotation ?? 0
   if (handle === 'rotate') {
     const delta = Math.atan2(startY + dy - cy, startX + dx - cx) - Math.atan2(startY - cy, startX - cx)
-    const rotation = (Math.round(angle + delta * 180 / Math.PI) + 900) % 360 - 180
+    const step = b.kind === 'shape' && shift ? 15 : 1
+    const rotation = (Math.round((angle + delta * 180 / Math.PI) / step) * step + 900) % 360 - 180
     return { rotation, ...inverseAnchorOffset(width, height, b.w, b.h, b.anchor, b.x, b.y, rotation, b.kind) }
   }
   const rad = angle * Math.PI / 180
@@ -54,7 +55,20 @@ export function transformLayer({ box: b, layer, handle, width, height, startX, s
   const ratio = 1 + (alongX * b.w + alongY * b.h) / (b.w ** 2 + b.h ** 2)
   let w = b.w, h = b.h
   const patch: LayerPatch = { anchor: b.anchor }
-  if ('scale_pct' in layer) {
+  if ('width_pct' in layer) {
+    // Midpoints stretch a single axis. The ratio lock and Shift apply to corners.
+    if (x && y && (shift || layer.lock_aspect)) {
+      const factor = clamp(ratio, Math.max(1 / layer.width_pct, 1 / layer.height_pct),
+        Math.min(200 / layer.width_pct, 200 / layer.height_pct))
+      patch.width_pct = round2(layer.width_pct * factor)
+      patch.height_pct = round2(layer.height_pct * factor)
+    } else {
+      if (x) patch.width_pct = round2(clamp((b.w + alongX) * 100 / width, 1, 200))
+      if (y) patch.height_pct = round2(clamp((b.h + alongY) * 100 / height, 1, 200))
+    }
+    w = Math.max(1, Math.round(width * (patch.width_pct ?? layer.width_pct) / 100))
+    h = Math.max(1, Math.round(height * (patch.height_pct ?? layer.height_pct) / 100))
+  } else if ('scale_pct' in layer) {
     const base = layer.scale_base === 'short_edge' ? Math.min(width, height) : width
     const pct = (px: number) => round2(clamp(px * 100 / base, 1, 200))
     const vertical = layer.scale_y_pct

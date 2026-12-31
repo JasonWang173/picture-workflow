@@ -47,6 +47,7 @@ from .studio_engine import (
     check_studio_memory_limit,
     estimate_studio_memory,
     font_supports_text_chars,
+    has_cutout,
     merge_recipe_override,
     render_font_sample,
     render_studio_image,
@@ -505,7 +506,9 @@ class StudioJobs:
                     candidate = _safe_child_path(uploads_dir, str(uploaded_assets[key]))
                     if candidate.is_file():
                         temp_assets[key] = str(candidate)
-        if not any(t.get("enabled", True) and t.get("content", "").strip() for t in effective.get("texts", [])):
+        if not (any(t.get("enabled", True) and t.get("content", "").strip() for t in effective.get("texts", []))
+                or any(s["category"] == "callout" and s["enabled"] and s["opacity"] > 0 and s["callout_text"].strip()
+                       for s in effective.get("shapes", []))):
             return logo_paths, temp_assets, {}, None
         font_specs = self.store.font_map()
         fallback_font = self.store.default_font_spec()
@@ -1002,15 +1005,22 @@ class StudioJobs:
         async def preflight(request: Request) -> dict[str, Any]:
             # Older clients sent a bare font -> glyphs map. Validate the shared
             # output settings once per batch, without rendering any image here.
-            groups = await _read_json_body(request, max_bytes=65536)
-            output = {}
-            if isinstance(groups.get("glyphs"), dict) or isinstance(groups.get("compression"), dict):
+            # Accommodate a direct check of 24 × 256 point paths while bounding JSON parsing.
+            groups = await _read_json_body(request, max_bytes=512 * 1024)
+            output: dict[str, Any] = {"has_cutout": False}
+            callouts = []
+            if (isinstance(groups.get("glyphs"), dict) or isinstance(groups.get("compression"), dict)
+                    or "shapes" in groups or isinstance(groups.get("recipe"), dict)):
+                source = groups["recipe"] if isinstance(groups.get("recipe"), dict) else groups
                 try:
-                    recipe = validate_recipe({"compression": groups.get("compression")})
+                    recipe = validate_recipe({key: source[key] for key in ("compression", "shapes") if key in source})
                     kb = target_kb(recipe)
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
-                output = {"compression": recipe["compression"], "target_bytes": kb * 1000 if kb else None}
+                output = {"compression": recipe["compression"], "target_bytes": kb * 1000 if kb else None,
+                          "has_cutout": has_cutout(recipe)}
+                callouts = [s for s in recipe.get("shapes", []) if s["category"] == "callout" and s["enabled"]
+                            and s["opacity"] > 0 and s["callout_text"].strip()]
                 groups = groups.get("glyphs", {})
             if not isinstance(groups, dict) or len(groups) > 32 or any(
                 not _ASSET_KEY_RE.fullmatch(k) or not isinstance(v, str) or len(v) > 1024 for k, v in groups.items()
@@ -1018,12 +1028,19 @@ class StudioJobs:
                 raise HTTPException(status_code=400, detail="字体预检参数无效")
             if sum(map(len, groups.values())) > 2048:
                 raise HTTPException(status_code=400, detail="请分组检查字体")
-            if not groups:
+            if not groups and not callouts:
                 return {"missing": {}, "unavailable": [], **output}
 
             def check_fonts() -> dict[str, Any]:
                 with self._glyph_lock:
                     specs = self.store.font_map()
+                    # At most 24 annotations × 80 characters in addition to the bounded legacy glyph map.
+                    if callouts:
+                        default_id = self.store.default_font_id() or "default"
+                        for shape in callouts:
+                            key = shape["callout_font_id"] or default_id
+                            chars = groups.get(key, "") + shape["callout_text"]
+                            groups[key] = "".join(dict.fromkeys(chars))
                     missing: dict[str, list[str]] = {}
                     unavailable = []
                     for key, chars in groups.items():
@@ -1160,9 +1177,56 @@ class StudioJobs:
                 raise HTTPException(status_code=404, detail="Logo 不存在")
             return {"status": "deleted", "id": logo_id}
 
+        # -------------------- Shared text snippets --------------------
+        def snippet_fields(payload: dict[str, Any]) -> dict[str, Any]:
+            return {key: payload[key] for key in ("title", "content", "category", "style") if key in payload}
+
+        @router.get("/text-snippets")
+        def list_text_snippets(category: Optional[str] = None, query: Optional[str] = None,
+                               q: Optional[str] = None) -> JSONResponse:
+            return JSONResponse(
+                {"snippets": self.store.list_text_snippets(category, query or q)},
+                headers={"Cache-Control": "private, no-store"},
+            )
+
+        @router.post("/text-snippets", status_code=201)
+        async def create_text_snippet(request: Request) -> dict[str, Any]:
+            fields = snippet_fields(await _read_json_body(request, max_bytes=16384))
+            username = (await run_in_threadpool(self.get_username, request)) if self.get_username else None
+            try:
+                return await run_in_threadpool(self.store.create_text_snippet, created_by=username or "", **fields)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        @router.put("/text-snippets/{snippet_id}")
+        async def update_text_snippet(snippet_id: str, request: Request) -> dict[str, Any]:
+            payload = await _read_json_body(request, max_bytes=16384)
+            try:
+                updated = await run_in_threadpool(
+                    self.store.update_text_snippet, snippet_id,
+                    expected_updated_at=payload.get("expected_updated_at"), **snippet_fields(payload),
+                )
+            except RecipeConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if updated is None:
+                raise HTTPException(status_code=404, detail="文案已删除，请刷新文字库")
+            return updated
+
+        @router.delete("/text-snippets/{snippet_id}")
+        def delete_text_snippet(snippet_id: str, expected_updated_at: Optional[str] = None) -> dict[str, str]:
+            try:
+                deleted = self.store.delete_text_snippet(snippet_id, expected_updated_at=expected_updated_at)
+            except RecipeConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            if not deleted:
+                raise HTTPException(status_code=404, detail="文案已删除，请刷新文字库")
+            return {"status": "deleted", "id": snippet_id}
+
         # -------------------- Poster presets --------------------
         def preset_fields(payload: dict[str, Any]) -> dict[str, Any]:
-            keys = ("name", "description", "width", "height", "background", "watermarks", "texts", "batch_slot")
+            keys = ("name", "description", "width", "height", "background", "watermarks", "texts", "shapes", "batch_slot")
             return {key: payload[key] for key in keys if key in payload}
 
         @router.get("/poster-presets")

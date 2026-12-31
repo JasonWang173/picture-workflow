@@ -25,6 +25,7 @@ from .studio_compression import (
 )
 from .execution import effective_memory_budget as execution_memory_budget
 from .image_conversion import capabilities as image_capabilities
+from .studio_shapes import ShapeLayout, draw_shape, shape_layout
 
 RECIPE_VERSION = 1
 MAX_STUDIO_INPUT_PIXELS = MAX_INPUT_PIXELS  # 24,000,000 pixels (safe for 2C/3.5GB hosts)
@@ -33,6 +34,8 @@ MIN_OUTPUT_EDGE = 64
 MAX_OUTPUT_PIXELS = 8_000_000
 MAX_WATERMARKS = 16
 MAX_TEXTS = 24
+MAX_SHAPES = 24
+MAX_FREEHAND_POINTS = 256
 DEFAULT_UNCOMPRESSED_JPEG_QUALITY = 94
 TEXT_SUPERSAMPLE = 2
 MAX_TEXT_SS_PIXELS = 4_000_000  # Cap 2x supersampled RGBA text buffer (~16 MiB/layer)
@@ -272,6 +275,139 @@ def _validate_canvas_dims(width: int, height: int) -> None:
         raise ValueError(f"输出尺寸无效，最长边须在 {MAX_OUTPUT_EDGE} 像素内，总像素不超过 {MAX_OUTPUT_PIXELS // 10000} 万")
 
 
+_SHAPE_VARIANTS = {
+    "shape": ("rect", "rounded_rect", "pill", "circle", "triangle", "pentagon", "hexagon", "diamond", "star", "bubble"),
+    "line": ("line_solid", "line_dashed", "line_dotted", "arrow_end", "arrow_both", "arrow_open"),
+    "callout": ("dimension_bar", "dimension_arrow", "leader_line"),
+    "freehand": ("brush_solid", "brush_marker", "brush_dashed", "brush_highlighter", "brush_dotted", "brush_arrow"),
+}
+_LINE_CAPS = ("none", "arrow", "open_arrow", "dot", "bar")
+_SHAPE_COLOR = re.compile(r"#[A-Fa-f0-9]{6}")
+
+
+def _validate_shape(item: dict[str, Any], layer_id: str, *, partial: bool = False) -> dict[str, Any]:
+    """Validate full and sparse layers with the same rules, even before a base recipe is known."""
+    def number(value: Any, low: float, high: float, label: str) -> float:
+        if type(value) not in (int, float) or not low <= value <= high:
+            raise ValueError(f"图形 {label} 必须在 {low} 至 {high} 之间")
+        return float(value)
+
+    def boolean(key: str, default: bool = False) -> bool:
+        value = item.get(key, default)
+        if type(value) is not bool:
+            raise ValueError(f"图形 {key} 必须是布尔值")
+        return value
+
+    def color(value: Any) -> str:
+        if not isinstance(value, str) or not _SHAPE_COLOR.fullmatch(value):
+            raise ValueError("图形颜色必须是 #RRGGBB")
+        return value.upper()
+
+    def enum(key: str, default: str, choices: tuple[str, ...]) -> str:
+        value = item.get(key, default)
+        if not isinstance(value, str) or value not in choices:
+            raise ValueError(f"图形 {key} 无效")
+        return value
+
+    inferred = next((key for key, variants in _SHAPE_VARIANTS.items() if item.get("variant") in variants), "shape")
+    category = enum("category", inferred, tuple(_SHAPE_VARIANTS))
+    variants = _SHAPE_VARIANTS[category]
+    variant = enum("variant", variants[0], variants)
+    closed = category == "shape"
+    highlighter = variant == "brush_highlighter"
+    gradient = item.get("fill_gradient", {})
+    if not isinstance(gradient, dict):
+        raise ValueError("渐变配置必须是对象")
+    radii = item.get("corner_radii_pct")
+    if radii is not None:
+        if not isinstance(radii, list) or len(radii) != 4:
+            raise ValueError("独立圆角需要四个数值")
+        radii = [number(n, 0, 50, "圆角") for n in radii]
+    start = {"arrow_both": "arrow", "dimension_arrow": "arrow", "dimension_bar": "bar", "leader_line": "dot"}
+    end = {"arrow_end": "arrow", "arrow_both": "arrow", "arrow_open": "open_arrow", "brush_arrow": "arrow",
+           "dimension_arrow": "arrow", "dimension_bar": "bar"}
+    style = "dashed" if variant.endswith("_dashed") else "dotted" if variant.endswith("_dotted") else "solid"
+    stroke = boolean("stroke_enabled", not closed)
+    z = number(item.get("z_index", 500), -1000000, 1000000, "层级")
+    if not z.is_integer():
+        raise ValueError("图形层级必须是整数")
+    layer: dict[str, Any] = {
+        "id": layer_id, "z_index": int(z), "locked": boolean("locked"), "enabled": boolean("enabled", True),
+        "category": category, "variant": variant, "anchor": enum("anchor", "center", tuple(ANCHOR_COORDS)),
+        "lock_aspect": boolean("lock_aspect"), "flip_x": boolean("flip_x"), "flip_y": boolean("flip_y"),
+        "fill_mode": enum("fill_mode", "solid" if closed else "none", ("solid", "gradient", "none", "cutout")),
+        "fill_color": color(item.get("fill_color", "#00FF00")),
+        "fill_gradient": {
+            "start_color": color(gradient.get("start_color", "#FFE773")),
+            "end_color": color(gradient.get("end_color", "#FF6038")),
+            "angle_deg": number(gradient.get("angle_deg", 45), 0, 360, "渐变角度"),
+        },
+        "corner_radii_pct": radii,
+        "stroke_enabled": stroke or not closed,
+        "stroke_color": color(item.get("stroke_color", "#FFE238" if highlighter else "#21283B")),
+        "stroke_style": enum("stroke_style", style, ("solid", "dashed", "dotted")),
+        "start_cap": enum("start_cap", start.get(variant, "none"), _LINE_CAPS),
+        "end_cap": enum("end_cap", end.get(variant, "none"), _LINE_CAPS),
+        "shadow_enabled": boolean("shadow_enabled"), "shadow_color": color(item.get("shadow_color", "#000000")),
+    }
+    for key, default, low, high in (
+        ("offset_x_pct", 0, -100, 100), ("offset_y_pct", 0, -100, 100),
+        ("width_pct", 36, 1, 200), ("height_pct", 25, 1, 200), ("rotation", 0, -180, 180),
+        ("opacity", 0.45 if highlighter else 1, 0, 1),
+        ("corner_radius_pct", 18 if variant == "rounded_rect" else 0, 0, 50),
+        ("stroke_width_pct", 3 if highlighter else 2 if variant == "brush_marker" else 0.6, 0.1, 20),
+        ("shadow_opacity", 0.35, 0, 1), ("shadow_blur_pct", 1, 0, 5),
+        ("shadow_offset_x_pct", 0, -10, 10), ("shadow_offset_y_pct", 1, -10, 10),
+    ):
+        layer[key] = number(item.get(key, default), low, high, key)
+    if not closed and layer["fill_mode"] != "none":
+        raise ValueError("直线、标注和自由曲线仅支持描边")
+    if category == "callout" or any(key.startswith("callout_") for key in item):
+        text = item.get("callout_text", "标注说明" if variant == "leader_line" else "50 cm")
+        font_id = item.get("callout_font_id", "")
+        if not isinstance(text, str) or len(text) > 80 or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+            raise ValueError("标注文字须为不超过 80 个字符的字符串")
+        if not isinstance(font_id, str) or (font_id and not _LAYER_ID_RE.fullmatch(font_id)):
+            raise ValueError("标注字体 ID 无效")
+        layer.update(
+            callout_text=text, callout_font_id=font_id,
+            callout_font_size_pct=number(item.get("callout_font_size_pct", 4), 1, 15, "标注字号"),
+            callout_text_color=color(item.get("callout_text_color", "#21283B")),
+        )
+    if "points" in item or (category == "freehand" and not partial):
+        points = item.get("points")
+        if not isinstance(points, list) or not 2 <= len(points) <= MAX_FREEHAND_POINTS:
+            raise ValueError(f"自由曲线需要 2 至 {MAX_FREEHAND_POINTS} 个点")
+        for pt in points:
+            if not isinstance(pt, list) or len(pt) != 2:
+                raise ValueError("自由曲线点必须是 [x, y]")
+        layer["points"] = [[number(n, 0, 1, "曲线坐标") for n in pt] for pt in points]
+    return layer
+
+
+def _validate_shapes(raw_shapes: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_shapes, list) or len(raw_shapes) > MAX_SHAPES:
+        raise ValueError(f"图形必须是数组，最多支持 {MAX_SHAPES} 个图层")
+    shapes = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw_shapes, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {index} 个图形必须是对象")
+        layer_id = item.get("id", f"shape-{index}")
+        if not isinstance(layer_id, str) or not _ASSET_ID_RE.fullmatch(layer_id) or layer_id in seen:
+            raise ValueError("图形 ID 无效或重复")
+        seen.add(layer_id)
+        shapes.append(_validate_shape(item, layer_id))
+    return shapes
+
+
+def has_cutout(recipe: dict[str, Any]) -> bool:
+    """Does this effective recipe require alpha even on an opaque input?"""
+    return any(layer.get("enabled", True) and layer.get("opacity", 1.0) > 0
+               and layer.get("category", "shape") == "shape" and layer.get("fill_mode") == "cutout"
+               for layer in recipe.get("shapes", []))
+
+
 def default_recipe() -> dict[str, Any]:
     """Return a clean canonical baseline Recipe JSON object."""
     return {
@@ -295,6 +431,7 @@ def default_recipe() -> dict[str, Any]:
             "flip_vertical": False,
         },
         "watermarks": [],
+        "shapes": [],
         "texts": [],
         "compression": {
             "enabled": True,
@@ -511,6 +648,9 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
         if "stroke_size" in item:
             texts[-1]["stroke_size"] = _as_float(item["stroke_size"], 5.0, 0, 100, "描边粗细")
 
+    shapes = _validate_shapes(raw.get("shapes", []))
+    if any(s["id"] in seen_txt_ids or s["id"] in seen_wm_ids for s in shapes):
+        raise ValueError("图形 ID 与现有文字或水印图层重复")
     # 4. compression
     comp_raw = raw.get("compression")
     if comp_raw is None:
@@ -521,7 +661,8 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
     if comp_mode not in {"target_kb", "quality"}:
         raise ValueError("compression.mode 必须是 target_kb 或 quality")
     enabled = _as_bool(comp_raw.get("enabled"), True)
-    output_format = str(comp_raw.get("output_format", "original" if enabled else "jpeg")).strip().lower()
+    auto_format = enabled or has_cutout({"shapes": shapes})
+    output_format = str(comp_raw.get("output_format", "original" if auto_format else "jpeg")).strip().lower()
     if output_format == "jpg":
         output_format = "jpeg"
     if output_format != "original" and output_format not in EXTENSIONS:
@@ -546,6 +687,7 @@ def validate_recipe(raw: Any) -> dict[str, Any]:
         "version": version,
         "resize_crop": resize_crop,
         "watermarks": watermarks,
+        "shapes": shapes,
         "texts": texts,
         "compression": compression,
     }
@@ -580,7 +722,8 @@ def validate_override(raw: Any) -> dict[str, Any]:
 
     # New layers local to one image live only in its override. Keep patches
     # sparse, and use the same limits and asset ID checks as the shared recipe.
-    for kind, limit, label in (("watermarks", MAX_WATERMARKS, "水印"), ("texts", MAX_TEXTS, "文字")):
+    for kind, limit, label in (("watermarks", MAX_WATERMARKS, "水印"), ("shapes", MAX_SHAPES, "图形"),
+                               ("texts", MAX_TEXTS, "文字")):
         items = raw.get(kind)
         if items is None:
             continue
@@ -588,12 +731,20 @@ def validate_override(raw: Any) -> dict[str, Any]:
             raise ValueError(f"覆盖参数 {kind} 必须是以图层 ID 为键的对象，最多 {limit} 项")
         cleaned = {}
         for layer_id, patch in items.items():
-            if not isinstance(layer_id, str) or not _LAYER_ID_RE.fullmatch(layer_id) or not isinstance(patch, dict):
+            id_pattern = _ASSET_ID_RE if kind == "shapes" else _LAYER_ID_RE
+            if not isinstance(layer_id, str) or not id_pattern.fullmatch(layer_id) or not isinstance(patch, dict):
                 raise ValueError(f"{label}覆盖项格式不正确")
-            layer = validate_recipe({kind: [{**patch, "id": layer_id}]})[kind][0]
+            if kind == "shapes":
+                if any(type(patch.get(k, False)) is not bool for k in ("added", "_deleted")):
+                    raise ValueError("图形新增与删除标记必须是布尔值")
+                layer = _validate_shape(patch, layer_id, partial=not patch.get("added"))
+            else:
+                layer = validate_recipe({kind: [{**patch, "id": layer_id}]})[kind][0]
             fields = {k: layer[k] for k in patch if k != "id" and k in layer}
             if patch.get("added") is True:
                 fields["added"] = True
+            if kind == "shapes" and patch.get("_deleted"):
+                fields["_deleted"] = True
             if fields:
                 cleaned[layer_id] = fields
         if cleaned:
@@ -611,14 +762,21 @@ def merge_recipe_override(recipe: dict[str, Any], override: dict[str, Any] | Non
         merged["compression"].update(clean_override["compression"])
     if "resize_crop" in clean_override:
         merged["resize_crop"].update(clean_override["resize_crop"])
-    for kind in ("watermarks", "texts"):
+    for kind in ("watermarks", "shapes", "texts"):
         patches = clean_override.get(kind, {})
+        if kind == "shapes":
+            merged[kind] = [layer for layer in merged[kind] if not patches.get(layer["id"], {}).get("_deleted")]
         for layer in merged[kind]:
             if layer["id"] in patches:
                 layer.update(patches[layer["id"]])
         for layer_id, patch in patches.items():
-            if patch.get("added"):
+            if patch.get("added") and not patch.get("_deleted"):
                 merged[kind].append({**patch, "id": layer_id})
+    # A sparse local cutout can be the first layer requiring alpha. Do not
+    # mistake the legacy uncompressed default for an explicit JPEG request.
+    if ("output_format" not in (recipe.get("compression") or {})
+            and "output_format" not in clean_override.get("compression", {}) and has_cutout(merged)):
+        merged["compression"]["output_format"] = "original"
     # Extra layers and changes to size mode must satisfy the combined limits.
     return validate_recipe(merged)
 
@@ -1494,6 +1652,41 @@ def _apply_texts(
         del rendered, composed_ss
 
 
+def _shape_geometry(
+    shape: dict[str, Any], size: tuple[int, int],
+) -> ShapeLayout:
+    width, height = size
+    w = max(1, _round_px(width * shape["width_pct"] / 100))
+    h = max(1, _round_px(height * shape["height_pct"] / 100))
+    x, y = compute_anchor_position(width, height, w, h, shape["anchor"],
+                                   shape["offset_x_pct"], shape["offset_y_pct"])
+    return shape_layout(shape, size, (x, y, w, h))
+
+
+def _apply_shapes(
+    canvas: Image.Image,
+    shapes: list[dict[str, Any]],
+    font_specs: dict[str, tuple[str, int]],
+    fallback_font: tuple[str, int] | None,
+    warnings: list[str] | None = None,
+) -> None:
+    for shape in shapes:
+        if not shape["enabled"] or shape["opacity"] <= 0:
+            continue
+        check_cancelled()
+        layout = _shape_geometry(shape, canvas.size)
+        w, h = compute_rotated_bounds(layout.width, layout.height, shape["rotation"])
+        x = _round_px(layout.origin[0] + layout.center[0] - w / 2)
+        y = _round_px(layout.origin[1] + layout.center[1] - h / 2)
+        _check_layer_bounds("图形", x, y, w, h, canvas, warnings)
+        path, weight = None, 400
+        if shape["category"] == "callout" and shape["callout_text"].strip():
+            path, weight = _resolve_render_font(
+                shape["callout_text"], shape["callout_font_id"], font_specs, fallback_font,
+            )
+        draw_shape(canvas, shape, layout, lambda px: _load_font(path, px, weight))
+
+
 def _encode_output(
     canvas: Image.Image,
     recipe: dict[str, Any],
@@ -1505,13 +1698,16 @@ def _encode_output(
     rc = recipe["resize_crop"]
     flexible = not rc["enabled"] or rc["mode"] == "original"
     padded = not flexible and rc["fit"] == "contain" and rc["background_color"] == "transparent"
-    alpha = _has_transparency(canvas)
+    cutout = has_cutout(recipe)
+    alpha = cutout or _has_transparency(canvas)
     kb = target_kb(recipe)
     fmt = comp["output_format"]
     if fmt == "original":
-        # A strict original request locks the encoder even when padding adds
-        # transparency or no size limit is active. Legacy recipes keep auto mode.
-        if comp["preserve_format"] and source_format.lower() in EXTENSIONS:
+        # A cutout is an explicit alpha request. Keep the old strict original
+        # policy for all recipes that do not contain an active cutout.
+        if cutout:
+            fmt = "png"
+        elif comp["preserve_format"] and source_format.lower() in EXTENSIONS:
             fmt = source_format.lower()
         elif kb and source_format == "WEBP" and not padded:
             fmt = "webp"
@@ -1541,7 +1737,10 @@ def _encode_output(
         if fmt == "jpeg" and alpha:
             bg_color = rc["background_color"]
             bg_rgb = (255, 255, 255) if bg_color == "transparent" else _hex_to_rgb(bg_color)
-            warnings.append(f"JPG 不支持透明，透明区域已填充为 #{bg_rgb[0]:02X}{bg_rgb[1]:02X}{bg_rgb[2]:02X}。保留透明请导出 PNG。")
+            if cutout:
+                warnings.append("包含「透明挖空」图形，JPG 不支持透明底，已填充底色；保留透明槽位请导出 PNG。")
+            else:
+                warnings.append(f"JPG 不支持透明，透明区域已填充为 #{bg_rgb[0]:02X}{bg_rgb[1]:02X}{bg_rgb[2]:02X}。保留透明请导出 PNG。")
             export = Image.new("RGB", canvas.size, bg_rgb)
             export.paste(canvas, mask=canvas.getchannel("A"))
         else:
@@ -1617,15 +1816,17 @@ def render_studio_image(
         # Stable ties preserve the v1 stacking order, including local additions.
         enlarged_logo = False
         layer_warnings: list[str] = []
-        layers = [(layer, kind) for kind in ("watermarks", "texts") for layer in effective[kind]]
+        layers = [(layer, kind) for kind in ("watermarks", "shapes", "texts") for layer in effective[kind]]
         for layer, kind in sorted(layers, key=lambda entry: entry[0]["z_index"]):
             if kind == "watermarks":
                 enlarged_logo |= _apply_watermarks(canvas, [layer], logo_paths or {}, temp_assets or {}, layer_warnings)
+            elif kind == "shapes":
+                _apply_shapes(canvas, [layer], font_specs or {}, fallback_font, layer_warnings)
             else:
                 _apply_texts(canvas, [layer], font_specs or {}, fallback_font, layer_warnings)
         check_cancelled()
         edited = any(layer["enabled"] and layer["opacity"] > 0 and
-                     (kind == "watermarks" or layer["content"].strip()) for layer, kind in layers)
+                     (kind != "texts" or layer["content"].strip()) for layer, kind in layers)
         output_bytes, meta = _encode_output(canvas, effective, source_format, source_had_alpha,
                                             source if can_reuse and not edited else None)
         meta["warnings"].extend(layer_warnings)
@@ -1655,13 +1856,17 @@ def estimate_studio_memory(
 
     Accounts for decoded source RGBA + transpose, true output RGBA canvas (including
     >8MP ``original`` mode outputs) + JPEG encode buffer, optional tiled watermark
-    overlay, dynamic per-watermark stamp/rotation buffers, and bounded 2x local text
-    supersampling buffers.
+    overlay, dynamic per-watermark stamp/rotation buffers, bounded 2x local text
+    supersampling buffers, and the peak clipped shape surface.
     """
     mib = 1024 * 1024
     try:
         effective = merge_recipe_override(recipe, override) if isinstance(recipe, dict) else default_recipe()
     except ValueError:
+        # Shape geometry requires normalized layers. If admission is called on
+        # an invalid one, return a validation error, not a worker KeyError.
+        if isinstance(recipe, dict) and recipe.get("shapes"):
+            raise
         effective = recipe if isinstance(recipe, dict) else default_recipe()
 
     src_w, src_h = 1920, 1080
@@ -1757,7 +1962,11 @@ def estimate_studio_memory(
         text_bytes += min(4_000_000, 4 * out_pixels) * 12
     if any(t.get("rotation") for t in txts):
         text_bytes += out_pixels * 12  # bounded RGBA transform and alpha compositing
-    return 192 * mib + source_bytes + canvas_bytes + watermark_bytes + text_bytes
+    shape_bytes = max((
+        _shape_geometry(shape, (out_w, out_h)).memory_bytes
+        for shape in effective.get("shapes", []) if shape["enabled"] and shape["opacity"] > 0
+    ), default=0)
+    return 192 * mib + source_bytes + canvas_bytes + watermark_bytes + text_bytes + shape_bytes
 
 
 def check_studio_memory_limit(estimated_bytes: int, *, budget_bytes: int | None = None) -> None:

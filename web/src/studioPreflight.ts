@@ -1,6 +1,6 @@
 import { apiFetch } from './authEvents'
 import { resolveCanvasDimensions, validateCanvasDimensions } from './studioCanvas'
-import { mergeRecipeOverride, patchRecipeForRetry, withoutCompressionLimit, type StudioEditState, type StudioRecipe } from './studioRecipe'
+import { fontLayers, hasCutout, mergeRecipeOverride, patchRecipeForRetry, withoutCompressionLimit, type StudioEditState, type StudioRecipe } from './studioRecipe'
 
 export interface StudioLimits {
   max_files: number
@@ -20,6 +20,7 @@ export interface PreflightResult {
   error?: string
   usable: number
   flattenCount?: number
+  hasCutout?: boolean
   solidCount?: number
   opaquePngCount?: number
 }
@@ -89,7 +90,8 @@ export async function workbenchSubmission(queue: QueueSource[], editor: StudioEd
     const override = state.overrides[uid]
     const crop = { ...state.recipe.resize_crop, ...override?.resize_crop }
     const padded = crop.enabled && crop.mode !== 'original' && crop.fit === 'contain' && crop.background_color === 'transparent'
-    if (padded || (isWebp(file) && await mayHaveAlpha(file).catch(() => true))) {
+    const cutout = hasCutout(override?.shapes ? mergeRecipeOverride(state.recipe, override) : state.recipe)
+    if (cutout || padded || (isWebp(file) && await mayHaveAlpha(file).catch(() => true))) {
       state.overrides[uid] = { ...override, compression: {
         ...override?.compression, enabled: false, output_format: 'png', preserve_format: false,
       } }
@@ -133,7 +135,8 @@ export function usedAssetKeys(recipe: StudioRecipe): string[] {
   return recipe.watermarks.filter(w => w.enabled && w.source_type === 'temp' && w.asset_key).map(w => w.asset_key)
 }
 
-async function checkSettings(groups: Map<string, Set<string>>, compression: StudioRecipe['compression'], signal: AbortSignal) {
+async function checkSettings(groups: Map<string, Set<string>>, compression: StudioRecipe['compression'], signal: AbortSignal,
+  cutout?: StudioRecipe['shapes'][number]) {
   const missing = new Map<string, Set<string>>()
   const unavailable = new Set<string>()
   // A single request normally covers the batch, even for repeated slogans.
@@ -144,14 +147,15 @@ async function checkSettings(groups: Map<string, Set<string>>, compression: Stud
     if (checkedOutput && !Object.keys(packet).length) return
     const response = await apiFetch('/api/studio/preflight', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ glyphs: packet, compression }), signal,
+      body: JSON.stringify({ glyphs: packet, compression, ...(cutout && { shapes: [cutout] }) }), signal,
     })
     if (!response.ok) {
       const problem = await response.json().catch(() => ({}))
       throw new Error(problem.detail || '输出设置和字体预检失败，请稍后重试')
     }
-    const data: { missing: Record<string, string[]>; unavailable: string[]
+    const data: { missing: Record<string, string[]>; unavailable: string[]; has_cutout?: boolean
       compression: StudioRecipe['compression']; target_bytes: number | null } = await response.json()
+    if (cutout && !data.has_cutout) throw new Error('服务器未确认透明挖空支持，请更新服务后重试')
     const expected = { preserve_format: false, ...compression }
     if (data.target_bytes !== (compression.enabled ? compression.target_kb * 1000 : null)
       || Object.entries(expected).some(([key, value]) => data.compression?.[key as keyof typeof expected] !== value)) {
@@ -187,11 +191,13 @@ export async function preflightBatch(
   const groups = new Map<string, Set<string>>()
   const outputs = new Map<string, StudioRecipe['compression']>()
   const recipeFor = (uid: string) => state.overrides[uid] ? mergeRecipeOverride(state.recipe, state.overrides[uid]) : state.recipe
-  const labels = (recipe: StudioRecipe) => recipe.texts.filter(t => t.enabled && t.content.trim() && t.opacity > 0)
+  let cutout: StudioRecipe['shapes'][number] | undefined
   for (const source of queue) {
     const recipe = recipeFor(source.uid)
     outputs.set(JSON.stringify(recipe.compression), recipe.compression)
-    for (const layer of labels(recipe)) {
+    // Check cutout support once, without uploading full brush paths for every source.
+    cutout ??= recipe.shapes?.find(s => hasCutout({ shapes: [s] }))
+    for (const layer of fontLayers(recipe)) {
       const fontId = layer.font_id || defaultFontId
       if (!fontId) continue
       const chars = groups.get(fontId) || new Set<string>()
@@ -201,7 +207,7 @@ export async function preflightBatch(
   }
   // Validate every distinct effective output once, with only one glyph scan.
   const [first = state.recipe.compression, ...others] = outputs.values()
-  const { missing, unavailable } = await checkSettings(groups, first, signal)
+  const { missing, unavailable } = await checkSettings(groups, first, signal, cutout)
   for (const output of others) {
     signal.throwIfAborted()
     await checkSettings(new Map(), output, signal)
@@ -219,8 +225,9 @@ export async function preflightBatch(
       const recipe = recipeFor(source.uid)
       let reason = importIssue(source.file, limits)
       if (recipe.texts.length > 24 || recipe.watermarks.length > 16) reason ||= '请精简图层，每张最多 24 个文字和 16 个水印'
+      if (recipe.shapes?.length > 24) reason ||= '每张图片最多 24 个图形'
       if (checkOriginal) reason ||= checkOriginal([source])
-      for (const layer of labels(recipe)) {
+      for (const layer of fontLayers(recipe)) {
         const fontId = layer.font_id || defaultFontId
         if (unavailable.has(fontId)) reason ||= '字体不可用，请更换字体'
         const absent = missing.get(fontId)
@@ -244,15 +251,16 @@ export async function preflightBatch(
           const padded = rc.enabled && rc.mode !== 'original' && rc.fit === 'contain'
           const solid = padded && rc.background_color !== 'transparent'
           const { output_format, enabled } = recipe.compression
-          if (!reason && isPng(source.file) && (output_format === 'png' || output_format === 'original')
+          const erase = hasCutout(recipe)
+          if (!reason && !erase && isPng(source.file) && (output_format === 'png' || output_format === 'original')
             && (!padded || solid) && (enabled || (pngSuggestions === 'all' && source.file.size >= 400_000)) && !await mayHaveAlpha(source.file)) {
             opaquePngCount++
           }
           const jpeg = recipe.compression.output_format === 'jpeg'
-            || (recipe.compression.output_format === 'original' && !!recipe.compression.preserve_format
+            || (!erase && recipe.compression.output_format === 'original' && !!recipe.compression.preserve_format
               && /\.(jpe?g|jpe|jfif)$/i.test(source.file.name))
           if (!reason && (jpeg || solid)) {
-            if (jpeg && padded && !solid) flattenCount++
+            if (jpeg && (erase || (padded && !solid))) flattenCount++
             else if (await mayHaveAlpha(source.file)) {
               if (solid) solidCount++
               else flattenCount++
@@ -278,6 +286,6 @@ export async function preflightBatch(
   const usable = queue.length - issues.length
   const error = usable > limits.max_files ? `每批最多 ${limits.max_files} 张，请分批处理`
     : bytes > limits.max_batch_bytes ? '整批图片与水印合计超过上传上限，请分批处理' : undefined
-  return { issues, usable, error, ...(flattenCount ? { flattenCount } : {}), ...(solidCount ? { solidCount } : {}),
+  return { issues, usable, error, ...(cutout && { hasCutout: true }), ...(flattenCount ? { flattenCount } : {}), ...(solidCount ? { solidCount } : {}),
     ...(opaquePngCount ? { opaquePngCount } : {}) }
 }

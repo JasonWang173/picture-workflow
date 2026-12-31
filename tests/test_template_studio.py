@@ -127,9 +127,10 @@ class StudioStoreTest(unittest.TestCase):
         self.assertEqual(mode.lower(), "wal")
 
         versions = store.schema_versions()
-        self.assertEqual([v["version"] for v in versions], [1, 2, 3, 4])
-        self.assertEqual(versions[-2]["name"], "003_poster_presets")
-        self.assertEqual(versions[-1]["name"], "004_poster_preset_batch_slot")
+        self.assertEqual([v["version"] for v in versions], [1, 2, 3, 4, 5])
+        self.assertEqual(versions[2]["name"], "003_poster_presets")
+        self.assertEqual(versions[3]["name"], "004_poster_preset_batch_slot")
+        self.assertEqual(versions[4]["name"], "005_text_snippets_and_poster_shapes")
 
         starter = store.list_recipes()
         self.assertGreaterEqual(len(starter), 3)
@@ -162,7 +163,7 @@ class StudioStoreTest(unittest.TestCase):
         reopened = StudioStore(self.db_path, logo_dir=self.logo_dir, builtin_fonts_dir=self.fonts_dir)
         self.assertEqual(reopened.get_poster_preset("old")["batch_slot"], slot)
         self.assertEqual(reopened.get_poster_preset("old")["name"], "旧版母版")
-        self.assertEqual([v["version"] for v in reopened.schema_versions()], [1, 2, 3, 4])
+        self.assertEqual([v["version"] for v in reopened.schema_versions()], [1, 2, 3, 4, 5])
         for invalid in (float("nan"), float("inf"), -float("inf")):
             with self.assertRaises(ValueError):
                 reopened.update_poster_preset("old", batch_slot={**slot, "x_pct": invalid})

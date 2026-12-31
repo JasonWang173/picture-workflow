@@ -9,8 +9,10 @@ import { usedAssetKeys } from './studioPreflight'
 import { fetchStudioOutput, fileError, overTarget, outputFileFormat, withStudioWriteLock, writeStudioFile } from './studioFiles'
 import { fingerprint } from './namingFiles'
 import type { PosterBatchSlot } from './posterBatch'
+import type { ShapeLayer } from './studioShapes'
+import type { SavedStyle } from './studioStyles'
 import type { StudioFontInfo } from './studioCanvas'
-import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, type ImageOverride, type StudioRecipe, type TextLayer, type WatermarkLayer } from './studioRecipe'
+import { mergeRecipeOverride, normalizeRecipe, pruneEmptyOverride, renderedFormat, type ImageOverride, type StudioRecipe, type TextLayer, type WatermarkLayer } from './studioRecipe'
 
 export interface StudioLogoRecord {
   id: string
@@ -78,7 +80,7 @@ export interface StudioBatchItemStatus {
 }
 
 export function qualityRisks(item: StudioBatchItemStatus, overwrite = false): string[] {
-  const reasons = (item.warnings ?? []).filter(message => /裁切|失真|放大超过|透明区域已填充|量化颜色|按比例缩小/.test(message))
+  const reasons = (item.warnings ?? []).filter(message => /裁切|失真|放大超过|透明区域已填充|透明挖空|量化颜色|按比例缩小/.test(message))
   if (item.format === 'jpeg' && item.quality != null && item.quality < 80 && !reasons.some(v => v.includes('失真'))) {
     reasons.push('压缩较强，文字或细节可能模糊。')
   }
@@ -360,6 +362,50 @@ export async function deleteStudioLogo(logoId: string, options?: { force?: boole
   await readJson(response, '删除 Logo 失败')
 }
 
+export type StudioSnippetStyle = SavedStyle['style'] & Pick<TextLayer, 'align' | 'line_height'>
+export interface StudioTextSnippet {
+  id: string
+  title: string
+  content: string
+  category: string
+  style: StudioSnippetStyle
+  created_by: string
+  created_at: string
+  updated_at: string
+  usage_count: number
+}
+
+type SnippetFields = Pick<StudioTextSnippet, 'title' | 'category' | 'content' | 'style'>
+const snippetPath = '/api/studio/text-snippets'
+
+export async function fetchStudioTextSnippets(filters: { query?: string; category?: string } = {}, signal?: AbortSignal) {
+  const search = new URLSearchParams()
+  if (filters.query) search.set('query', filters.query)
+  if (filters.category) search.set('category', filters.category)
+  const url = search.size ? snippetPath + '?' + search : snippetPath
+  const data = await readJson<{ snippets: StudioTextSnippet[] }>(await apiFetch(url, { signal }), '获取团队文字库失败')
+  return data.snippets ?? []
+}
+
+export async function createStudioTextSnippet(payload: SnippetFields): Promise<StudioTextSnippet> {
+  return readJson(await apiFetch(snippetPath, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  }), '保存文案失败')
+}
+
+export async function updateStudioTextSnippet(id: string,
+  payload: Partial<SnippetFields> & { expected_updated_at: string }): Promise<StudioTextSnippet> {
+  return readJson(await apiFetch(snippetPath + '/' + encodeURIComponent(id), {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  }), '更新文案失败')
+}
+
+export async function deleteStudioTextSnippet(id: string, expectedUpdatedAt?: string): Promise<void> {
+  const version = expectedUpdatedAt ? '?expected_updated_at=' + encodeURIComponent(expectedUpdatedAt) : ''
+  const response = await apiFetch(snippetPath + '/' + encodeURIComponent(id) + version, { method: 'DELETE' })
+  await readJson(response, '删除文案失败')
+}
+
 export interface PosterPresetRecord {
   batch_slot?: PosterBatchSlot | null
   id: string
@@ -370,33 +416,38 @@ export interface PosterPresetRecord {
   background: 'transparent' | string
   watermarks: WatermarkLayer[]
   texts: TextLayer[]
+  shapes: ShapeLayer[]
   created_by: string
   created_at: string
   updated_at: string
 }
 
 type PresetFields = Pick<PosterPresetRecord, 'name' | 'width' | 'height'>
-  & Partial<Pick<PosterPresetRecord, 'description' | 'background' | 'watermarks' | 'texts' | 'batch_slot'>>
+  & Partial<Pick<PosterPresetRecord, 'description' | 'background' | 'watermarks' | 'texts' | 'shapes' | 'batch_slot'>>
 
 const presetPath = '/api/studio/poster-presets'
 
+function withPresetShapes(record: PosterPresetRecord): PosterPresetRecord {
+  return { ...record, shapes: record.shapes ?? [] }
+}
+
 export async function fetchPosterPresets(signal?: AbortSignal): Promise<PosterPresetRecord[]> {
   const data = await readJson<{ presets: PosterPresetRecord[] }>(await apiFetch(presetPath, { signal }), '读取海报预设失败')
-  return data.presets || []
+  return (data.presets ?? []).map(withPresetShapes)
 }
 
 export async function createPosterPreset(payload: PresetFields): Promise<PosterPresetRecord> {
-  return readJson(await apiFetch(presetPath, {
+  return withPresetShapes(await readJson(await apiFetch(presetPath, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-  }), '保存海报预设失败')
+  }), '保存海报预设失败'))
 }
 
 export async function updatePosterPreset(id: string, payload: Partial<PresetFields> & {
   expected_updated_at?: string
 }): Promise<PosterPresetRecord> {
-  return readJson(await apiFetch(presetPath + '/' + encodeURIComponent(id), {
+  return withPresetShapes(await readJson(await apiFetch(presetPath + '/' + encodeURIComponent(id), {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-  }), '更新海报预设失败')
+  }), '更新海报预设失败'))
 }
 
 export async function deletePosterPreset(id: string): Promise<void> {
@@ -508,9 +559,10 @@ export async function requestStudioPreview(params: {
   }
   const originalBytes = Number(meta.original_bytes ?? response.headers.get('X-Studio-Original-Bytes') ?? params.file.size)
   const format = String(meta.format ?? response.headers.get('X-Studio-Format') ?? '')
-  const sourceFormat = config.output_format === 'original' && config.preserve_format
+  const requested = renderedFormat(effective)
+  const sourceFormat = requested === 'original' && config.preserve_format
     ? (await detectedImageFormat(params.file)) || outputFileFormat(params.file.name) : null
-  const expectedFormat = config.output_format === 'original' ? sourceFormat : config.output_format
+  const expectedFormat = requested === 'original' ? sourceFormat : requested
   if (originalBytes !== params.file.size || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
     || !['jpeg', 'png', 'webp'].includes(format) || (expectedFormat && format !== expectedFormat)
     || (meta.target_kb !== undefined && meta.target_kb !== (config.enabled ? config.target_kb : null))) {

@@ -1,6 +1,6 @@
 import {
   ArrowDown, ArrowLeft, ArrowUp, Bookmark, BookmarkPlus, Check, Copy, Files, ImagePlus, Layers3, LockKeyhole,
-  Plus, Redo2, RotateCcw, Sparkles, Stamp, Trash2, Type, Undo2, Upload, X,
+  Plus, Redo2, RotateCcw, Shapes, Sparkles, Stamp, Trash2, Type, Undo2, Upload, X,
 } from 'lucide-react'
 import {
   useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode,
@@ -11,10 +11,14 @@ import {
   updatePosterPage, type PosterDocument, type PosterPage, type PosterPatch,
 } from './posterDesigner.ts'
 import {
-  canRedo, canUndo, clamp, createDefaultText, createDefaultWatermark, moveStudioLayer,
+  canRedo, canUndo, clamp, fontLayers, nextLayerZ, type LayerStack, createDefaultText, createDefaultWatermark, moveStudioLayer,
   pushHistory, redoHistory, replaceHistoryPresent, undoHistory, type TextLayer, type WatermarkLayer,
 } from './studioRecipe'
-import { isTextEntryElement, nudgeLayer, watermarkHeight } from './studioTransform'
+import { MAX_SHAPES } from './studioShapes'
+import { useStudioDrawing } from './StudioDrawingCanvas'
+import { StudioShapePanel } from './StudioShapePanel'
+import { StudioTextLibrary } from './StudioTextLibrary'
+import { isTextEntryElement, nudgeLayer, watermarkHeight, type LayerPatch } from './studioTransform'
 import { validateCanvasDimensions, type CanvasHitBox, type StudioFontInfo } from './studioCanvas'
 import type { StudioLimits } from './studioPreflight'
 import type { FontState } from './studioFonts'
@@ -46,7 +50,7 @@ interface Props extends TemplateStudioProps {
 }
 
 const tools = [
-  ['页面', Files], ['预设', Bookmark], ['批量套版', Sparkles], ['添加', ImagePlus], ['水印', Stamp], ['文字', Type], ['图层', Layers3],
+  ['页面', Files], ['预设', Bookmark], ['批量套版', Sparkles], ['添加', ImagePlus], ['画图', Shapes], ['水印', Stamp], ['文字', Type], ['图层', Layers3],
 ] as const
 type Tool = typeof tools[number][0]
 type LocalAsset = { key: string; url: string; name: string }
@@ -139,7 +143,8 @@ export default function PosterDesigner(props: Props) {
   const [selected, setSelected] = useState<string | null>(null)
   const text = page.texts.find(layer => layer.id === selected)
   const image = page.watermarks.find(layer => layer.id === selected)
-  const layer = text ?? image
+  const shape = page.shapes.find(layer => layer.id === selected)
+  const layer = text ?? image ?? shape
   const [tool, setTool] = useState<Tool>('页面')
   const hitBoxes = useRef<CanvasHitBox[]>([])
   const [batchStickers, setBatchStickers] = useState<QueuedSticker[]>([])
@@ -183,7 +188,12 @@ export default function PosterDesigner(props: Props) {
   const canText = page.texts.length < POSTER_MAX_TEXTS
   const canImage = page.watermarks.length < POSTER_MAX_IMAGES
   const canPage = pages.length < (limits?.max_files ?? 1000)
-  const top = Math.max(0, ...page.texts.map(l => l.z_index ?? 1000), ...page.watermarks.map(l => l.z_index ?? 0)) + 10
+  const top = nextLayerZ(page)
+  const canDraw = page.shapes.length < MAX_SHAPES
+  const drawing = useStudioDrawing({
+    active: open && tool === '画图' && !busy, target: activeId, recipe, width: page.width, height: page.height,
+    canAdd: canDraw, select, insert: item => patchPage({ shapes: [...page.shapes, item] }),
+  })
 
   useEffect(() => {
     if (!notice) return
@@ -200,7 +210,7 @@ export default function PosterDesigner(props: Props) {
   }, [open, tool, activeId, index])
   useEffect(() => {
     if (!open) return
-    const needed = new Set([...pages, ...presets].flatMap(p => p.texts.filter(t => t.enabled).map(t => t.font_id || defaultFontId)))
+    const needed = new Set([...pages, ...presets].flatMap(p => fontLayers(p).map(t => t.font_id || defaultFontId)))
     for (const font of fonts) {
       if (needed.has(font.id) && !fontStates[font.id]) loadFont(font)
     }
@@ -251,7 +261,7 @@ export default function PosterDesigner(props: Props) {
   function select(id: string | null) {
     setSelected(id)
     // On narrow screens the properties pane replaces the batch controls.
-    setProperties(id !== null || !batchOpen)
+    setProperties(id !== null || (!batchOpen && tool !== '画图'))
   }
   function commit(next: PosterDocument, merge = false) {
     setError('')
@@ -261,20 +271,27 @@ export default function PosterDesigner(props: Props) {
     if (patch.background === page.background && Object.keys(patch).length === 1) return
     commit({ pages: updatePosterPage(pages, activeId, patch), activeId }, merge)
   }
-  function change(id: string, patch: Partial<TextLayer & WatermarkLayer>, merge = slider.current === 'moving') {
+  function change(id: string, patch: LayerPatch, merge = slider.current === 'moving') {
     if (slider.current) slider.current = 'moving'
-    const existing = [...page.texts, ...page.watermarks].find(l => l.id === id)
+    const existing = [...page.texts, ...page.watermarks, ...page.shapes].find(l => l.id === id)
     if (!existing || (existing.locked && patch.locked !== false)) return
-    if (page.texts.includes(existing as TextLayer)) {
+    if ('variant' in existing) {
+      patchPage({ shapes: page.shapes.map(s => s.id === id ? { ...s, ...patch } : s) }, merge)
+    } else if ('content' in existing) {
       patchPage({ texts: page.texts.map(t => t.id === id ? { ...t, ...patch } : t) }, merge)
     } else {
       patchPage({ watermarks: page.watermarks.map(w => w.id === id ? { ...w, ...patch } : w) }, merge)
     }
   }
   function remove(id: string) {
-    if ([...page.texts, ...page.watermarks].some(l => l.id === id && l.locked)) return
-    patchPage({ texts: page.texts.filter(t => t.id !== id), watermarks: page.watermarks.filter(w => w.id !== id) })
+    if ([...page.texts, ...page.watermarks, ...page.shapes].some(l => l.id === id && l.locked)) return
+    patchPage({ texts: page.texts.filter(t => t.id !== id), watermarks: page.watermarks.filter(w => w.id !== id),
+      shapes: page.shapes.filter(s => s.id !== id) })
     if (id === selected) select(null)
+  }
+  function moveLayer(kind: LayerStack, id: string, step: 1 | -1) {
+    const next = moveStudioLayer({ recipe, overrides: {} }, null, false, kind, id, step).recipe
+    if (next !== recipe) patchPage({ texts: next.texts, watermarks: next.watermarks, shapes: next.shapes })
   }
   function travel(redo: boolean) {
     setError('')
@@ -516,7 +533,7 @@ export default function PosterDesigner(props: Props) {
   const replacing = batch.mode === 'stickers' ? batch.watermarkId : undefined
   const showSlot = batchOpen && batch.showSlot && (queueDrops || !batch.textId)
   const masterLike = !page.batchGroupId && (!!page.presetId || !!page.batchSlot || !!replacing ||
-    (!page.backgroundImage && (page.background === 'transparent' || (!page.texts.length && !page.watermarks.length))))
+    (!page.backgroundImage && (page.background === 'transparent' || (!page.texts.length && !page.watermarks.length && !page.shapes.length))))
   const replaceMaster = batch.replaceMaster ?? masterLike
   const peers = selected && selected === page.batchTargetLayerId && !layer?.locked
     ? batchPeers(pages, page) : []
@@ -727,6 +744,7 @@ export default function PosterDesigner(props: Props) {
               </div>)}
             </div>
           </>}
+          {tool === '画图' && drawing.panel}
           {tool === '文字' && <>
             <button type="button" className="poster-add" disabled={!canText} onClick={() => addText()}><Plus size={16} />添加文字</button>
             <h4>本页文字</h4>
@@ -735,18 +753,21 @@ export default function PosterDesigner(props: Props) {
               <Type size={16} /><span>{t.content || '空文字'}</span>{t.locked && <LockKeyhole size={14} />}
             </button>)}
             {!canText && <small>每页最多 24 个文字图层</small>}
+            <StudioTextLibrary selected={text} fonts={fonts} disabled={!canText}
+              add={item => {
+                patchPage({ texts: [...page.texts, { ...item, z_index: top }] })
+                select(item.id)
+              }}
+              fill={content => { if (text) change(text.id, { content }) }} />
           </>}
           {(tool === '添加' || tool === '水印') && !canImage && <small>每页最多 16 个图片或水印图层</small>}
           {tool === '图层' && <StudioLayers recipe={recipe} local poster snap={snapping}
             toggle={() => setSnapping(s => !s)} select={(_, id) => select(id)} lock={(_, id, locked) => change(id, { locked })}
             toggleVisible={(_, id, enabled) => change(id, { enabled })} remove={(_, id) => remove(id)}
-            move={(kind, id, step) => {
-              const next = moveStudioLayer({ recipe, overrides: {} }, null, false, kind, id, step).recipe
-              patchPage({ texts: next.texts, watermarks: next.watermarks })
-            }} />}
+            move={moveLayer} />}
         </aside>
         <PosterCanvas key={page.id} page={page} resources={resources} selected={selected} selectedBox={selectedBox} select={select}
-          hitBoxes={hitBoxes}
+          hitBoxes={hitBoxes} drawingOverlay={drawing.overlay} drawingHint={drawing.hint}
           batchSlotOverlay={showSlot ? draftSlot : null} batchTargetId={replacing}
           onChangeBatchSlot={showSlot && !replacing ? updateSlot : undefined}
           batchPreviewSticker={queueDrops ? batchStickers[0] : null}
@@ -767,7 +788,11 @@ export default function PosterDesigner(props: Props) {
           {layer?.locked ? <div className="poster-locked"><LockKeyhole size={20} />此图层已锁定
             <button type="button" className="studio-btn" onClick={() => change(layer.id, { locked: false })}>解锁</button>
             <button type="button" className="studio-icon" title="关闭" onClick={close}><X size={16} /></button>
-          </div> : text ? <StudioTextPanel key={text.id} layer={text} fonts={fonts} defaultFontId={defaultFontId}
+          </div> : shape ? <StudioShapePanel key={shape.id} layer={shape} width={page.width} height={page.height}
+            fonts={fonts} update={(patch, merge) => change(shape.id, patch, merge)} close={close}
+            move={step => moveLayer('shapes', shape.id, step)} remove={() => remove(shape.id)}
+            duplicate={canDraw ? () => drawing.duplicate(shape) : undefined} />
+          : text ? <StudioTextPanel key={text.id} layer={text} fonts={fonts} defaultFontId={defaultFontId}
             fontState={fontStates[text.font_id || defaultFontId]} retryFont={loadFont} width={page.width} height={page.height}
             update={patch => change(text.id, patch)} remove={() => remove(text.id)} duplicate={canText ? () => addText(text) : undefined} close={close} />
           : image ? <StudioWatermarkPanel key={image.id} layer={image} missing={!!missing}
